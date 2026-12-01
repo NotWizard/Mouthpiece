@@ -58,7 +58,7 @@ actor DebugLogStore {
         // lines below land in the system unified log (readable via
         // Console.app), which users reasonably expect the toggle to silence.
         guard enabled else { return }
-        let cleanMessage = LogRedactor.redact(message)
+        let cleanMessage = String(LogRedactor.redact(message).prefix(1_024))
         switch level {
         case .debug: logger.debug("\(cleanMessage, privacy: .public)")
         case .info: logger.info("\(cleanMessage, privacy: .public)")
@@ -67,7 +67,12 @@ actor DebugLogStore {
         }
         do {
             try prepareIfNeeded(now: now)
-            let cleanMetadata = metadata.mapValues(LogRedactor.redact)
+            var cleanMetadata: [String: String] = [:]
+            for key in metadata.keys.sorted().prefix(24) {
+                let sensitive = ["text", "transcript", "prompt", "content", "body"].contains(key.lowercased())
+                cleanMetadata[String(key.prefix(64))] = sensitive
+                    ? "[REDACTED]" : String(LogRedactor.redact(metadata[key] ?? "").prefix(512))
+            }
             let payload = LogEntry(
                 timestamp: now,
                 level: level.rawValue,
@@ -113,7 +118,7 @@ actor DebugLogStore {
     }
 
     private func prepareIfNeeded(now: Date) throws {
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if lastPruneDate.map({ !Calendar.current.isDate($0, inSameDayAs: now) }) ?? true {
             try prune(now: now)
         }
@@ -121,7 +126,7 @@ actor DebugLogStore {
             let formatter = ISO8601DateFormatter()
             let name = formatter.string(from: now).replacingOccurrences(of: ":", with: "-")
             let url = directory.appendingPathComponent("debug-\(name).log")
-            fileManager.createFile(atPath: url.path, contents: nil)
+            fileManager.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
             let handle = try FileHandle(forWritingTo: url)
             let end = try handle.seekToEnd()
             fileURL = url

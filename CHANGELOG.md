@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-02
+
+### Changed
+
+- 全面修复审计进入实施：记录 F01–F44 分工、独立复核与发布验收要求；新增隔离回归覆盖。
+- 自定义服务地址校验失败时保留用户输入并拒绝保存，不再静默切换到另一家服务。
+- 辅助功能写入区分已确认与不确定结果；超时后不盲目重试，限制真实在途 AX 请求，防止重复插入。
+- 录音保留与网络发送解耦，按游标顺序发送；不完整识别优先从完整录音恢复，开启历史时保留明确标记的部分结果，设备中断不再自动粘贴残句。开启历史时完整结果在尝试编辑器写入前保存，取消会撤销仍未开始的外部操作。
+- 受保护输入和排除应用统一阻止听写、云处理、持久化、学习及自动剪贴板操作；重新核对实际输入目标，限制剪贴板快照类型和大小。历史支持开关、保留期限、条数上限与一致性备份。
+- 纠错学习保留多条上下文的批次归纳；按预算分批并可跨重启排空，损坏或超长记录单独隔离。词条批准和词库原子提交，停用不会删除用户原有词条；清理与迟到捕获隔离。
+- 识别与智能处理校验完成标志、请求和响应预算，替换规则不再连锁替换或误改英文词内部；服务商模型、热词、分段和自定义地址遵循各自契约，错误正文不回显用户内容。
+- 本地模型固定权重与依赖、校验后原子安装，补齐 Qwen 独立运行时和 Parakeet 私有进程通信；本地服务使用身份验证、进程归属和空闲回收，打包检查运行依赖与许可证。
+- 设置草稿绑定服务商；提示词测试使用当前草稿并保持已保存设置不变。补齐三种语言、可行动错误、学习状态、部分结果提示及小窗口布局。
+- Release 复用包含 Intel 的 CI 门禁，隔离测试 App 启动，签名覆盖全部 Mach-O 组件。候选资产先上传草稿并下载核对，公开资产保持不可变；使用实际归档公钥验证更新包，回退需发布更高 patch/build。
+- Retain audio independently of network sends; recover incomplete results before output, commit vocabulary changes atomically, and preserve batch learning from user corrections. Unify protected-input policies, validate provider completion and payload bounds, package pinned local runtimes, improve localized settings and recovery feedback, and gate immutable draft-first releases on the shared test matrix and archive signature verification.
+
 ## [2.2.2] - 2026-11-17
 
 ### Fixed

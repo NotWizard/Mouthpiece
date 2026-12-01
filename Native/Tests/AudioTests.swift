@@ -455,7 +455,8 @@ final class AudioTests: XCTestCase {
 
     @MainActor
     private func useSyntheticMicrophoneWhenPermissionIsUnavailable(_ capture: AudioCaptureService) {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) != .authorized else { return }
+        guard ProcessInfo.processInfo.environment["MOUTHPIECE_TEST_HOST"] == "1"
+            || AVCaptureDevice.authorizationStatus(for: .audio) != .authorized else { return }
         capture.testPermissionGranted = true
         capture.testStartEngineSession = { _, box in
             try await Task.detached {

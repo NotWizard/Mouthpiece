@@ -29,12 +29,27 @@ struct CorrectionLearningSection: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("learning.schedule.help").font(.caption).foregroundStyle(.secondary)
-                    Text(String(format: AppLocalization.string("learning.progress", language: environment.settings.uiLanguage),
-                                learning.samples.count, learning.samples.filter(\.hasCorrection).count))
+                    Text(AppLocalization.format("learning.progress", language: environment.settings.uiLanguage,
+                                                learning.summary.pendingCount, learning.summary.correctedCount))
+                    Text(AppLocalization.format("learning.metrics", language: environment.settings.uiLanguage,
+                                                learning.summary.analyzedCount, learning.summary.acceptedCount,
+                                                learning.summary.ignoredCount, learning.summary.disabledCount))
+                        .foregroundStyle(.secondary)
                     Text(LocalizedStringKey(learning.captureStatus)).font(.caption).foregroundStyle(.secondary)
+                    Text("learning.compatibility").font(.caption).foregroundStyle(.secondary)
                     Text("learning.shortcut").font(.caption).foregroundStyle(.secondary)
-                    if !environment.settings.useReasoningModel {
-                        Text("learning.enableModel").foregroundStyle(.secondary)
+                    Text(LocalizedStringKey(readinessKey)).foregroundStyle(.secondary)
+                    if learning.summary.blockedCount > 0 {
+                        Text(AppLocalization.format("learning.blockedCount", language: environment.settings.uiLanguage, learning.summary.blockedCount))
+                            .foregroundStyle(.orange)
+                    }
+                    if learning.summary.quarantinedCount > 0 {
+                        Text(AppLocalization.format("learning.error.corruptionCount", language: environment.settings.uiLanguage, learning.summary.quarantinedCount))
+                            .foregroundStyle(.orange)
+                    }
+                    if let date = learning.nextEligibleAt, date > .now {
+                        Text(AppLocalization.format("learning.nextAnalysis", language: environment.settings.uiLanguage,
+                                                    AppLocalization.date(date, language: environment.settings.uiLanguage)))
                     }
                     if let message = learning.errorMessage {
                         Label(message, systemImage: "exclamationmark.triangle")
@@ -48,14 +63,14 @@ struct CorrectionLearningSection: View {
                             Button(learning.errorMessage == nil ? "learning.analyze" : "common.retry") {
                                 learning.analyze(manual: true)
                             }
-                            .disabled(!environment.settings.useReasoningModel || learning.isDictating
-                                      || !learning.samples.contains(where: \.ready))
+                            .disabled(!environment.settings.useReasoningModel || !environment.settings.historyEnabled
+                                      || learning.isDictating || learning.summary.readyCount == 0)
                         }
                         Spacer()
                         Button("learning.clear", role: .destructive) { showClearConfirmation = true }
                     }
                     if let date = learning.lastAnalysis {
-                        Text("learning.lastAnalysis") + Text(" ") + Text(date, style: .time)
+                        Text("learning.lastAnalysis") + Text(" ") + Text(AppLocalization.date(date, language: environment.settings.uiLanguage))
                     }
                 }.font(.callout).padding(14)
             }
@@ -65,23 +80,19 @@ struct CorrectionLearningSection: View {
             Button("common.cancel", role: .cancel) {}
         } message: { Text("learning.clear.body") }
 
-        if !learning.terms.isEmpty {
+        if environment.settings.correctionLearningEnabled || !learning.terms.isEmpty
+            || learning.summary.acceptedCount + learning.summary.ignoredCount + learning.summary.disabledCount > 0 {
             SettingsSection(title: "learning.suggestions") {
                 HStack {
                     Picker("learning.filter", selection: $filter) {
                         Text("learning.pending").tag("pending")
                         Text("learning.accepted").tag("accepted")
                         Text("learning.ignored").tag("ignored")
-                    }.pickerStyle(.segmented)
+                        Text("learning.disabled").tag("disabled")
+                    }.pickerStyle(.segmented).labelsHidden()
                     if filter == "pending" {
                         Button("learning.acceptAll") {
-                            let pending = learning.terms.filter { $0.status == "pending" }
-                            environment.saveDictionary(environment.dictionaryWords + pending.map(\.term))
-                            Task {
-                                for term in pending where environment.dictionaryWords.contains(term.term) {
-                                    await learning.setStatus(term, status: "accepted")
-                                }
-                            }
+                            Task { await learning.acceptPending() }
                         }.disabled(learning.terms.allSatisfy { $0.status != "pending" })
                     }
                 }.padding(12)
@@ -91,13 +102,27 @@ struct CorrectionLearningSection: View {
                 ForEach(learning.terms.filter { $0.status == filter }) { term in
                     CorrectionTermRow(term: term, learning: learning)
                 }
+                if learning.hasMoreTerms {
+                    Button("history.loadMore") { Task { await learning.loadMoreTerms() } }
+                        .padding(12)
+                }
             }
+            .task(id: filter) { await learning.setTermFilter(filter) }
         }
+    }
+
+    private var readinessKey: String {
+        if !environment.settings.historyEnabled { return "learning.historyRequired" }
+        if !environment.settings.useReasoningModel { return "learning.enableModel" }
+        if learning.isDictating { return "learning.waitDictation" }
+        if learning.summary.readyCount == 0 { return "learning.waitSamples" }
+        if environment.settings.correctionLearningSchedule == "daily" { return "learning.waitDaily" }
+        return learning.summary.readyCount < environment.settings.correctionLearningBatchSize
+            ? "learning.waitBatch" : "learning.ready"
     }
 }
 
 private struct CorrectionTermRow: View {
-    @EnvironmentObject private var environment: AppEnvironment
     let term: LearnedTerm
     @ObservedObject var learning: CorrectionLearningController
     @State private var spelling = ""
@@ -121,6 +146,11 @@ private struct CorrectionTermRow: View {
                     Button("learning.ignore") { Task { await learning.setStatus(term, status: "ignored") } }
                 } else if term.status == "ignored" {
                     Button("learning.restore") { Task { await learning.setStatus(term, status: "pending") } }
+                } else if term.status == "accepted" {
+                    Button("learning.disable") { Task { await learning.disable(term) } }
+                        .help("learning.disable.help")
+                } else if term.status == "disabled" {
+                    Button("learning.reenable") { Task { await learning.accept(term) } }
                 }
             }
             ForEach(term.evidence, id: \.sampleID) { evidence in
@@ -138,9 +168,7 @@ private struct CorrectionTermRow: View {
 
     private func accept() {
         let clean = spelling.trimmingCharacters(in: .whitespacesAndNewlines)
-        environment.saveDictionary(environment.dictionaryWords + [clean])
-        guard environment.dictionaryWords.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) else { return }
-        Task { await learning.setStatus(term, status: "accepted", spelling: clean) }
+        Task { await learning.accept(term, spelling: clean) }
     }
 }
 
@@ -158,13 +186,14 @@ struct CorrectionEditorHost: View {
 }
 
 private struct CorrectionEvidenceView: View {
+    @EnvironmentObject private var environment: AppEnvironment
     let sample: CorrectionSample
     @Environment(\.dismiss) private var dismiss
     private var sourceKey: String { "learning.source.\(sample.source)" }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("learning.evidence").font(.title2)
-            Text(sample.timestamp, style: .date).foregroundStyle(.secondary)
+            Text(AppLocalization.date(sample.timestamp, language: environment.settings.uiLanguage)).foregroundStyle(.secondary)
             Text(LocalizedStringKey(sourceKey))
             if !sample.application.isEmpty { Text(sample.application).foregroundStyle(.secondary) }
             ScrollView {
@@ -209,7 +238,7 @@ private struct CorrectionEditor: View {
                         do {
                             try await learning.recordCorrection(record, corrected: corrected)
                             dismiss()
-                        } catch { self.error = error.localizedDescription }
+                        } catch { self.error = AppLocalization.error(error, language: learning.settings.uiLanguage) }
                         saving = false
                     }
                 }

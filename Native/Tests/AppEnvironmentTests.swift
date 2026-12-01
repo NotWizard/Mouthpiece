@@ -216,7 +216,7 @@ final class AppEnvironmentTests: XCTestCase {
             pasteboard: pasteboard
         )
         XCTAssertEqual(
-            fresh.first?[.string].flatMap { String(data: $0, encoding: .utf8) },
+            fresh?.first?[.string].flatMap { String(data: $0, encoding: .utf8) },
             "fresh user copy"
         )
     }
@@ -550,7 +550,7 @@ final class AppEnvironmentTests: XCTestCase {
             currentBaseURL: "https://api.openai.com/v1"
         )
         XCTAssertEqual(known.model, "qwen-flash")
-        XCTAssertEqual(known.baseURL, "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        XCTAssertEqual(known.baseURL, "https://api.openai.com/v1")
 
         let custom = ReasoningProviderSupport.configuration(
             for: "bailian",
@@ -565,10 +565,10 @@ final class AppEnvironmentTests: XCTestCase {
             currentModel: "",
             currentBaseURL: ""
         )
-        // Empty stays empty after a provider switch (the request path resolves
-        // the provider default); only the baseURL fills in.
+        // Empty stays empty after a provider switch. The request layer resolves
+        // built-in endpoints without overwriting the custom provider's address.
         XCTAssertEqual(deepseek.model, "")
-        XCTAssertEqual(deepseek.baseURL, "https://api.deepseek.com")
+        XCTAssertEqual(deepseek.baseURL, "")
     }
 
     func testResolvedEnableThinkingReflectsDeepSeekSetting() {
@@ -683,25 +683,16 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(mark.size.height, 18)
     }
 
-    func testHistorySearchMatchesFinalAndRawTextWithinDateFilter() {
+    func testHistoryDateFilterIncludesBoundaryAndExcludesOlderRecords() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let recent = TranscriptionRecord(
-            id: 1,
-            text: "Final transcript",
-            rawText: "Original recording",
-            timestamp: now.addingTimeInterval(-3_600)
-        )
-        let old = TranscriptionRecord(
-            id: 2,
-            text: "Final transcript",
-            rawText: nil,
-            timestamp: now.addingTimeInterval(-10 * 86_400)
-        )
-
-        XCTAssertTrue(HistorySearch.matches(recent, query: "final", dateFilter: .week, now: now))
-        XCTAssertTrue(HistorySearch.matches(recent, query: "recording", dateFilter: .week, now: now))
-        XCTAssertFalse(HistorySearch.matches(recent, query: "missing", dateFilter: .all, now: now))
-        XCTAssertFalse(HistorySearch.matches(old, query: "", dateFilter: .week, now: now))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let boundary = calendar.date(byAdding: .day, value: -7, to: now)!
+        XCTAssertTrue(HistoryDateFilter.week.includes(boundary, now: now, calendar: calendar))
+        XCTAssertFalse(HistoryDateFilter.week.includes(boundary.addingTimeInterval(-1), now: now, calendar: calendar))
+        XCTAssertTrue(HistoryDateFilter.all.includes(.distantPast, now: now, calendar: calendar))
+        XCTAssertTrue(HistoryDateFilter.today.includes(now, now: now, calendar: calendar))
+        XCTAssertFalse(HistoryDateFilter.today.includes(boundary, now: now, calendar: calendar))
     }
 
     func testRedesignLocalizationKeysMatchAcrossAllLanguages() throws {
@@ -848,10 +839,8 @@ final class AppEnvironmentTests: XCTestCase {
     }
 
     // P1-4: the element captured when dictation started is not authoritative at
-    // insertion time. Clicking another field in the same app leaves the captured
-    // element a perfectly writable text control, so trying it first landed the
-    // transcript in the field the user had LEFT. Live focus must win, with the
-    // captured element kept only as a fallback for a failed live read.
+    // insertion time. Only the live field is eligible; failure to read it must
+    // never revive a stale captured field.
     func testInsertPrefersLiveFocusedElementOverCapturedOne() async throws {
         let capturedElement = AXUIElementCreateApplication(1)
         let liveElement = AXUIElementCreateApplication(2)
@@ -885,8 +874,7 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertTrue(insertedIntoLiveField)
         XCTAssertEqual(liveFocusWrites, ["live"])
 
-        // Fallback preserved: a failed live read (timeout, no element) still
-        // reaches the captured element rather than giving up on Accessibility.
+        // A failed live read cannot authorize writing to the stale capture.
         var failedReadWrites: [String] = []
         let insertedIntoCapturedField = try await service.insertViaAccessibilityPreferringLiveFocus(
             "transcript",
@@ -897,8 +885,8 @@ final class AppEnvironmentTests: XCTestCase {
                 return box == nil ? .notInserted : .inserted
             }
         )
-        XCTAssertTrue(insertedIntoCapturedField)
-        XCTAssertEqual(failedReadWrites, ["none", "captured"])
+        XCTAssertFalse(insertedIntoCapturedField)
+        XCTAssertEqual(failedReadWrites, ["none"])
 
         // A live element that refuses the write (GPU terminals report AXGroup)
         // must fall through to the paste path, never to the stale element.
@@ -915,8 +903,7 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertFalse(usedAccessibility)
         XCTAssertEqual(refusedWrites, ["live"])
 
-        // Revoked Accessibility permission still surfaces, after the captured
-        // element got its fallback attempt.
+        // Revoked Accessibility permission surfaces without a stale write.
         var disabledWrites: [String] = []
         do {
             _ = try await service.insertViaAccessibilityPreferringLiveFocus(
@@ -930,18 +917,28 @@ final class AppEnvironmentTests: XCTestCase {
             )
             XCTFail("Expected .apiDisabled to map to accessibilityPermissionDenied")
         } catch TextInsertionError.accessibilityPermissionDenied {
-            XCTAssertEqual(disabledWrites, ["none", "captured"])
+            XCTAssertEqual(disabledWrites, ["none"])
+        }
+
+        var uncertainWrites = 0
+        do {
+            _ = try await service.insertViaAccessibilityPreferringLiveFocus(
+                "transcript", into: target,
+                readFocusedElement: { _ in (liveElement, .success) },
+                write: { _, _ in uncertainWrites += 1; return .uncertain }
+            )
+            XCTFail("An unconfirmed write must not continue to another insertion strategy")
+        } catch TextInsertionError.insertionUncertain {
+            XCTAssertEqual(uncertainWrites, 1)
         }
     }
 
-    // P1-3: Secure Input makes the window server drop the synthetic Cmd+V, so
-    // the paste silently no-oped and the delayed restore then wiped the
-    // transcript off the clipboard as well — the dictation vanished with no
-    // error. The gate must keep the transcript and report the reason instead.
-    func testSecureInputActiveKeepsTranscriptOnClipboardAndThrows() {
+    // Protected input must not leak dictated text to clipboard managers.
+    func testSecureInputActivePreservesClipboardAndThrows() {
         let pasteboard = NSPasteboard.withUniqueName()
         pasteboard.clearContents()
         pasteboard.setString("user clipboard", forType: .string)
+        let originalChangeCount = pasteboard.changeCount
         let service = TextInsertionService()
         service.secureInputActive = { true }
 
@@ -949,9 +946,8 @@ final class AppEnvironmentTests: XCTestCase {
             try service.retainTranscriptIfSecureInputActive("dictated transcript", pasteboard: pasteboard)
             XCTFail("Expected the Secure Input gate to block the synthetic paste")
         } catch TextInsertionError.secureInputActive {
-            // The transcript stays available for a manual ⌘V, and no restore is
-            // pending that could erase it ~900 ms later.
-            XCTAssertEqual(pasteboard.string(forType: .string), "dictated transcript")
+            XCTAssertEqual(pasteboard.string(forType: .string), "user clipboard")
+            XCTAssertEqual(pasteboard.changeCount, originalChangeCount)
             XCTAssertFalse(service.hasPendingClipboardRestore)
         } catch {
             XCTFail("Unexpected error: \(error)")
@@ -981,7 +977,7 @@ final class AppEnvironmentTests: XCTestCase {
         keep.writeTranscriptText("dictated transcript")
         XCTAssertEqual(keep.string(forType: .string), "dictated transcript")
         XCTAssertNotNil(keep.data(forType: NSPasteboard.concealedTranscriptType))
-        // The Secure-Input / keep-in-clipboard case must NOT masquerade as
+        // The explicit keep-in-clipboard case must NOT masquerade as
         // transient — the user pastes it manually at their own pace.
         XCTAssertNil(keep.data(forType: NSPasteboard.transientTranscriptType))
 
@@ -1080,7 +1076,7 @@ final class AppEnvironmentTests: XCTestCase {
     }
 
     func testUpdateControllerStaysUnconfiguredWithoutAPublicKey() throws {
-        final class KeylessBundle: Bundle {
+        final class KeylessBundle: Bundle, @unchecked Sendable {
             override func object(forInfoDictionaryKey key: String) -> Any? { nil }
         }
 
@@ -1150,7 +1146,7 @@ final class AppEnvironmentTests: XCTestCase {
     }
 
     // P2-7: `startupError` (fatal init diagnostic; persistent alert/banner)
-    // and `operationError` (recoverable runtime failure; auto-dismissing
+    // and `operationError` (recoverable runtime failure; persistent
     // toast) are now separate channels. On HEAD every transient failure —
     // a failed history delete, a rejected credential save, a launch-at-login
     // registration error, a hotkey re-registration after a permission
@@ -1179,11 +1175,11 @@ final class AppEnvironmentTests: XCTestCase {
             "A transient operation failure must not overwrite the fatal startup diagnostic (audit P2-7)"
         )
         XCTAssertEqual(
-            env.operationError, "History record could not be deleted",
+            env.operationError, AppLocalization.error(TransientFailure(), language: env.settings.uiLanguage),
             "A transient operation failure must surface on its own channel even while a startup error is pending (audit P2-7)"
         )
 
-        // Dismissal is per-channel: auto-dismissing the toast must leave the
+        // Dismissal is per-channel: dismissing the toast must leave the
         // persistent startup diagnostic on screen, and vice versa.
         env.dismissOperationError()
         XCTAssertNil(env.operationError)
@@ -1192,7 +1188,7 @@ final class AppEnvironmentTests: XCTestCase {
         env.report(TransientFailure())
         env.dismissStartupError()
         XCTAssertNil(env.startupError)
-        XCTAssertEqual(env.operationError, "History record could not be deleted")
+        XCTAssertEqual(env.operationError, AppLocalization.error(TransientFailure(), language: env.settings.uiLanguage))
     }
 
     // P2-14: `initialize()` ran `isReady = true` on BOTH tails, so an init
@@ -1226,11 +1222,11 @@ final class AppEnvironmentTests: XCTestCase {
             "A failed initialize() must not report the app as ready — the coordinator is nil (audit P2-14)"
         )
         XCTAssertEqual(
-            env.degradedReason, "Application Support could not be prepared",
+            env.degradedReason, AppLocalization.error(InitializationFailure(), language: env.settings.uiLanguage),
             "The degraded state must carry the reason so the panel can explain the failure (audit P2-14)"
         )
         XCTAssertEqual(
-            env.startupError, "Application Support could not be prepared",
+            env.startupError, AppLocalization.error(InitializationFailure(), language: env.settings.uiLanguage),
             "The degraded state must still write the fatal channel so the existing banner fires (audit P2-7)"
         )
 

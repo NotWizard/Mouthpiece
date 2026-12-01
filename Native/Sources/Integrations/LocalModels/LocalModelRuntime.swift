@@ -1,6 +1,7 @@
 import Accelerate
 import Darwin
 import Foundation
+import Security
 
 enum LocalModelRuntimeError: LocalizedError, Equatable {
     case binaryMissing(String)
@@ -39,7 +40,8 @@ actor LocalModelRuntime {
         let port: Int
         let model: String
         let apiKey: String?
-        var logURL: URL?
+        var channel: LocalProcessChannel?
+        var diagnosticLog: LocalProcessLog?
         /// Path to the runtime-state record for this server, so a graceful
         /// stop can remove it. Nil when writing the record failed (best
         /// effort — the reaper still handles crash-time orphans).
@@ -51,13 +53,15 @@ actor LocalModelRuntime {
     private var whisper: RunningServer?
     private var parakeet: RunningServer?
     private var qwen: RunningServer?
+    private var operationID: UUID?
+    private var idleTask: Task<Void, Never>?
     /// Audit P1-10: reap orphan model-server subprocesses left behind by a
     /// previous crash/Force-Quit on the first ensure*() call of this
     /// instance. Guarded so a whisper spawn followed by a parakeet spawn
     /// does not rescan the runtime-state directory twice.
     private var didReapOrphans = false
 
-    init(session: URLSession = .shared, fileManager: FileManager = .default) {
+    init(session: URLSession = ProviderHTTP.session, fileManager: FileManager = .default) {
         self.session = session
         self.fileManager = fileManager
     }
@@ -80,34 +84,73 @@ actor LocalModelRuntime {
         settings: AppSettings,
         prompt: String?
     ) async throws -> String {
+        guard operationID == nil else { throw LocalModelRuntimeError.launchFailed("A local transcription is already running.") }
+        let id = UUID()
+        operationID = id
+        idleTask?.cancel()
+        // Only the selected runtime keeps its model resident in memory.
+        for server in [whisper, parakeet, qwen].compactMap(\.self) where server.model != selectedModel(settings) {
+            await stop(server)
+        }
+        defer {
+            if operationID == id {
+                operationID = nil
+                idleTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(300)) } catch { return }
+                    await self?.stopAll()
+                }
+            }
+        }
+        let result: String
+        do {
+        try Task.checkCancellation()
+        guard operationID == id else { throw CancellationError() }
         switch settings.localTranscriptionProvider {
         case .whisper:
-            return try await transcribeWhisper(
+            result = try await transcribeWhisper(
                 wav: WAVEncoder.pcm16Mono(pcm16),
                 model: settings.whisperModel,
                 language: settings.preferredLanguage,
                 prompt: prompt
             )
         case .parakeet:
-            return try await transcribeParakeet(
+            result = try await transcribeParakeet(
                 pcm16: pcm16,
                 model: settings.parakeetModel.isEmpty ? "parakeet-tdt-0.6b-v3" : settings.parakeetModel
             )
         case .qwen:
-            return try await transcribeQwen(
+            result = try await transcribeQwen(
                 wav: WAVEncoder.pcm16Mono(pcm16),
                 model: settings.qwenASRModel,
                 language: settings.preferredLanguage,
                 prompt: prompt
             )
         }
+        try Task.checkCancellation()
+        guard operationID == id else { throw CancellationError() }
+        return result
+        } catch {
+            if operationID == id { await stopAll() }
+            throw error
+        }
     }
 
-    func stopAll() {
-        [whisper, parakeet, qwen].compactMap(\.self).forEach { stop($0) }
+    private func selectedModel(_ settings: AppSettings) -> String {
+        switch settings.localTranscriptionProvider {
+        case .whisper: settings.whisperModel
+        case .parakeet: settings.parakeetModel.isEmpty ? "parakeet-tdt-0.6b-v3" : settings.parakeetModel
+        case .qwen: settings.qwenASRModel
+        }
+    }
+
+    func stopAll() async {
+        operationID = nil
+        idleTask?.cancel()
+        let servers = [whisper, parakeet, qwen].compactMap(\.self)
         whisper = nil
         parakeet = nil
         qwen = nil
+        for server in servers { await stop(server) }
     }
 
     private func transcribeWhisper(
@@ -125,7 +168,8 @@ actor LocalModelRuntime {
                 "language": language,
                 "prompt": prompt,
                 "response_format": "json",
-            ]
+            ],
+            bearerToken: server.apiKey
         )
     }
 
@@ -152,37 +196,33 @@ actor LocalModelRuntime {
 
     private func transcribeParakeet(pcm16: Data, model: String) async throws -> String {
         let server = try await ensureParakeet(model: model)
+        guard let channel = server.channel else { throw LocalModelRuntimeError.invalidResponse("Missing private model channel") }
         let segments = pcm16.chunked(maximumBytes: 15 * 16_000 * 2)
         var results: [String] = []
         for segment in segments where Self.rms(ofPCM16: segment) >= 0.001 {
-            let task = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(server.port)")!)
-            task.resume()
-            defer { task.cancel(with: .normalClosure, reason: nil) }
             var message = Data()
-            message.appendLittleEndian(Int32(16_000))
-            let floatSamples = Self.float32Samples(fromPCM16: segment)
-            message.appendLittleEndian(Int32(floatSamples.count))
-            message.append(floatSamples)
-            try await task.send(.data(message))
-            // A wedged sherpa-onnx process (memory pressure, corrupt model)
-            // otherwise leaves this receive waiting forever.
-            let response = try await task.receive(timeout: .seconds(60))
-            let text: String
-            switch response {
-            case .string(let value): text = value
-            case .data(let value): text = String(decoding: value, as: UTF8.self)
-            @unknown default: text = ""
+            message.appendLittleEndian(UInt32(segment.count))
+            message.append(segment)
+            try Task.checkCancellation()
+            try await channel.write(message)
+            let response = try await channel.nextLine(timeout: 60)
+            guard let payload = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
+                  let text = payload["text"] as? String else {
+                throw LocalModelRuntimeError.invalidResponse("Malformed local transcript")
             }
-            try await task.send(.string("Done"))
-            results.append(Self.transcript(from: Data(text.utf8)))
+            results.append(text.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return results.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     private func ensureWhisper(model: String, language: String) async throws -> RunningServer {
-        runReaperIfNeeded()
+        let expectedOperation = operationID
+        await runReaperIfNeeded()
+        guard expectedOperation != nil, expectedOperation == operationID else { throw CancellationError() }
         if let whisper, whisper.process.isRunning, whisper.model == model { return whisper }
-        if let whisper { stop(whisper) }
+        if let whisper { await stop(whisper) }
+        try Task.checkCancellation()
+        guard expectedOperation == operationID else { throw CancellationError() }
         guard let binary = binaryURL(for: .whisper) else {
             throw LocalModelRuntimeError.binaryMissing(Self.binaryName(for: .whisper))
         }
@@ -191,6 +231,9 @@ actor LocalModelRuntime {
             throw LocalModelRuntimeError.modelMissing(model)
         }
         let port = try availablePort(in: 8178...8199)
+        let apiKey = UUID().uuidString
+        var environment = Self.subprocessEnvironment()
+        environment["MOUTHPIECE_LOCAL_API_KEY"] = apiKey
         let server = try launch(
             executable: binary,
             arguments: [
@@ -201,22 +244,29 @@ actor LocalModelRuntime {
             ],
             port: port,
             model: model,
-            kind: "whisper"
+            kind: "whisper",
+            apiKey: apiKey,
+            environment: environment
         )
+        whisper = server
         do {
-            try await waitForHTTP(server: server, paths: ["/"], timeout: .seconds(60))
+            try await waitForHTTP(server: server, paths: ["/health"], timeout: .seconds(60), bearerToken: apiKey)
         } catch {
-            stop(server)
+            await stop(server)
             throw error
         }
-        whisper = server
+        guard expectedOperation == operationID else { await stop(server); throw CancellationError() }
         return server
     }
 
     private func ensureParakeet(model: String) async throws -> RunningServer {
-        runReaperIfNeeded()
+        let expectedOperation = operationID
+        await runReaperIfNeeded()
+        guard expectedOperation != nil, expectedOperation == operationID else { throw CancellationError() }
         if let parakeet, parakeet.process.isRunning, parakeet.model == model { return parakeet }
-        if let parakeet { stop(parakeet) }
+        if let parakeet { await stop(parakeet) }
+        try Task.checkCancellation()
+        guard expectedOperation == operationID else { throw CancellationError() }
         guard let binary = binaryURL(for: .parakeet) else {
             throw LocalModelRuntimeError.binaryMissing(Self.binaryName(for: .parakeet))
         }
@@ -224,36 +274,45 @@ actor LocalModelRuntime {
         guard modelIsValid(provider: .parakeet, model: model, url: modelURL) else {
             throw LocalModelRuntimeError.modelMissing(model)
         }
-        let port = try availablePort(in: 6006...6029)
+        let channel = LocalProcessChannel()
         let server = try launch(
             executable: binary,
             arguments: [
-                "--tokens=\(modelURL.appendingPathComponent("tokens.txt").path)",
-                "--encoder=\(modelURL.appendingPathComponent("encoder.int8.onnx").path)",
-                "--decoder=\(modelURL.appendingPathComponent("decoder.int8.onnx").path)",
-                "--joiner=\(modelURL.appendingPathComponent("joiner.int8.onnx").path)",
-                "--port=\(port)",
-                "--num-threads=\(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount * 3 / 4)))",
+                modelURL.appendingPathComponent("tokens.txt").path,
+                modelURL.appendingPathComponent("encoder.int8.onnx").path,
+                modelURL.appendingPathComponent("decoder.int8.onnx").path,
+                modelURL.appendingPathComponent("joiner.int8.onnx").path,
+                String(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount * 3 / 4))),
             ],
-            port: port,
+            port: 0,
             model: model,
-            kind: "parakeet"
+            kind: "parakeet",
+            channel: channel
         )
+        parakeet = server
         do {
-            try await waitForPort(server: server, timeout: .seconds(60))
+            let ready = try await channel.nextLine(timeout: 60)
+            guard let payload = try? JSONSerialization.jsonObject(with: ready) as? [String: Any],
+                  payload["ready"] as? Bool == true else {
+                throw LocalModelRuntimeError.invalidResponse("Model did not confirm readiness")
+            }
         } catch {
-            stop(server)
+            await stop(server)
             throw error
         }
-        parakeet = server
+        guard expectedOperation == operationID else { await stop(server); throw CancellationError() }
         return server
     }
 
     private func ensureQwen(model: String) async throws -> RunningServer {
 #if arch(arm64)
-        runReaperIfNeeded()
+        let expectedOperation = operationID
+        await runReaperIfNeeded()
+        guard expectedOperation != nil, expectedOperation == operationID else { throw CancellationError() }
         if let qwen, qwen.process.isRunning, qwen.model == model { return qwen }
-        if let qwen { stop(qwen) }
+        if let qwen { await stop(qwen) }
+        try Task.checkCancellation()
+        guard expectedOperation == operationID else { throw CancellationError() }
         guard let binary = binaryURL(for: .qwen) else {
             throw LocalModelRuntimeError.binaryMissing(Self.binaryName(for: .qwen))
         }
@@ -264,17 +323,23 @@ actor LocalModelRuntime {
         let port = try availablePort(in: 6030...6059)
         let apiKey = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let qwenModelsDirectory = modelURL.deletingLastPathComponent().deletingLastPathComponent()
-        var environment = ProcessInfo.processInfo.environment
+        var environment = Self.subprocessEnvironment()
         environment["HF_HOME"] = qwenModelsDirectory.path
         environment["HF_HUB_CACHE"] = qwenModelsDirectory.appendingPathComponent("hub").path
         environment["HUGGINGFACE_HUB_CACHE"] = environment["HF_HUB_CACHE"]
         environment["TRANSFORMERS_CACHE"] = qwenModelsDirectory.appendingPathComponent("transformers").path
         environment["TOKENIZERS_PARALLELISM"] = "false"
+        environment["MLX_ASR_API_KEY"] = apiKey
+        environment["HF_HUB_OFFLINE"] = "1"
+        guard let revision = LocalModelCatalog.descriptor(provider: .qwen, id: model)?.remoteRevision else {
+            throw LocalModelRuntimeError.modelMissing(model)
+        }
+        let snapshot = modelURL.appendingPathComponent("snapshots/\(revision)")
         let server = try launch(
             executable: binary,
             arguments: [
                 "serve", "--host", "127.0.0.1", "--port", String(port),
-                "--api-key", apiKey, "--model", qwenModelID(model),
+                "--model", snapshot.path,
             ],
             port: port,
             model: model,
@@ -282,18 +347,20 @@ actor LocalModelRuntime {
             apiKey: apiKey,
             environment: environment
         )
+        qwen = server
         do {
             try await waitForHTTP(
                 server: server,
-                paths: ["/health", "/v1/models"],
+                paths: ["/v1/models"],
                 timeout: .seconds(120),
-                bearerToken: apiKey
+                bearerToken: apiKey,
+                expectedModel: snapshot.path
             )
         } catch {
-            stop(server)
+            await stop(server)
             throw error
         }
-        qwen = server
+        guard expectedOperation == operationID else { await stop(server); throw CancellationError() }
         return server
 #else
         throw LocalModelRuntimeError.unsupported("Qwen ASR MLX requires an Apple Silicon Mac.")
@@ -307,7 +374,8 @@ actor LocalModelRuntime {
         model: String,
         kind: String,
         apiKey: String? = nil,
-        environment: [String: String]? = nil
+        environment: [String: String]? = nil,
+        channel: LocalProcessChannel? = nil
     ) throws -> RunningServer {
         // Pre-launch defence-in-depth (audit P1-9, option 3): refuse any
         // resolved binary that lives outside Bundle.main.resourceURL. The
@@ -317,35 +385,18 @@ actor LocalModelRuntime {
         // candidate. In DEBUG the check is off by default so engineers
         // can iterate against locally-built model servers; a unit test
         // flips `testForceBundleOnly` to exercise the release policy.
-#if DEBUG
-        let enforceContainment = Self.testForceBundleOnly
-#else
-        let enforceContainment = true
-#endif
-        if enforceContainment, !Self.isBinaryInsideMainBundle(executable) {
-            throw LocalModelRuntimeError.binaryVerificationFailed(executable)
-        }
+        try Self.validateRuntimeExecutable(executable)
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
         process.currentDirectoryURL = FileManager.default.temporaryDirectory
-        process.environment = environment
-        // Discarding output made startup failures undiagnosable ("timed out"
-        // with no clue); keep the last launch's log per model instead.
-        var logURL: URL?
-        let logDirectory = AppPaths.logsDirectory
-        let candidate = logDirectory.appendingPathComponent("local-model-\(model).log")
-        try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: candidate.path, contents: nil)
-        if let handle = FileHandle(forWritingAtPath: candidate.path) {
-            process.standardOutput = handle
-            process.standardError = handle
-            logURL = candidate
-        } else {
-            let null = FileHandle(forWritingAtPath: "/dev/null")
-            process.standardOutput = null
-            process.standardError = null
-        }
+        process.environment = environment ?? Self.subprocessEnvironment()
+        // Keep only a bounded, in-memory diagnostic tail. Model subprocesses
+        // must not silently persist dictated text while diagnostic logs are off.
+        let diagnosticLog = LocalProcessLog()
+        process.standardError = diagnosticLog.pipe
+        process.standardOutput = channel?.output ?? diagnosticLog.pipe
+        if let channel { process.standardInput = channel.input }
         do {
             try process.run()
         } catch {
@@ -366,15 +417,14 @@ actor LocalModelRuntime {
             port: port,
             model: model,
             apiKey: apiKey,
-            logURL: logURL,
+            channel: channel,
+            diagnosticLog: diagnosticLog,
             stateURL: stateURL
         )
     }
 
     private nonisolated static func startupDiagnostics(_ server: RunningServer) -> String {
-        guard let logURL = server.logURL,
-              let data = try? Data(contentsOf: logURL), !data.isEmpty else { return "" }
-        let tail = String(decoding: data.suffix(600), as: UTF8.self)
+        let tail = LogRedactor.redact(server.diagnosticLog?.tail ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return tail.isEmpty ? "" : " — \(tail)"
     }
@@ -383,11 +433,13 @@ actor LocalModelRuntime {
         server: RunningServer,
         paths: [String],
         timeout: Duration,
-        bearerToken: String? = nil
+        bearerToken: String? = nil,
+        expectedModel: String? = nil
     ) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
         while clock.now < deadline {
+            try Task.checkCancellation()
             guard server.process.isRunning else {
                 throw LocalModelRuntimeError.launchFailed(
                     "process exited during startup" + Self.startupDiagnostics(server)
@@ -397,31 +449,19 @@ actor LocalModelRuntime {
                 var request = URLRequest(url: URL(string: "http://127.0.0.1:\(server.port)\(path)")!)
                 request.timeoutInterval = 2
                 if let bearerToken { request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization") }
-                if let (_, response) = try? await session.data(for: request),
+                if let (data, response) = try? await ProviderHTTP.data(for: request, session: session),
                    let http = response as? HTTPURLResponse,
-                   (200..<500).contains(http.statusCode) {
-                    return
+                   (200..<300).contains(http.statusCode),
+                   let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let expectedModel {
+                        let models = payload["data"] as? [[String: Any]] ?? []
+                        if models.contains(where: { $0["id"] as? String == expectedModel }) { return }
+                    } else if payload["status"] as? String == "ok" { return }
                 }
             }
             try await Task.sleep(for: .milliseconds(150))
         }
-        stop(server)
-        throw LocalModelRuntimeError.startupTimedOut(server.model + Self.startupDiagnostics(server))
-    }
-
-    private func waitForPort(server: RunningServer, timeout: Duration) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: timeout)
-        while clock.now < deadline {
-            guard server.process.isRunning else {
-                throw LocalModelRuntimeError.launchFailed(
-                    "process exited during startup" + Self.startupDiagnostics(server)
-                )
-            }
-            if !Self.isPortAvailable(server.port) { return }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        stop(server)
+        await stop(server)
         throw LocalModelRuntimeError.startupTimedOut(server.model + Self.startupDiagnostics(server))
     }
 
@@ -452,9 +492,9 @@ actor LocalModelRuntime {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         if let bearerToken { request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization") }
         request.httpBody = body
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw LocalModelRuntimeError.invalidResponse(String(decoding: data, as: UTF8.self))
+            throw LocalModelRuntimeError.invalidResponse(ProviderErrorSanitizer.message(from: data, statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0))
         }
         return Self.transcript(from: data)
     }
@@ -467,7 +507,7 @@ actor LocalModelRuntime {
     private func modelURLs(for provider: LocalTranscriptionProvider, model: String) -> [URL] {
         switch provider {
         case .whisper:
-            let filename = model.hasSuffix(".bin") ? model : "ggml-\(model == "large" ? "large-v3" : model).bin"
+            let filename = LocalModelCatalog.descriptor(provider: .whisper, id: model)?.localFileName ?? "unsupported-model"
             return [AppPaths.whisperModelsDirectory, AppPaths.legacyWhisperModelsDirectory]
                 .map { $0.appendingPathComponent(filename) }
         case .parakeet:
@@ -496,14 +536,40 @@ actor LocalModelRuntime {
         case .parakeet:
             return LocalModelInstallationService.parakeetModelIsComplete(url, fileManager: fileManager)
         case .qwen:
-            return LocalModelInstallationService.qwenCacheIsComplete(url, fileManager: fileManager)
+            return LocalModelInstallationService.qwenCacheIsComplete(url,
+                expectedRevision: LocalModelCatalog.descriptor(provider: .qwen, id: model)?.remoteRevision,
+                fileManager: fileManager)
         }
     }
 
     private func binaryURL(for provider: LocalTranscriptionProvider) -> URL? {
         Self.binaryCandidateURLs(for: provider).first {
-            fileManager.isExecutableFile(atPath: $0.path)
+            fileManager.isExecutableFile(atPath: $0.path) && (try? Self.validateRuntimeExecutable($0)) != nil
         }
+    }
+
+    nonisolated static func validateRuntimeExecutable(_ executable: URL) throws {
+        #if DEBUG
+        let enforceContainment = testForceBundleOnly
+        #else
+        let enforceContainment = true
+        #endif
+        if enforceContainment, (!isBinaryInsideMainBundle(executable) || !hasReleaseSignature(executable)) {
+            throw LocalModelRuntimeError.binaryVerificationFailed(executable)
+        }
+    }
+
+    nonisolated static func subprocessEnvironment(allowNetworkConfiguration: Bool = false) -> [String: String] {
+        let inherited = ProcessInfo.processInfo.environment
+        var allowed = ["HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
+        if allowNetworkConfiguration {
+            allowed += ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+                        "https_proxy", "http_proxy", "all_proxy", "no_proxy",
+                        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"]
+        }
+        var environment = Dictionary(uniqueKeysWithValues: allowed.compactMap { key in inherited[key].map { (key, $0) } })
+        environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        return environment
     }
 
     // MARK: - Binary resolution (audit P1-9 defence-in-depth)
@@ -580,13 +646,24 @@ actor LocalModelRuntime {
         _ url: URL,
         bundle: Bundle = .main
     ) -> Bool {
-        guard let resourceURL = bundle.resourceURL?.standardizedFileURL else { return false }
+        guard let resourceURL = bundle.resourceURL?.resolvingSymlinksInPath().standardizedFileURL else { return false }
         let base = resourceURL.path
-        let target = url.standardizedFileURL.path
+        let target = url.resolvingSymlinksInPath().standardizedFileURL.path
         // The trailing "/" prevents a sibling path that only prefixes the
         // resource-URL string (e.g. `.../Contents/Resources.evil/...`) from
         // sneaking through.
         return target == base || target.hasPrefix(base + "/")
+    }
+
+    private nonisolated static func hasReleaseSignature(_ url: URL) -> Bool {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        // The same stable release certificate enforced by sign-native-app.sh.
+        let expression = "certificate root = H\"DB4FFD2432826CB4DA396D12CD2B3193E51448D7\""
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
+              let code, let requirement else { return false }
+        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess
     }
 
 #if DEBUG
@@ -614,7 +691,7 @@ actor LocalModelRuntime {
 #endif
         return switch provider {
         case .whisper: "whisper-server-darwin-\(architecture)"
-        case .parakeet: "sherpa-onnx-ws-darwin-\(architecture)"
+        case .parakeet: "sherpa-onnx-ipc-darwin-\(architecture)"
         case .qwen: "mlx-qwen3-asr"
         }
     }
@@ -646,19 +723,6 @@ actor LocalModelRuntime {
         }
     }
 
-    private nonisolated static func float32Samples(fromPCM16 pcm: Data) -> Data {
-        let count = pcm.count / MemoryLayout<Int16>.size
-        guard count > 0 else { return Data() }
-        var floats = [Float](repeating: 0, count: count)
-        pcm.withUnsafeBytes { raw in
-            let samples = raw.bindMemory(to: Int16.self)
-            vDSP_vflt16(samples.baseAddress!, 1, &floats, 1, vDSP_Length(count))
-        }
-        var scale = Float(1.0 / 32768.0)
-        vDSP_vsmul(floats, 1, &scale, &floats, 1, vDSP_Length(count))
-        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
-    }
-
     private nonisolated static func rms(ofPCM16 pcm: Data) -> Double {
         let count = pcm.count / MemoryLayout<Int16>.size
         guard count > 0 else { return 0 }
@@ -680,26 +744,36 @@ actor LocalModelRuntime {
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func stop(_ server: RunningServer) {
-        Self.terminate(server.process)
+    private func stop(_ server: RunningServer) async {
+        server.channel?.fail(CancellationError())
+        await Self.terminate(server.process)
         // Audit P1-10: a graceful stop removes the runtime-state record so
         // the next launch's reaper does not chase a pid we already killed.
-        if let stateURL = server.stateURL {
+        if !server.process.isRunning, let stateURL = server.stateURL {
             try? fileManager.removeItem(at: stateURL)
         }
     }
 
-    nonisolated static func terminate(_ process: Process, gracePeriod: TimeInterval = 0.5) {
+    nonisolated static func terminate(_ process: Process, gracePeriod: TimeInterval = 0.5) async {
         guard process.isRunning else { return }
+        let identity = processStartIdentity(process.processIdentifier)
         process.terminate()
         let deadline = Date().addingTimeInterval(gracePeriod)
         while process.isRunning, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.01)
+            await terminationPause()
         }
-        if process.isRunning {
+        if process.isRunning, let identity, processStartIdentity(process.processIdentifier) == identity {
             Darwin.kill(process.processIdentifier, SIGKILL)
         }
-        process.waitUntilExit()
+        let killedDeadline = Date().addingTimeInterval(0.5)
+        while process.isRunning, Date() < killedDeadline { await terminationPause() }
+    }
+
+    private nonisolated static func terminationPause() async {
+        // Cleanup still waits without spinning when its parent task is cancelled.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.01) { continuation.resume() }
+        }
     }
 
     // MARK: - Orphan reaper (audit P1-10)
@@ -715,6 +789,7 @@ actor LocalModelRuntime {
         let executable: String
         let model: String
         let launchedAt: Date
+        let processStart: String?
     }
 
     /// Writes the runtime-state record atomically. Failure is best-effort
@@ -737,7 +812,8 @@ actor LocalModelRuntime {
                 port: port,
                 executable: executable.path,
                 model: model,
-                launchedAt: Date()
+                launchedAt: Date(),
+                processStart: processStartIdentity(childPID)
             )
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .secondsSince1970
@@ -750,10 +826,10 @@ actor LocalModelRuntime {
         }
     }
 
-    private func runReaperIfNeeded() {
+    private func runReaperIfNeeded() async {
         guard !didReapOrphans else { return }
         didReapOrphans = true
-        Self.reapOrphanServers()
+        await Self.reapOrphanServers()
     }
 
     /// Scans `directory` for runtime-state records whose owning Mouthpiece
@@ -765,7 +841,7 @@ actor LocalModelRuntime {
     nonisolated static func reapOrphanServers(
         directory: URL = AppPaths.runtimeStateDirectory,
         fileManager: FileManager = .default
-    ) {
+    ) async {
         guard let entries = try? fileManager.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil
         ) else { return }
@@ -792,13 +868,14 @@ actor LocalModelRuntime {
             // different program, do NOT signal it — we could kill a shell,
             // an editor, anything. proc_pidpath is the resolving check.
             guard Self.pidHasExecutable(childPID, expected: record.executable) else { continue }
+            guard let recordedStart = record.processStart, Self.processStartIdentity(childPID) == recordedStart else { continue }
             _ = Darwin.kill(childPID, SIGTERM)
             let deadline = Date().addingTimeInterval(0.5)
             while Date() < deadline {
                 if Darwin.kill(childPID, 0) != 0, errno == ESRCH { break }
-                Thread.sleep(forTimeInterval: 0.02)
+                await terminationPause()
             }
-            if Darwin.kill(childPID, 0) == 0 {
+            if Darwin.kill(childPID, 0) == 0, Self.processStartIdentity(childPID) == recordedStart {
                 _ = Darwin.kill(childPID, SIGKILL)
             }
         }
@@ -817,6 +894,15 @@ actor LocalModelRuntime {
         guard length > 0 else { return false }
         return String(cString: buffer) == expected
     }
+
+    nonisolated static func processStartIdentity(_ pid: Int32) -> String? {
+        var info = proc_bsdinfo()
+        let count = withUnsafeMutablePointer(to: &info) {
+            proc_pidinfo(pid, 3, 0, UnsafeMutableRawPointer($0), Int32(MemoryLayout<proc_bsdinfo>.size))
+        }
+        guard count == MemoryLayout<proc_bsdinfo>.size else { return nil }
+        return "\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
+    }
 }
 
 /// libproc.h forward declaration — avoids a bridging-header change just to
@@ -827,6 +913,9 @@ private func proc_pidpath(
     _ buffer: UnsafeMutableRawPointer?,
     _ buffersize: UInt32
 ) -> Int32
+
+@_silgen_name("proc_pidinfo")
+private func proc_pidinfo(_ pid: Int32, _ flavor: Int32, _ arg: UInt64, _ buffer: UnsafeMutableRawPointer, _ size: Int32) -> Int32
 
 private extension Data {
     func chunked(maximumBytes: Int) -> [Data] {

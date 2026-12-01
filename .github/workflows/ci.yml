@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
   schedule:
     # Weekly upstream smoke test (Monday 03:17 UTC), see `upstream-smoke` job.
     - cron: "17 3 * * 1"
@@ -14,8 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test:
@@ -76,6 +77,10 @@ jobs:
             -enableCodeCoverage YES test \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Report hosted runner Metal availability
+        run: |
+          xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "metal-device-unavailable" : "metal-device-available")'
+
       # P1-15: gate the workflow on the executed / skipped / failed counts.
       # Without this the whole `test` step can pass even if every high-value
       # test XCTSkip'd because the keychain / SecurityAgent was unreachable
@@ -86,42 +91,9 @@ jobs:
           set -euo pipefail
           BUNDLE=.build/test-results/Mouthpiece.xcresult
           SUMMARY=.build/test-results/summary.json
-          FLOOR=128
+          FLOOR=220
           xcrun xcresulttool get test-results summary --path "$BUNDLE" > "$SUMMARY"
-          python3 - "$SUMMARY" "$FLOOR" <<'EOF'
-          import json, sys
-          summary_path, floor = sys.argv[1], int(sys.argv[2])
-          with open(summary_path) as f:
-              summary = json.load(f)
-          total = int(summary.get("totalTestCount", 0))
-          passed = int(summary.get("passedTests", 0))
-          failed = int(summary.get("failedTests", 0))
-          skipped = int(summary.get("skippedTests", 0))
-          expected_failures = int(summary.get("expectedFailures", 0))
-          print(
-              f"total={total} passed={passed} failed={failed} "
-              f"skipped={skipped} expectedFailures={expected_failures} floor={floor}"
-          )
-          errors = []
-          if failed > 0:
-              errors.append(f"{failed} test(s) failed")
-          if skipped > 0:
-              errors.append(
-                  f"{skipped} test(s) XCTSkip'd — the CI runner cannot exercise a "
-                  "test the release build ships (audit P1-15). Grant the missing "
-                  "permission on the runner, or add a real test double, before "
-                  "letting this step pass."
-              )
-          if total < floor:
-              errors.append(
-                  f"total executed tests {total} is below the floor {floor} — "
-                  "a whole test class or method may have been silently dropped"
-              )
-          if errors:
-              for message in errors:
-                  print(f"::error::{message}")
-              sys.exit(1)
-          EOF
+          python3 scripts/verify-test-results.py "$SUMMARY" "$FLOOR"
 
       - name: Report coverage summary
         run: |
@@ -134,11 +106,14 @@ jobs:
           EOF
 
       - name: Upload xcresult bundle
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: xcresult-${{ matrix.runner }}
-          path: .build/test-results/Mouthpiece.xcresult
+          path: |
+            .build/test-results/Mouthpiece.xcresult
+            .build/test-results/summary.json
+            .build/coverage.json
           if-no-files-found: ignore
 
       - name: Verify scripts
@@ -178,6 +153,7 @@ jobs:
         run: |
           xcodebuild -project Mouthpiece.xcodeproj -scheme Mouthpiece \
             -configuration Debug -derivedDataPath .build/xcode-intel \
+            -resultBundlePath .build/test-results/Intel.xcresult \
             -skip-testing:MouthpieceTests/CorrectionCaptureLiveTests \
             -clonedSourcePackagesDirPath .build/spm-packages test \
             ARCHS=x86_64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
@@ -185,6 +161,20 @@ jobs:
             -configuration Release -destination 'generic/platform=macOS' \
             -clonedSourcePackagesDirPath .build/spm-packages build \
             ARCHS=x86_64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
+
+      - name: Gate Intel test execution
+        run: |
+          xcrun xcresulttool get test-results summary --path .build/test-results/Intel.xcresult > .build/test-results/intel-summary.json
+          python3 scripts/verify-test-results.py .build/test-results/intel-summary.json
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: xcresult-intel
+          path: |
+            .build/test-results/Intel.xcresult
+            .build/test-results/intel-summary.json
+          if-no-files-found: ignore
 
   lint:
     if: github.event_name != 'schedule'
@@ -223,6 +213,10 @@ jobs:
 
       - name: Install build tools
         run: brew install cmake
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.13'
 
       - name: Smoke-test upstream native binary pipeline
         run: scripts/download-native-binaries.sh arm64

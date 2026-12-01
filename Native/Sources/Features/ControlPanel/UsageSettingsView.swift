@@ -11,7 +11,7 @@ struct UsageSettingsView: View {
         SettingsPage(title: "general.title", subtitle: "general.subtitle") {
             SettingsSection(title: "general.interface") {
                 SettingsRow(icon: "globe", title: "general.language") {
-                    Picker("", selection: settingBinding(environment, \.uiLanguage)) {
+                    Picker("general.language", selection: settingBinding(environment, \.uiLanguage)) {
                         Text("language.system").tag(UILanguage.system)
                         Text("language.zhHans").tag(UILanguage.simplifiedChinese)
                         Text("language.zhHant").tag(UILanguage.traditionalChinese)
@@ -21,7 +21,7 @@ struct UsageSettingsView: View {
                     .frame(width: 160, alignment: .trailing)
                 }
                 SettingsRow(icon: "circle.lefthalf.filled", title: "general.appearance", showsDivider: false) {
-                    Picker("", selection: settingBinding(environment, \.theme)) {
+                    Picker("general.appearance", selection: settingBinding(environment, \.theme)) {
                         Text("appearance.system").tag(AppTheme.system)
                         Text("appearance.light").tag(AppTheme.light)
                         Text("appearance.dark").tag(AppTheme.dark)
@@ -36,7 +36,7 @@ struct UsageSettingsView: View {
                     HotkeyRecorder(value: settingBinding(environment, \.dictationKey))
                 }
                 SettingsRow(icon: "hand.tap", title: "general.hotkeyBehavior") {
-                    Picker("", selection: settingBinding(environment, \.hotkeyBehavior)) {
+                    Picker("general.hotkeyBehavior", selection: settingBinding(environment, \.hotkeyBehavior)) {
                         Text("hotkey.automatic").tag(HotkeyBehavior.automatic)
                         Text("hotkey.toggle").tag(HotkeyBehavior.toggle)
                         Text("hotkey.pushToTalk").tag(HotkeyBehavior.pushToTalk)
@@ -45,37 +45,37 @@ struct UsageSettingsView: View {
                     .frame(width: 160, alignment: .trailing)
                 }
                 SettingsRow(icon: "power", title: "general.launchAtLogin") {
-                    Toggle("", isOn: settingBinding(environment, \.launchAtLogin))
+                    Toggle("general.launchAtLogin", isOn: settingBinding(environment, \.launchAtLogin))
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
                 }
                 SettingsRow(icon: "dock.rectangle", title: "general.showInDock") {
-                    Toggle("", isOn: dockVisibility)
+                    Toggle("general.showInDock", isOn: dockVisibility)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
                 }
                 SettingsRow(icon: "menubar.rectangle", title: "general.showInMenuBar") {
-                    Toggle("", isOn: menuBarVisibility)
+                    Toggle("general.showInMenuBar", isOn: menuBarVisibility)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
                 }
                 SettingsRow(icon: "escape", title: "general.escapeCancels") {
-                    Toggle("", isOn: settingBinding(environment, \.escapeCancelsRecording))
+                    Toggle("general.escapeCancels", isOn: settingBinding(environment, \.escapeCancelsRecording))
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
                 }
                 SettingsRow(icon: "pause.circle", title: "general.pauseOtherMedia") {
-                    Toggle("", isOn: settingBinding(environment, \.pauseOtherMediaDuringDictation))
+                    Toggle("general.pauseOtherMedia", isOn: settingBinding(environment, \.pauseOtherMediaDuringDictation))
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
                 }
                 SettingsRow(icon: "speaker.wave.2", title: "general.audioCues", showsDivider: !environment.settings.audioCuesEnabled) {
-                    Toggle("", isOn: settingBinding(environment, \.audioCuesEnabled))
+                    Toggle("general.audioCues", isOn: settingBinding(environment, \.audioCuesEnabled))
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -83,7 +83,7 @@ struct UsageSettingsView: View {
                 if environment.settings.audioCuesEnabled {
                     SettingsRow(icon: "music.note", title: "general.soundPreset", showsDivider: false) {
                         HStack(spacing: 8) {
-                            Picker("", selection: settingBinding(environment, \.soundPreset)) {
+                            Picker("general.soundPreset", selection: settingBinding(environment, \.soundPreset)) {
                                 ForEach(AudioCueService.presets) { preset in
                                     Text(LocalizedStringKey(preset.nameKey)).tag(preset.id)
                                 }
@@ -108,7 +108,7 @@ struct UsageSettingsView: View {
                     title: "general.autoPasteTranscription",
                     detail: "general.autoPasteTranscription.detail"
                 ) {
-                    Toggle("", isOn: settingBinding(environment, \.automaticallyPasteTranscription))
+                    Toggle("general.autoPasteTranscription", isOn: settingBinding(environment, \.automaticallyPasteTranscription))
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -119,7 +119,7 @@ struct UsageSettingsView: View {
                     detail: "general.keepInClipboard.detail",
                     showsDivider: false
                 ) {
-                    Toggle("", isOn: settingBinding(environment, \.keepTranscriptionInClipboard))
+                    Toggle("general.keepInClipboard", isOn: settingBinding(environment, \.keepTranscriptionInClipboard))
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -128,7 +128,7 @@ struct UsageSettingsView: View {
 
             SettingsSection(title: "general.microphone") {
                 SettingsRow(icon: "mic", title: "general.inputDevice", showsDivider: false) {
-                    Picker("", selection: settingBinding(environment, \.selectedMicrophoneUID)) {
+                    Picker("general.inputDevice", selection: settingBinding(environment, \.selectedMicrophoneUID)) {
                         Text("general.systemDefault").tag("")
                         ForEach(environment.microphones) { device in
                             Text(device.name).tag(device.id)
@@ -146,7 +146,7 @@ struct UsageSettingsView: View {
                     detail: "general.autoUpdate.detail",
                     showsDivider: false
                 ) {
-                    Toggle("", isOn: $automaticallyDownloadUpdates)
+                    Toggle("general.autoUpdate", isOn: $automaticallyDownloadUpdates)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)

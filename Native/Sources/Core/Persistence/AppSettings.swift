@@ -91,6 +91,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     var cloudTranscriptionModel = "gpt-transcribe"
     var bailianTranscriptionModel = BailianRealtimeProvider.defaultModel
     var cloudTranscriptionBaseURL = "https://api.openai.com/v1"
+    var cloudTranscriptionModelsByProvider: [String: String] = [:]
     var assemblyAIStreaming = true
     var deepgramStreamingEnabled = false
     var sonioxRealtimeEnabled = true
@@ -113,6 +114,10 @@ struct AppSettings: Codable, Equatable, Sendable {
     var correctionLearningEnabled = false
     var correctionLearningSchedule = "count"
     var correctionLearningBatchSize = 50
+    var correctionExcludedApplications: [String] = []
+    var historyEnabled = true
+    var historyRetentionDays = 90
+    var historyMaximumRecords = 2000
     var customPrompt = ""
     var sensitiveAppProtectionEnabled = true
     var sensitiveAppBlockInsertion = true
@@ -144,14 +149,9 @@ struct AppSettings: Codable, Equatable, Sendable {
         if BailianASRModel(rawValue: bailianTranscriptionModel) == nil {
             bailianTranscriptionModel = BailianASRModel.defaultModel.rawValue
         }
-        cloudTranscriptionBaseURL = Self.normalizedURL(
-            cloudTranscriptionBaseURL,
-            fallback: "https://api.openai.com/v1"
-        )
-        reasoningBaseURL = Self.normalizedURL(
-            reasoningBaseURL,
-            fallback: "https://api.openai.com/v1"
-        )
+        // Invalid addresses remain visible for correction; never replace a user's destination.
+        cloudTranscriptionBaseURL = Self.normalizedURL(cloudTranscriptionBaseURL)
+        reasoningBaseURL = Self.normalizedURL(reasoningBaseURL)
         // 翻译结果由文字整理管线产出；历史配置可能残留“翻译开、文字整理关”
         // 的失效组合，归一化为关闭翻译。
         if translationEnabled, !useReasoningModel {
@@ -162,23 +162,54 @@ struct AppSettings: Codable, Equatable, Sendable {
             correctionLearningSchedule = "count"
         }
         correctionLearningBatchSize = max(10, min(100, correctionLearningBatchSize))
+        historyRetentionDays = max(1, min(365, historyRetentionDays))
+        historyMaximumRecords = max(100, min(10_000, historyMaximumRecords))
+        correctionExcludedApplications = Array(Set(correctionExcludedApplications.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }.filter { !$0.isEmpty })).sorted()
     }
 
-    private static func normalizedURL(_ value: String, fallback: String) -> String {
+    func validateEndpoints() throws {
+        if cloudTranscriptionProvider == "custom" {
+            _ = try Self.validatedServiceURL(cloudTranscriptionBaseURL)
+        }
+        if reasoningProvider == "custom" {
+            _ = try Self.validatedServiceURL(reasoningBaseURL)
+        }
+    }
+
+    static func validatedServiceURL(_ value: String) throws -> URL {
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: clean),
               let scheme = components.scheme?.lowercased(),
-              let host = components.host?.lowercased(),
+              let host = components.host?.lowercased(), !host.isEmpty,
+              components.user == nil, components.password == nil,
               components.query == nil,
               components.fragment == nil,
-              scheme == "https" || (scheme == "http" && Self.isLoopbackHost(host)) else {
-            return fallback
+              components.port.map({ (1...65_535).contains($0) }) ?? true,
+              scheme == "https" || (scheme == "http" && Self.isLoopbackHost(host)),
+              let url = components.url else {
+            throw SettingsValidationError.invalidEndpoint
         }
+        return url
+    }
+
+    private static func normalizedURL(_ value: String) -> String {
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (try? validatedServiceURL(clean)) != nil else { return clean }
         return clean.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     private static func isLoopbackHost(_ host: String) -> Bool {
-        host == "localhost" || host == "127.0.0.1" || host == "::1"
+        host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+    }
+}
+
+enum SettingsValidationError: LocalizedError {
+    case invalidEndpoint
+
+    var errorDescription: String? {
+        "Enter an HTTPS service URL, or HTTP on localhost. Credentials, query strings and fragments are not allowed in the address."
     }
 }
 

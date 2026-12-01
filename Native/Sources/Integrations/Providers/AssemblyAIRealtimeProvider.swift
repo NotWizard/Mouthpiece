@@ -6,7 +6,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
     private var receiveTask: Task<Void, Never>?
     private var eventHandler: (@Sendable (RealtimeTranscriptionEvent) -> Void)?
     private var turns: [String] = []
-    private var normalizedTurns: [String] = []
+    private var turnIDs: [Int] = []
     private var terminated = false
     private var ready = false
     private var connectionError: String?
@@ -14,7 +14,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
     private var pendingAudio = RealtimePendingAudioBuffer()
     private var generation = 0
 
-    init(session: URLSession = .shared) { self.session = session }
+    init(session: URLSession = ProviderHTTP.session) { self.session = session }
 
     // The v3 WS API takes keyterms_prompt as a connection query parameter
     // holding a JSON-encoded array. Server limits: at most 100 terms, each 50
@@ -34,8 +34,6 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
         return data.flatMap { String(data: $0, encoding: .utf8) }
     }
 
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws {}
-
     func connect(
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void
@@ -43,7 +41,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
         await cancel()
         eventHandler = onEvent
         turns.removeAll()
-        normalizedTurns.removeAll()
+        turnIDs.removeAll()
         terminated = false
         ready = false
         connectionError = nil
@@ -55,9 +53,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
             URLQueryItem(name: "encoding", value: "pcm_s16le"),
             URLQueryItem(name: "format_turns", value: "true"),
         ]
-        if configuration.language != nil {
-            query.append(URLQueryItem(name: "speech_model", value: "universal-3-6-pro"))
-        }
+        query.append(URLQueryItem(name: "speech_model", value: configuration.model.isEmpty ? "universal-3-6-pro" : configuration.model))
         if let keyterms = Self.keytermsQueryValue(for: configuration.preferredTerms) {
             query.append(URLQueryItem(name: "keyterms_prompt", value: keyterms))
         }
@@ -105,7 +101,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
             await cancel()
             throw RealtimePendingAudioError.leadingAudioDropped
         }
-        guard let socket else { return joinedTranscript() }
+        guard let socket else { throw RealtimeIncompleteError(partialText: joinedTranscript(), reason: "Connection closed before finalization") }
         let generation = self.generation
         try await socket.send(.string(#"{"type":"Terminate"}"#))
         try ensureCurrent(socket: socket, generation: generation)
@@ -121,9 +117,9 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
             await cancel()
             throw BailianRealtimeError.protocolError(connectionError)
         }
-        if !terminatedInTime { RealtimeSocketSession.logFinalizeTimeout(provider: "AssemblyAI") }
         let text = joinedTranscript()
         await cancel()
+        guard terminatedInTime else { throw RealtimeIncompleteError(partialText: text, reason: "AssemblyAI finalization timed out") }
         return text
     }
 
@@ -156,13 +152,14 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
                 case .begin:
                     ready = true
                     try await flushPendingAudio(socket, generation: generation)
-                case .turn(let transcript, let endOfTurn, let isFormatted):
+                case .turn(let transcript, let endOfTurn, let isFormatted, let turnOrder):
                     if endOfTurn {
                         Self.mergeTurn(
                             transcript,
                             isFormatted: isFormatted,
+                            turnOrder: turnOrder,
                             into: &turns,
-                            normalized: &normalizedTurns
+                            ids: &turnIDs
                         )
                         eventHandler?(.final(joinedTranscript()))
                     } else {
@@ -187,7 +184,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
 
     enum ServerMessage: Equatable, Sendable {
         case begin
-        case turn(transcript: String, endOfTurn: Bool, isFormatted: Bool)
+        case turn(transcript: String, endOfTurn: Bool, isFormatted: Bool, turnOrder: Int)
         case termination
         case error(String)
     }
@@ -197,14 +194,16 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
         switch payload["type"] as? String {
         case "Begin": return .begin
         case "Turn":
-            guard let transcript = payload["transcript"] as? String, !transcript.isEmpty else { return nil }
+            guard let transcript = payload["transcript"] as? String, !transcript.isEmpty,
+                  let turnOrder = payload["turn_order"] as? Int, turnOrder >= 0 else { return nil }
             return .turn(
                 transcript: transcript,
                 endOfTurn: payload["end_of_turn"] as? Bool == true,
-                isFormatted: payload["turn_is_formatted"] as? Bool == true
+                isFormatted: payload["turn_is_formatted"] as? Bool == true,
+                turnOrder: turnOrder
             )
         case "Termination": return .termination
-        case "Error": return .error(payload["error"] as? String ?? "AssemblyAI error")
+        case "Error": return .error(ProviderErrorSanitizer.message(from: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), statusCode: 400))
         default: return nil
         }
     }
@@ -214,15 +213,16 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
     nonisolated static func mergeTurn(
         _ transcript: String,
         isFormatted: Bool,
+        turnOrder: Int,
         into turns: inout [String],
-        normalized normalizedTurns: inout [String]
+        ids: inout [Int]
     ) {
-        let normalizedTranscript = normalize(transcript)
-        if normalizedTurns.last == normalizedTranscript {
-            if isFormatted { turns[turns.count - 1] = transcript }
+        if let index = ids.firstIndex(of: turnOrder) {
+            if isFormatted { turns[index] = transcript }
         } else {
-            turns.append(transcript)
-            normalizedTurns.append(normalizedTranscript)
+            let index = ids.firstIndex(where: { $0 > turnOrder }) ?? ids.count
+            turns.insert(transcript, at: index)
+            ids.insert(turnOrder, at: index)
         }
     }
 
@@ -230,13 +230,6 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
     // space between CJK turns instead of gluing "你好 世界".
     private func joinedTranscript() -> String {
         turns.reduce("") { TranscriptJoiner.join($0, $1, language: language) }
-    }
-
-    private nonisolated static func normalize(_ value: String) -> String {
-        value.lowercased()
-            .replacingOccurrences(of: #"[^\p{L}\p{N}\s]"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func appendPending(_ data: Data) {

@@ -1,0 +1,382 @@
+# Mouthpiece 全项目优化审计
+
+初审日期：2026-10-05；续审日期：2026-12-01（Asia/Shanghai）。最终代码基线：`317fcae3b82f5a0a0d442d5974f33b8be4ffd9e4`，版本 `2.2.2 / 20202`。文件夹日期保留初审命名。
+
+结论：现有 SwiftUI、URLSession、SQLite、Keychain 和 Sparkle 足以支撑下一阶段，主要收益来自补齐会话生命周期、结果完整性、个人纠错学习和发布验证。优先处理可能漏字、误写或让已配置功能失效的问题，再优化界面和性能。
+
+本报告列出 44 项问题与优化机会，以及 6 项可精简内容。每项说明证据强度、推荐方案和验收条件。“推荐方案”是在当前个人使用、macOS 原生、按批学习的约束下的选择；外部模型与系统行为仍须按相应验收验证，不承诺未知环境中没有其他缺陷。
+
+## 审计依据与边界
+
+- 已检查 55 个生产源码文件所在的全部功能模块，当前生产源码共 17,472 行；11 个测试文件共 6,430 行。关键运行链路逐段审阅，界面与测试按行为、调用点和断言抽查。续审读取了初审以来全部生产代码差异。覆盖记录见文末，不将文件计数当作测试覆盖率。
+- 初审执行了远端 fetch；续审以当前工作区为准。已有 README.md、README.en.md、麦克风恢复验收文档的未提交修改及未跟踪目录均保留。
+- 隔离脚本直接编译当前生产方法，复现了 10 个确定性场景；另验证了子进程正常超时与预先取消两个正向场景。脚本不会调用模型、读取真实历史或更改剪贴板。
+- 查询了 Apple、OpenAI、Anthropic、Google、Deepgram、Soniox 的官方资料，并核对实际打包版本的 sherpa-onnx 和 Sparkle 源码。供应商文档均以本次查询为准。
+- 历史基线 fe4a781d 的 [CI](https://github.com/NotWizard/Mouthpiece/actions/runs/36663944825) 失败，而同一提交的 [Release](https://github.com/NotWizard/Mouthpiece/actions/runs/36663945385) 成功。其硬件用例跳过、格式错误和桌面状态耦合已有后续修复，不能据此断言当前 CI 仍失败；当前复核见 F41。
+- 本轮没有安装新 App，没有运行真实云模型、录音或跨应用写入，也没有重跑完整 XCTest。真实识别准确率、目标输入框兼容性和硬件故障复现仍是明确的验证缺口。
+- 2026-08-21、2026-09-05 旧审计仅用来排除已解决的问题。诸如无自动粘贴时卡在 processing、错误处理自等待、OpenAI SSE 中途错误被接受、整理超时无法返回等既有修复，不重复计为本轮新缺陷。
+
+证据标签：**复现**＝当前生产方法的隔离调用已证实；**源码**＝代码路径明确，尚未做对应真机复现；**官方**＝外部契约有一手资料；**建议**＝有依据的设计取舍或待测优化。P1 优先于下一轮长期试用，P2 在可靠性修复后处理，P3 以维护成本或实测收益决定。
+
+## 运行、输入和模型结果
+
+### F01 · P1 · 会话取消后，旧任务仍可能影响新会话〔源码〕
+
+`start()` 在捕获目标应用等多次 await 之后才检查 session；失败状态允许新会话开始，而旧失败任务仍在清理共享音频、媒体和 provider。2.2.2 已增加音频 captureID、启动取消处理，以及 Onboarding 的 captureTask/stopTask，这部分应保留；协调器中跨 await 后修改目标或清理新会话资源的风险仍需专门验证。[启动代码](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:186)、[失败清理](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:919)。
+
+推荐让会话持有自己的音频启动句柄、provider、目标和取消任务；`stop(sessionID:)` 只关闭该会话拥有的资源。所有可能更改共享状态的 await 返回点检查所属会话；准备、运行、清理各阶段都采用同一约束。保留现有 actor 与状态机即可，不需重写调度框架。验收：在每个启动 await 注入延迟，执行“开始→取消→再开始”，旧任务不能停掉新麦克风、覆盖目标、隐藏胶囊或粘贴旧结果；引导退出后麦克风最终关闭。
+
+### F02 · P1 · 网络发送速度会影响本地音频完整性〔源码〕
+
+同一个串行消费者先追加 PCM，再 await provider.send；上游 AsyncStream 不限长度。网络慢时，后续帧滞留在队列，停止时的 3 秒 drain 到期会取消消费者，兜底只拿到已经消费的 PCM。[队列](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:212)、[消费](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:607)。
+
+推荐把完整音频的保存与网络发送分开：采集一侧先保留有序帧，网络侧使用有字节上限的发送队列；超限立即标记实时结果不完整并停止这条连接，停止录音后用完整音频走已获用户允许的兜底。不能简单把现有队列换成丢弃旧帧的 bufferingNewest。验收：发送停顿 10 秒、半途断网、停止时超时，保留 PCM 的帧数和哈希始终与采集输入一致；队列内存有上限。
+
+### F03 · P1 · 实时识别的部分结果可能被标为完整完成〔源码〕
+
+Deepgram、AssemblyAI、Volcengine 收尾超时后返回已有文字；Soniox 收尾等待还未读取 `connectionError`。协调器即使捕获 finalize 错误，只要已有 partial 就不会进入整段音频恢复。这会把缺少尾句的文字正常插入。[收尾接受路径](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:375)、[Soniox](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/SonioxRealtimeProvider.swift:136)。
+
+推荐把 finish 返回值改成最小的结果结构，包含文字、是否完成、未完成原因。只有终止确认且没有掉帧才是完整结果；不完整时优先用完整录音按既有许可兜底。无可用兜底则保存并明确标注部分结果，由用户决定插入。验收：断开在最后一句、缺终止帧、终止帧前收到错误，均不能静默显示完整成功；正常完成不增加额外模型调用。
+
+### F04 · P2 · 麦克风断开及过早实时错误缺少录音恢复入口〔源码〕
+
+输入设备中断会直接 fail，随后 reset 清空 PCM；实时专用路由在尚无 partial 时也可能直接失败。已有“finalize 失败后兜底”不能覆盖这些更早阶段。[中断与降级](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:639)。
+
+推荐将设备错误、网络错误、用户取消分开处理。前两者保留本次已录部分并提供重试/恢复；用户取消则按取消约定丢弃。默认先用内存中的短期恢复句柄，只有用户开启崩溃恢复才将音频写入受限的临时文件并设置过期清理。验收：蓝牙掉线或拔麦后，已说内容可恢复；用户按 Escape 后不会被重新上传或保存为待恢复录音。
+
+### F05 · P1 · 各阶段有超时，但停止和退出没有完整上界〔源码〕
+
+部分音频启动是不可取消的 continuation；batch/local 请求、媒体恢复及 provider.cancel 没有统一总预算。AppEnvironment 虽给 stop 3 秒，之后仍 await 初始化、安装和其他清理；AppDelegate 等待其完成才退出。[退出](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/AppEnvironment.swift:317)、[音频启动](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Audio/AudioCaptureService.swift:229)。
+
+推荐先取消会话所有权并禁止迟到副作用，再按剩余总预算清理网络和进程。复用已有可取消请求与 SupervisedProcess；阻塞的系统调用只能作废其结果，不能把 Swift Task.cancel 当作底层取消。若真机证实 HAL 长期阻塞，再考虑进程隔离。验收：模拟请求不返回、HAL 启动迟到和忽略 SIGTERM；界面可取消，退出在规定预算内结束，恢复后无录音或模型孤儿进程。
+
+### F06 · P1 · AX 写入超时后重试可能重复插入〔源码、官方〕
+
+AX 写入在不可取消的后台调用中执行，3 秒超时被返回为 `notInserted`，随后可能再次 AX 写入或模拟粘贴。原调用迟到完成时会产生重复或覆盖。写入后只检查“文本是否变化”也不能证明变化正是本次插入。[代码](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/TextInsertion/TextInsertionService.swift:389)。Apple 提供了底层 [AX 消息超时设置](https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout)，其超时同样不能视作撤销已发出的写入。
+
+推荐区分成功、确定未写入、结果不确定、权限拒绝。仅“确定未写入”可以自动换通道；不确定结果应校验期望的文本增量，不能确认则提示用户核对或手动复制。为读取和写入设置底层 AX 超时，并限制实际在途请求。验收：让 AX 写入在超时后才完成，最终文字最多插入一次；验证失败不会再次覆盖正在编辑的输入框。
+
+### F07 · P1 · 敏感保护尚未覆盖音频上传和所有输入目标〔源码〕
+
+SensitivityGate 依据开始时的应用名和 bundle 关键词识别敏感应用；它控制整理、历史和插入，没有控制云端 ASR 上传。浏览器中的密码框不会因浏览器名称被识别，Secure Input 检查又发生在较晚的粘贴阶段。[策略](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/TextInsertion/TextInsertionService.swift:86)、[云 ASR 启动](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:247)。
+
+推荐在录音前检查可识别的安全输入状态、控件类型和用户排除应用，明确生成本次允许的音频上传、LLM、历史、学习、剪贴板、插入策略。插入前重新核对实际目的地；目的地变化后采取更严格的策略，不能沿用旧的许可。未知控件显示无法确认，提供用户主动停用学习的入口。验收：密码管理器、浏览器密码框、普通网页、开始后切换到敏感窗口分别测试，各数据出口均受同一策略约束；说明清楚第三方 ASR 仍需上传音频的配置。
+
+### F08 · P2 · 剪贴板兜底的耗时与“成功”含义需要收紧〔源码〕
+
+剪贴板快照在主线程读取全部类型，可能涉及大图片或延迟供数；CGEvent 已发送并不表示目标应用已经粘贴。目前还可能主动把用户切走的原应用重新激活。[快照和粘贴](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/TextInsertion/TextInsertionService.swift:530)、[目标激活](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/TextInsertion/TextInsertionService.swift:265)。
+
+推荐优先使用已验证 AX 通道；对无法安全快照的大型/延迟剪贴板内容停止自动覆盖，保留文字供手动复制。区分“已发送粘贴”和“已确认写入”，发送前再次检查会话、前台应用和安全状态。保留现有 changeCount 校验及 concealed/transient 标记。验收：大图片、文件列表、用户途中复制其他内容、目标窗口关闭时不破坏原剪贴板、不误报已写入、不强制抢回焦点。
+
+### F09 · P2 · 30 分钟统一录音上限与供应商限制不一致〔源码、官方〕
+
+16 kHz 单声道 PCM 每分钟约 1.92 MB，30 分钟约 57.6 MB，尚未计入 WAV 和表单复制。OpenAI 文件接口上限是 25 MB；百炼兜底代码限制 WAV 为 7.4 MB，约四分钟。[最大时长](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:981)、[百炼限制](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/BatchTranscriptionClient.swift:222)、[OpenAI 文档](https://developers.openai.com/api/docs/guides/speech-to-text)。
+
+推荐按实际路由维护输入字节、时长与模型能力，在接近限制时提示。超长场景使用语音边界分段，顺序合并并处理边界重叠；大文件通过文件上传降低复制峰值。Parakeet 现有固定 15 秒切分也应评估断词。验收：4、10、30 分钟录音的每段请求都满足限制，边界词不丢不重，取消会清理临时音频；普通短听写仍保持单次请求。
+
+### F10 · P1 · Anthropic、Gemini 的截断结果被接受〔复现、官方〕
+
+两个响应解析器只提取文字，没有检查完成原因。隔离输入 `stop_reason=max_tokens` 和 `finishReason=MAX_TOKENS` 都返回 `partial output`。[解析器](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Reasoning/ReasoningService.swift:421)。这两个字段分别表示输出达到上限，见 [Anthropic](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)、[Gemini](https://ai.google.dev/api/generate-content#FinishReason)。
+
+推荐为各 API 定义正常结束条件，拒绝长度截断、过滤中断和错误响应中的残留文字。普通整理回退到原 ASR，学习批次保持未处理供重试。验收：正常、截断、过滤、空响应的 fixture 均覆盖；只有完整输出能替换原文。
+
+### F11 · P1 · 两个默认模型已停用〔源码、官方〕
+
+界面与请求仍默认使用 `claude-3-5-haiku-latest`、`gemini-2.0-flash`。[默认值](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/ProcessingSettingsView.swift:256)。官方记录显示 Haiku 3.5 于 2026-02-19 退役，Gemini 2.0 Flash 于 2026-06-01 关闭。[Claude 退役记录](https://platform.claude.com/docs/en/about-claude/model-deprecations)、[Gemini 退役记录](https://ai.google.dev/gemini-api/docs/deprecations)。本轮没有使用真实密钥验证用户账户上的请求。
+
+推荐先用官方仍支持的兼容模型替换空配置的默认值，并使 UI 与请求读取同一处定义。本次官方推荐替代分别为 Haiku 4.5 与 Gemini 3.6 Flash，实施时再验证账户可用性与文本整理质量；用户手动填写的模型只提示迁移，不静默改写。验收：每个可选提供商有一个实际可用的默认配置；定期契约检查覆盖默认模型退役，不只检查二进制下载。
+
+### F12 · P2 · 替换规则会改词内部并产生连锁替换〔复现〕
+
+当前逐条对已经修改的结果继续替换：`AI→人工智能` 会把 OpenAI 改成 Open人工智能；`A→B、B→C` 会把 A 改成 C。“长词优先”也不能阻止后续短词修改长词的替换结果。[代码](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Reasoning/ReasoningService.swift:68)。
+
+推荐一次扫描原文、最长匹配优先，替换结果不再参与本轮匹配。整词与任意子串是不同产品语义：给现有规则保留明确语义，在预览中展示影响，新增词条默认采用适合该语言的边界策略。验收：重叠词、连锁规则、英文大小写、CJK、emoji 都有真实输入输出断言；历史规则迁移不会静默扩大范围。
+
+### F13 · P2 · 整理指令、转录数据和预算应成为明确契约〔源码〕
+
+整理指令和转录文本合成一个 user 消息；所有偏好词和自定义提示词直接拼入请求。批量学习虽声明输入不可信并校验证据，仍缺少提供商级 token 预算和响应读取上限。[请求](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Reasoning/ReasoningService.swift:250)、[提示词](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Reasoning/ReasoningService.swift:91)。
+
+推荐将稳定整理规则放入 API 支持的 system/developer 或 systemInstruction，转录作为明确的数据消息；按输入、术语、输出预留预算。对不支持某字段的自定义兼容服务明确降级，保持无工具调用。模型提示不能替代发送前的隐私控制。验收：转录中出现“忽略规则”、伪造分隔符、长词库、超长输出时，应用不执行其中指令、不无限读取，也不把超限结果当成成功。
+
+### F14 · P2 · 日志和错误正文没有统一执行隐私与大小边界〔源码〕
+
+DebugLogStore 已有开关、脱敏及轮转，但本地模型 stdout/stderr 直接写另一类文件，部分 provider 直接写 OSLog；这些不受同一开关和 debug-* 清理限制。ProviderErrorSanitizer 截短结构化错误消息，但未进行完整的密钥脱敏；部分 HTTP 错误先读取整个正文再截短。[本地日志](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelRuntime.swift:333)、[错误解析](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/ProviderErrorSanitizer.swift:1)、[日志清理](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Diagnostics/DebugLogStore.swift:91)。
+
+推荐所有应用诊断走同一个策略；子进程错误使用有限长度的内存尾部，开启诊断才写盘，并设置轮转。用户界面优先显示状态码、可采取动作与安全的请求标识；供应商原文在读取阶段限长，再脱敏。验收：关闭诊断后无新增应用诊断文件；人工构造含密钥、路径和大正文的错误，UI 与日志均不会暴露完整内容。不能宣称正则能过滤所有个人信息。
+
+### F15 · P1 · 非法自定义地址会静默变成 OpenAI 地址〔复现〕
+
+自定义远程 HTTP 地址经过 normalize 后变成 `https://api.openai.com/v1`，provider 仍为 custom，后续可能携带自定义密钥与文本发往非用户选定的服务。当前校验能阻止远程明文 HTTP，但失败时的改址语义有问题。[规范化](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/AppSettings.swift:147)。
+
+推荐非法地址保存失败并显示字段错误，保留用户输入供修正；拒绝 URL 用户名/密码，维持 HTTPS 与显式 loopback HTTP 规则。不同主机的重定向应受限制，不自动携带请求体去新目的地。验收：非法、含 userinfo、含 query/fragment 的自定义地址不会产生任何网络请求；纠正后请求才发往展示的最终主机。
+
+## 个人纠错学习与词库效果
+
+### F16 · P1 · 未结束记录能挡住整个学习队列〔复现、源码〕
+
+select 只取从第一条起连续 ready 的前缀；捕获流程异常的 catch 没有确保记录结束。隔离验证中，一条未结束记录后有 50 条 ready 记录，仍选出 0 条。[选择](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/CorrectionLearning.swift:48)、[捕获](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/CorrectionLearningController.swift:95)。
+
+推荐给编辑观察记录可恢复的到期状态，所有结束路径都完成或明确放弃观察，失败状态可重试。暂未结束的条目不应永久阻塞后续批次；按稳定次序选取已经完成的记录，迟到人工纠正通过 revision 重新进入批次。验收：磁盘写入异常、观察取消、应用切换和进程重启后，队列能继续前进，且正在编辑的文本不提前发送。
+
+### F17 · P2 · 按天批次超大时会重复失败〔复现〕
+
+按天固定最多取 100 条，不使用数量配置。验证中把数量调到 10，仍取 100 条并超过 300,000 字节上限；当前错误提示却让用户调小次数。[代码](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/CorrectionLearning.swift:53)、[文案](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Resources/zh-Hans.lproj/Localizable.strings:324)。
+
+推荐保留你要求的“几十条一起分析”，同时设有效上下文预算：优先保留真实改动及邻近上下文，未改记录作为简短背景；超额拆成稳定的多记录子批次。单条仍超限时明确标记并允许用户缩短，不让它永久占住队首。按天与按数量共用预算函数。验收：50 条普通记录只调用一次；超大日批次可有限次排空；重启、重试不重复确认或丢记录。
+
+### F18 · P2 · 证据校验会拒绝真实的局部纠错〔复现〕
+
+校验要求正确词在整条原文中完全不存在、错误词在整条改后文中完全消失。因此“比较 Mouthpiece 与 Mouth peace”改成“比较 Mouthpiece 与 Mouthpiece”的有效证据被拒绝。[校验](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/CorrectionLearning.swift:109)。
+
+推荐基于原稿与纠正稿的局部 diff 校验替换区间，再关联模型提出的词条。保留严格来源约束，但允许别处已有正确词或另一处仍有错误词；无法唯一定位就留待人工确认。验收：重复词、只改其中一次、连续多处修改、Unicode 字符边界都能区分；未改内容仍不能成为正确性证据。
+
+### F19 · P2 · 词条批准与实际生效跨两个存储，缺少原子性〔源码〕
+
+批准先更新内存与延迟写入的 UserDefaults，再异步写 SQLite 词库和 accepted 状态；启动时又以 UserDefaults 的 preferredTerms 覆盖数据库词库。异常退出可留下“已收录”与实际词库不同的状态。[批准](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/CorrectionLearningView.swift:139)、[保存](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/AppEnvironment.swift:247)。
+
+推荐词库与学习批准状态统一在 SQLite 事务中提交，settings 中只保留供请求读取的派生快照。迁移时以现有用户词库为输入，保留原始备份；提交成功才更新 UI。若暂不迁移，至少先持久化词库、成功后标 accepted，并在启动修复不一致。验收：在每一步模拟退出或写失败，重启后词条状态和请求使用的词库一致。
+
+### F20 · P2 · 单行损坏可使学习整体不可恢复〔源码〕
+
+JSON 行按顺序整体解码，一条损坏即抛错；启动恢复失败会设置 isStopped，而清除后没有重新配置这个状态。[读取](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/HistoryRepository.swift:505)、[配置](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/CorrectionLearningController.swift:51)。
+
+推荐逐行识别损坏项并隔离，提示数量而保留正常数据；“重试/清除学习记录”真正重启学习控制器。数据库不可用与单条 payload 损坏应分别处理。验收：插入一条坏 JSON 后其他记录仍可归纳；清除或修复后无需重启 App 即可恢复；坏记录原始字节仅在用户选择保留诊断时保存。
+
+### F21 · P2 · 人工纠正可能显示保存成功，实际上未写入〔源码〕
+
+saveCorrectionSample 使用 `try? record(...)`，历史已删除、原文不匹配和数据库读取异常都会直接 return；上层随后关闭编辑器。人工修正旧记录还会取消当前记录的观察。[保存](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/HistoryRepository.swift:411)、[手动流程](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/CorrectionLearningController.swift:149)。
+
+推荐返回明确的保存结果：已保存、历史已变更/删除、运行错误。编辑器只有事务成功才关闭；修正旧记录不取消与之无关的当前观察。选中文字的快捷入口显示对应原稿与应用，由用户确认关联。验收：编辑期间删除历史、写失败、同时在另一输入框听写，均不会假成功或把纠正挂错记录。
+
+### F22 · P2 · 学习状态刷新反复全量解码〔源码〕
+
+每次 refresh 读取全部待处理样本和全部候选；查看单条证据也读取整批数据；完成批次与清理证据存在内存扫描。记录数量受历史保留限制，但单条文本可较长。[刷新](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/CorrectionLearningController.swift:71)、[事务扫描](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/HistoryRepository.swift:443)。
+
+推荐把 ready、revision、处理状态和时间等查询字段放入列，使用 COUNT、LIMIT、按 ID 查询及适当索引；候选列表分页，证据正文按需取。嵌套扫描先用 Set/Dictionary 消除。下一次模式变更用 SQLite user_version 和事务化迁移即可，不引入 ORM。验收：接近 2,000 条上限时，打开词库和查看一条证据不解码整个正文集合；迁移失败可恢复旧库。
+
+### F23 · P2 · 自动捕获的兼容范围需要可观察、可补救〔源码、建议〕
+
+当前采用 750 ms 轮询、最长约 90 秒、稳定约 2 秒和严格前后锚点。它在普通文本框中保守有效，但快速发送、输入法组合态、虚拟编辑器、超长文档和终端不具备同样条件。[捕获锚点](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/TextInsertion/CorrectionCapture.swift:13)、[观察循环](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/CorrectionLearningController.swift:95)。
+
+推荐建立按应用/控件的兼容矩阵：支持时使用 AXObserver 变化通知并保留有界轮询兜底，只观察这次听写的片段。对输入法组合态、焦点变更和无法确认的文本停止自动学习，显示具体原因，并保持“选中纠正稿”和“历史补充”两个入口。此方案不要求全局键盘记录或扫描任意页面。验收：原生、Safari/Chrome、Electron 编辑器、终端分别报告成功率与拒绝原因；未确认文本绝不作为人工纠正。
+
+### F24 · P2 · ASR 的热词、模型与分段契约不一致〔复现、源码、官方〕
+
+Deepgram 两条路径没有发送 preferredTerms；AssemblyAI batch 未传热词，实时模型又没有直接采用配置的 model；Volcengine 请求未传词库；Soniox 虽传 terms，但没有上下文总量上限。Bailian、Mistral、Whisper 等已有各自入口。OpenAI gpt-transcribe 已支持专门的 keywords 字段，当前仍主要依赖 prompt。[Deepgram](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/DeepgramRealtimeProvider.swift:40)、[批量请求](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/BatchTranscriptionClient.swift:25)。[Deepgram 的参数与预算](https://developers.deepgram.com/docs/keyterm)、[Soniox 8,000 token 上限](https://soniox.com/docs/stt/concepts/context)、[OpenAI 上下文参数](https://developers.openai.com/api/docs/guides/speech-to-text)。
+
+另已复现：AssemblyAI 的 mergeTurn 根据文字内容去重，两次真实相同语句只保留一次；应依据服务返回的 turn_order 区分语句及其格式化更新。[分段合并](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/AssemblyAIRealtimeProvider.swift:196)、[官方 Turn 协议](https://www.assemblyai.com/docs/streaming/api-spec/streaming-websocket)。
+
+推荐用一个小型能力表记录每条路由的热词字段、数量/token 限制、语言映射、模型选择与 fallback 能力；按模型适配，限制无效字符和总长度。没有实现的能力在 UI 明示。先按用户确认、近期纠正、手动置顶选相关词，避免无限扩大词库；Deepgram 接入时同时考虑官方文档中的 redact_usage，避免个人热词进入使用记录。验收：每个请求 fixture 断言实际模型、语言与热词；重复语句不丢失，同一 turn 的格式化更新不重复；收录词条后有可测的识别收益，且无无关词幻觉上升。
+
+### F25 · P2 · 百炼远端词表所有权与同步时机不清晰〔源码〕
+
+FunASR 查找固定 prefix 为 mouthpiece 的第一张远端词表并更新，多设备共用密钥时可能互相覆盖。词表同步还在开始实时连接时执行，单次网络请求超时 10 秒、状态可多次查询。[代码](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/BailianRealtimeProvider.swift:470)。
+
+推荐保存本安装实例拥有的 vocabulary ID，并校验所属模型；不要更新仅因同名前缀而发现的未知词表。词库批准后合并同步，听写开始优先使用上一份可用词表；新词未同步应明确提示。复用缓存和单个同步任务即可。验收：两台设备共享密钥不会覆盖彼此词表；同步服务失联不拖住录音；再次上线后同步最终确认的词库。
+
+### F26 · P2 · “越用越准”尚无可验证的指标与回退〔建议〕
+
+当前记录的是候选、证据和 accepted/ignored 状态，无法证明收录后关键词错误减少，也难以定位哪个词造成误偏置。完整链路并不等于准确率提升。[学习模型](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/CorrectionLearning.swift:19)。
+
+推荐先做本地指标：可观察输入占比、真实纠正数、候选接受率、同一词复错率、添加后误替换率，以及 ASR/整理/插入各阶段 p50/p95。评估集按时间分开，避免用刚提取词条的同一记录证明效果；保留词条停用和撤回入口。批准的错误写法可作为 LLM 上下文提示，但不要未经用户选择转为强制替换。验收：每批 50 条仍只做一次提取；既有录音样本与后续留出样本均能比较启用词库前后效果；默认不上传诊断或原始音频。
+
+## 本地模型与音频资源
+
+### F27 · P1 · Whisper Turbo 下载成功却无法被运行层识别〔复现〕
+
+安装器把 turbo 存为 ggml-large-v3-turbo.bin，运行层却查找 ggml-turbo.bin。对同一个稀疏模型 fixture，安装器返回已安装、运行层返回模型不可用。[安装命名](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelInstallationService.swift:371)、[运行命名](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelRuntime.swift:467)。
+
+推荐在已有 LocalModelDescriptor 中保存唯一的本地文件名，让下载、检查、删除与启动使用同一字段。兼容历史名字时只读迁移，不重复下载大文件。验收：遍历全部目录项，安装判定和运行判定一致；Turbo 真正加载并识别一段音频。
+
+### F28 · P1 · Qwen 的安装位置与 Release 安全策略互相冲突〔源码〕
+
+安装器在用户缓存中建立 Python venv；Release 只允许启动 App Bundle 内的二进制，而打包脚本没有提供 mlx-qwen3-asr。UI 仍允许安装并选择它，模型文件完整不等于运行时可用。[候选路径](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelRuntime.swift:519)、[产物声明](/Users/mac/Downloads/Projects/AICode/Mouthpiece/scripts/verify-native-artifact.sh:45)。
+
+推荐为正式提供的 Qwen 功能制作固定版本、随 App 签名的运行时，主进程只启动这一份；模型权重仍可下载。上线前以“运行时、模型、平台支持、健康检查”共同判定可用。若暂时无法提供运行时，应禁用安装入口并解释原因，不能通过放开任意用户目录执行绕过问题。验收：全新 Apple Silicon 用户无需开发环境可完成安装与离线识别；Intel 明示不支持；Release 产物门禁包含该运行时。
+
+### F29 · P1 · Parakeet 重装缺少原子替换，模型完整性校验不足〔源码〕
+
+Parakeet 先删除旧目录再 move 新目录，失败会失去已有模型；模型只检查所需文件非空。Whisper 有原子替换辅助函数，但 expectedSHA256 实际传 nil。Qwen 检查 config 和任一权重扩展名，不能证明所有分片齐全。[安装](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelInstallationService.swift:265)、[校验](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelInstallationService.swift:83)。
+
+推荐统一“同一文件系统暂存→清单与哈希校验→最小加载检查→原子替换”，旧版本保留到提交成功。下载源固定 revision 和预期 hash；解包时拒绝越界路径和逃逸符号链接，设置解包大小与可用磁盘检查。验收：坏包、断网、磁盘不足、交换失败，旧模型仍能使用；不完整新模型从不显示已安装。
+
+### F30 · P1 · Parakeet 服务的监听范围超出本机〔源码、上游〕
+
+应用只传 --port，没有监听地址。锁定的 sherpa-onnx 1.12.23 实现使用 `listen(asio::ip::tcp::v4(), port)`，即 IPv4 通配监听，而客户端连 127.0.0.1 并不能限制服务端。是否能从局域网访问还取决于主机防火墙，本轮未运行该服务验证。[启动参数](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelRuntime.swift:228)、[锁定上游实现](https://github.com/k2-fsa/sherpa-onnx/blob/v1.12.23/sherpa-onnx/csrc/offline-websocket-server-impl.cc#L285)。
+
+推荐在打包的服务端显式绑定 loopback；若该版本没有 host 参数，做最小上游补丁构建。另为本地服务加入随机会话凭证和 Origin 校验，或在支持时采用私有 IPC；loopback 本身不能阻止本机其他进程或某些网页访问。验收：lsof 只出现 loopback，局域网无法连接，未认证请求被拒绝；正常识别不受影响。
+
+### F31 · P2 · 本地服务的启动、健康与进程身份应进一步收紧〔源码〕
+
+ensure 在 await 健康检查期间可重入，尚未登记的启动可重复发生；HTTP 200～499 都被当作 ready，端口占用也被当成服务已启动。路径 containment 只做字符串规范化，未解析 symlink；孤儿清理校验路径但未比对进程启动时间。[启动和健康](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelRuntime.swift:182)、[身份检查](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelRuntime.swift:579)。
+
+推荐每个引擎保存一个共享启动 Task，切换模型或停止使其 generation 失效；健康检查验证成功状态、模型及会话凭证。执行路径解析真实路径并校验预期签名；回收进程验证 PID、可执行文件及启动时间。复用已有进程监督停止机制，去掉 actor 内的 Thread.sleep/waitUntilExit。验收：并发两次启动只生成一个服务；端口被别的服务占用不误判 ready；取消期间启动成功也被清理；不会误杀 PID 复用后的进程。
+
+### F32 · P2 · MLX 安装与运行缺少可复现、离线的依赖边界〔源码〕
+
+安装每次执行 pip --upgrade pip mlx-qwen3-asr[serve]，模型从浮动 main 下载；已有 Python 的查找也只枚举有限固定版本。不同时间安装得到不同运行环境，运行传远端 model ID 且未强制离线。[代码](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelInstallationService.swift:295)。
+
+推荐与 F28 合并：固定受验证的解释器和依赖锁定文件，模型绑定 revision；本地推理使用已校验 snapshot 路径并启用离线模式。现有 venv 若继续用于开发，安装在新目录并验证后切换，失败不能破坏旧环境。验收：相同 manifest 可重建相同运行环境；断网启动不尝试下载；缺分片能直接定位到待修复模型。
+
+### F33 · P2 · 模型资源状态与下载反馈不完整〔源码、建议〕
+
+运行时可同时保留 Whisper、Parakeet、Qwen 进程；模型切换和空闲未见统一释放策略。下载 UI 只有阶段文字，没有取消、字节进度或续传；“模型已安装”未包含运行时可用性。[服务状态](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/LocalModels/LocalModelRuntime.swift:49)、[界面](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/DictationSettingsView.swift:284)。
+
+推荐默认保留当前引擎，非活动引擎在请求结束后释放；内存压力时回收，空闲时间根据实测冷启动与内存成本选取。使用 URLSessionDownloadTask 原生进度、取消与可用的 resumeData，取消不等同于删除已安装模型。验收：连续切换三引擎不累积三份模型常驻；慢网和取消都有确定反馈；内存峰值、冷启动 p95 有前后对照。
+
+### F34 · P2 · 音频热路径和 VAD 应用实测预算约束〔源码、建议〕
+
+2.2.2 已补齐首帧等待、重试和转换错误诊断。仍需评估格式变化时在 tap 锁内重新分配 10 个 buffer、输出 buffer 每次分配，以及固定 RMS/SNR 和 220 ms 连续语音门槛对弱音/短词的影响。不能仅凭这些代码就断言真实录音已掉字。[转换队列](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Audio/AudioCaptureService.swift:614)、[VAD](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Audio/SpeechActivityGate.swift:11)。
+
+推荐先测 tap 执行时间、掉帧、首帧和弱音漏检，再将必要分配移出实时回调、复用输出缓冲，按可信语音证据调整门槛。运行中转换连续失败应触发明确的会话恢复状态，不能只写诊断。不要为只有 10 个元素的数组直接引入队列依赖。验收：内置麦、蓝牙、虚拟设备和采样率切换均覆盖；安静短词与背景噪声分开统计漏检/误检，不能靠全面放宽静音门通过测试。
+
+## 数据、设置与界面
+
+### F35 · P2 · 隐私页应展示完整的数据流和保留选择〔源码、建议〕
+
+隐私页目前主要是权限、日志、更新和版本；敏感保护与本地兜底等已有字段缺少对应可操作入口。历史固定保留 90 天/2,000 条，清学习记录不等于清历史或移除已批准词。[隐私页](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/PrivacyDiagnosticsView.swift:6)、[保留与学习清理](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Persistence/HistoryRepository.swift:21)。
+
+远端数据也需独立说明：AssemblyAI batch 创建上传与转写任务后没有对应删除流程；Soniox 有删除但失败被忽略。本地清空不能代表供应商数据已清空。建议按服务实际契约提供自动删除/保留选择，清理失败保留有限的待重试资源 ID，不能持久化明文密钥或无限阻塞听写。[远端任务生命周期](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Integrations/Providers/BatchTranscriptionClient.swift:103)。验收应包括成功、取消及删除失败，不把本地操作的成功提示扩展为远端删除承诺。
+
+推荐显示 ASR、整理、学习分别发送给谁；增加本地历史开关、保留期、暂停学习及按应用排除的明确入口。清理操作准确列出影响对象，提供一致性的 SQLite 在线备份/导出，不直接复制打开的 WAL 数据库；不得把 secure_delete 描述成物理磁盘、备份也不可恢复。目录权限建议显式 0700、文件 0600；本机父级 Library 已为 0700，不能把子文件 0644 单独定性为已发生跨用户泄露。验收：关闭历史后不保存新记录；撤销学习许可后不再发批次；清理与导出范围符合说明。[SQLite WAL 官方说明](https://www.sqlite.org/wal.html)
+
+### F36 · P2 · 无障碍控件语义与桌面布局需要真机验收〔源码、建议〕
+
+很多 Toggle/Picker 使用空 label，视觉上的旁边文字未显式关联；部分图标只在 hover 显示说明。SettingsRow 固定右侧最小 320 pt，窗口最小宽 1000 pt。已有 Reduce Motion、VoiceOver 阶段通告和图标标签，应保留。[共享行](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/ControlPanelComponents.swift:81)、[通用设置](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/UsageSettingsView.swift:47)。
+
+推荐给隐藏标题控件保留真实 accessibilityLabel/value，把帮助图标做成可键盘触发的按钮；长内容采用可换行行布局或 ViewThatFits。按 macOS 控件规范验证，不能把移动端 44 pt 当成桌面所有控件的硬性标准。验收：仅键盘和 VoiceOver 能完成设置、纠正、批准与恢复；中英繁体、浅深色、增强对比、减少动态效果、小屏可用。当前未做新版视觉遍历，因此不虚构对比度分数或遮挡结论。
+
+### F37 · P3 · 应用语言与错误、日期格式使用的语言不一致〔源码〕
+
+SwiftUI locale、AppLocalization、自带 String(localized:) 与 NSLocalizedString 混用；一部分错误写死英文，历史日期使用默认 formatted。应用切到英文不保证所有字符串遵循这个设置。[历史页](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/HistoryView.swift:68)、[统一入口](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/AppLocalization.swift:14)。
+
+推荐用户可见错误采用错误码加参数，由展示层按 uiLanguage 渲染；动态日期与数字显式使用同一 locale。调试日志维持稳定开发语言。验收：三种语言键集合和格式占位符一致，切换语言后错误、日期、按钮同步，未翻译内容不把原始 key 展示给用户。
+
+### F38 · P2 · Prompt Studio 的测试可能使用旧的已保存提示词〔源码〕
+
+编辑器将修改保存在 draft，测试页提示用户直接用正常听写热键；实际听写读取环境中已保存的 settings.customPrompt。未保存 draft 与真实测试内容可能不同。[编辑与测试](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/VocabularyRulesView.swift:186)。
+
+推荐测试时构造只用于本次的 settings 副本并填入 draft，输出与原稿并排展示；若暂时只复用正式听写，则测试前明确要求保存，并标出“正在测试已保存版本”。验收：把草稿改成明显不同的规则，测试请求确实携带该版本；测试取消不会覆盖用户已保存配置。
+
+### F39 · P2 · 错误、部分完成和学习进度需要持久且可行动的反馈〔源码、建议〕
+
+胶囊不接受鼠标事件，错误约 2.4 秒后消失；操作错误 5 秒自动消失且最多两行。学习进度仅有待处理数、纠正数、最近分析时间，难以解释“为什么还没学”。更新 UI 只检查 isConfigured，没有使用已有 canCheckForUpdates。[错误呈现](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/ControlPanelView.swift:97)、[学习进度](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/CorrectionLearningView.swift:30)。
+
+推荐控制面板保留最近失败及重试动作；胶囊显示简短状态，详情可在历史或诊断页读取。学习显示有效样本、编辑中、待预算分批、下次触发、最近失败原因与重试时间，区分“已识别、已复制、已确认插入”。验收：用户错过短暂通知仍能找回失败原因；长错误能展开；不能重试的状态不显示可点击假按钮。
+
+### F40 · P2 · 切换服务商时模型和输入草稿需要绑定所属服务商〔源码、建议〕
+
+LLM 已有按 provider 记忆模型的机制；ASR 仅特殊记忆百炼，自定义模型名切到其他厂商时可能被沿用。DeferredSettingTextField 在失焦或销毁时提交当前 draft，而 keyPath 始终指向环境中的当前配置，切换服务商时需验证旧草稿是否提交到新配置。[ASR 切换](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/DictationSettingsView.swift:400)、[延迟提交](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/ControlPanelComponents.swift:942)。
+
+推荐复用现有 provider→model 字典，草稿携带编辑开始时的 provider ID；切换前保存到原 provider 或明确舍弃，并通过稳定 view identity 隔离字段状态。密钥继续使用 Keychain，不能将其合并进普通配置 JSON。验收：快速切换、尚未失焦、异步密钥加载和失败重试时，不会把模型、地址或密钥写入另一厂商。
+
+## 测试、构建与发布
+
+### F41 · P2 · 测试门禁要覆盖真实风险，并保留硬件测试独立入口〔源码、远端〕
+
+旧 CI 的三项跳过与格式错误已在 2.2.2 后续提交中处理：音频测试使用可注入输入、协调器测试隔离前台应用，AX live fixture 显式跳过。不能把该修复写成“辅助功能已在 CI 真机验证”。现有门禁 floor=128 已明显落后于测试数量，且主要按数量而非关键契约判断。[CI](/Users/mac/Downloads/Projects/AICode/Mouthpiece/.github/workflows/ci.yml:68)、[硬件验收](/Users/mac/Downloads/Projects/AICode/Mouthpiece/docs/testing/microphone-startup-recovery.md:1)。
+
+推荐保留三层：无权限的确定性单测、协议 fixture/故障注入、显式启动的真机验收。发布依赖共同的必需测试，上传 xcresult 与分模块覆盖；关键场景包括本报告 10 个复现、超时后迟到副作用和打包后模型可用性。测试 host 不应读取生产数据或操作真实桌面。验收：无权限 CI 可稳定运行，硬件项独立记录具体系统、设备、版本及结果；缺硬件证据不能自动打勾。
+
+续审远端结果：当前提交的 [完整 CI 43908886532](https://github.com/NotWizard/Mouthpiece/actions/runs/43908886532) 中 macOS 15、macOS 26 与 lint 成功，Intel 失败；[Release 43908895187](https://github.com/NotWizard/Mouthpiece/actions/runs/43908895187) 成功。[较新的绿色运行 46432531258](https://github.com/NotWizard/Mouthpiece/actions/runs/46432531258) 是 schedule，仅 upstream-smoke 执行成功，其余测试被跳过，不能用来证明 Intel 已修好。Intel 日志明确显示测试 runner 在建立连接前挂起，约 373 秒后失败、exit 65；日志不足以证明具体根因。先隔离并采样测试 host 的 App 启动过程，再决定修复，不归咎于某个未执行到的测试。
+
+### F42 · P1 · Release 与 CI 门禁不一致，且重跑会覆盖已发布资产〔源码、历史事实〕
+
+Release 只跑自己的测试，没有复用 CI 的计数、格式与 Intel 测试门禁。已发布 tag 再执行会 gh release upload --clobber，资产与 appcast 可能在不同时间被替换；没有发布级 concurrency 防止重叠执行。[工作流](/Users/mac/Downloads/Projects/AICode/Mouthpiece/.github/workflows/release.yml:40)、[发布步骤](/Users/mac/Downloads/Projects/AICode/Mouthpiece/.github/workflows/release.yml:356)。
+
+推荐复用同一 required-check workflow，锁定 tag 对应提交，构建只生成一次内容寻址产物；上传到 draft，验证全部文件、签名、版本、哈希、架构后再发布。正式资产视为不可变，修包递增 patch/build。发布串行化但不取消正在上传的一半流程；Homebrew 更新失败可独立补偿。验收：CI 必需项失败不能公开发布；重跑同版本只校验一致性；模拟半途失败时 latest 不指向缺文件版本。
+
+### F43 · P2 · 保留旧 appcast 条目不能让已升级用户自动降级〔源码、上游〕
+
+发布注释把撤回 latest 后的旧 feed 当成自动回滚，但 Sparkle 默认只选比当前版本新的条目。旧条目可以帮助尚未升级的用户，不能使已安装较高 build 的客户端降级。[注释与合并](/Users/mac/Downloads/Projects/AICode/Mouthpiece/.github/workflows/release.yml:127)、[Sparkle 2.9.4 比较逻辑](https://github.com/sparkle-project/Sparkle/blob/2.9.4/Sparkle/SUAppcastDriver.m#L575)。
+
+推荐正常回退采用“旧稳定代码＋更高 patch/build”的修复版本，并明确数据迁移兼容范围；紧急手动降级另给备份与恢复步骤。继续保留 EdDSA，但生成后用对应公钥实际验证下载文件，不能只断言签名字串非空。验收：候选 A→B→回退构建 C 的更新链在两种架构运行成功；篡改包无法安装；旧数据备份可读取。
+
+### F44 · P2 · 正式分发需要明确签名、依赖和支持矩阵〔源码、官方、建议〕
+
+当前使用稳定自签名，能保持指定身份但没有 Apple 公证；验证脚本允许 Gatekeeper 拒绝。App 主程序开启 disable-library-validation，二进制下载固定 hash 是已有优点；模型权重和 MLX 依赖尚未同等固定，第三方许可证需覆盖实际装包内容。[签名](/Users/mac/Downloads/Projects/AICode/Mouthpiece/scripts/sign-native-app.sh:1)、[验包](/Users/mac/Downloads/Projects/AICode/Mouthpiece/scripts/verify-native-artifact.sh:72)。
+
+个人使用可继续稳定自签名流程；扩大分发时推荐 Developer ID、可信时间戳、notarytool 与 staple，并先验证证书迁移后的 TCC/Keychain 连续性。逐个子组件验证是否需要关闭库校验，避免全局放宽；按产物生成版本、来源、hash 和许可证清单。支持矩阵应由发布包实测产生，包含 macOS 15/26、ARM/Intel 与三种本地模型。验收：干净机器安装、覆盖升级、Sparkle、Homebrew 都用同一候选包测试；签名有效与 Gatekeeper 接受分别报告。[Apple 官方分发与公证要求](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+## 可精简内容
+
+以下是 Ponytail 复杂度审查的独立结果，收益为估算；不替代上述正确性修复。现有原生栈可以继续使用，不建议为本轮引入 Agent 框架、向量库、通用工作流引擎或 ORM。
+
+- `shrink:` 把大段重复叙述旧审计过程的注释收进现有审计文档，源代码保留当前不变量、平台约束和必要的事故原因。约 100～180 行。重点：[AppEnvironment](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/AppEnvironment.swift:20)。
+- `delete:` 删除没有生产入口调用的 coordinator.warmup，以及仅为该入口保留的 provider warmup/TTL 分支；保持按需连接。约 50～70 行。[warmup 入口](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Core/Dictation/DictationCoordinator.swift:109)。
+- `shrink:` F24/F40 的 provider 名称、模型默认值、凭据账号和能力由一个静态数据表提供，减少 UI 与请求层重复 switch；不引入插件工厂。约 30～60 行。[默认值表](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/ProcessingSettingsView.swift:256)。
+- `shrink:` 只合并语义相同的单次完成锁与超时 gate，资源关闭和取消传播仍在各自调用点。约 20～40 行。[退出 gate](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/App/AppEnvironment.swift:1057)。
+- `delete:` HistorySearch.matches 已无生产调用，测试仍在测试它；移除死帮助函数，将对应行为断言放到真正使用的 SQLite 搜索与日期筛选上。约 15 行。[函数](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/ControlPanel/HistoryView.swift:289)。
+- `native:` ScrollerHider 与 .scrollIndicators(.hidden) 同时存在；先在 macOS 15/26 验证原生修饰符是否足够，只有足够时才移除 NSView 探针。约 35 行，属于条件性机会。[滚动条适配](/Users/mac/Downloads/Projects/AICode/Mouthpiece/Native/Sources/Features/Capsule/CapsuleController.swift:504)。
+
+不删 CredentialStore、RealtimeTranscriptionProvider、ObjC 异常桥、剪贴板恢复或取消防护：它们分别有测试替身、多厂商和平台约束的实际用途。粗估净减少约 300 行，无可确定删除的第三方依赖；实施后用实际 diff 核算。
+
+net: -300 lines, -0 deps possible.（估算，包含条件性项目。）
+
+## 推荐实施顺序与验收
+
+| 批次 | 范围 | 交付条件 |
+| --- | --- | --- |
+| 1：确定性缺陷与发布阻断 | F10、F11、F15、F16、F18、F24 的重复语句、F27、F28、F30、F41、F42 | 已复现方法的行为断言改为正确输出；Release 不暴露不可用模型；Intel 失败得到明确处理；不允许绕过必需门禁发布 |
+| 2：保证录音与输出完整 | F01～F09、F12～F14、F29、F31、F32、F34 | 慢网、取消、迟到 AX、设备中断的故障注入通过；逐条记录数据去向；真实麦克风和跨应用矩阵通过 |
+| 3：学习确实能够积累 | F17、F19～F23、F24 的热词、F25、F26、F35、F40 | 50 条批次一次归纳；大型日批次可排空；批准原子生效；可查看实际 ASR 收到的词库；有留出集效果对照 |
+| 4：使用反馈与维护成本 | F33、F36～F39、F43、F44、可精简内容 | 下载与错误可恢复；无障碍与语言验收通过；升级/回退演练有记录；精简不减少回归覆盖 |
+
+批次是依赖顺序，不是强制一次改完或时间承诺。例如 F15 和 F27 很小，可先独立修复；F01/F02 涉及并发，必须先做故障注入。每个改动按仓库规则更新 CHANGELOG，发布按用户已确定的 patch 递增约定选择版本，不自动提升 minor。
+
+实现后的关键不变量：
+
+1. 一段录音的本地保留不受网络发送速度影响；非主动取消的已采集语音有清晰的恢复去向。
+2. 同一会话至多执行一次确认的外部写入；不确定的 AX 结果不会触发盲目重试。
+3. 只有用户最终纠正支持新词；LLM 自己的改写、未经确认的临时输入不能成为正确性证据。
+4. 默认按 50 次或按日归纳；正常批次单次请求，预算超限才分成多个有上下文的子批次。
+5. 批次、证据 revision、候选和用户批准有一致的提交状态；失败不会丢批次或假成功。
+6. 敏感策略覆盖音频、文本、历史、学习及插入；更换输入目的地会重新核对许可。
+7. 界面中的模型、热词和平台支持与最终发布包的实际能力一致。
+
+## 复现与覆盖记录
+
+复现命令（仓库根目录执行）：
+
+```bash
+bash artifacts/audit-2026-10-05/run-probes.sh
+```
+
+脚本编译当前生产方法，仅为无关平台连接提供小型 fixture。模型 fixture 是逻辑大小约 1.67 GB 的稀疏文件，实际占用在初审检查为 4 KB；它不是真模型，也不证明推理可用。所有文件都位于本审计目录。没有运行生产 App、使用真实凭据或编辑真实输入框。
+
+| 场景 | 当前结果 | 对应项 |
+| --- | --- | --- |
+| 1 条未结束 + 50 条 ready | 选出 0 条 | F16 |
+| 原文其他位置已有正确词 | 有效纠正被拒绝 | F18 |
+| daily、数量设置 10、100 条长文本 | 仍取 100 条并超出请求大小 | F17 |
+| AI→人工智能，输入 OpenAI | Open人工智能 | F12 |
+| A→B、B→C，输入 A | C | F12 |
+| 两个真实相同的 AssemblyAI turn | 仅保留一次 | F24 |
+| Anthropic max_tokens | 接受部分文本 | F10 |
+| Gemini MAX_TOKENS | 接受部分文本 | F10 |
+| custom + 非 loopback HTTP URL | 静默改成 OpenAI URL | F15 |
+| Turbo 安装判定与运行判定 | 前者 true，后者 false | F27 |
+
+2026-12-01 在 317fcae3 上重新编译运行，以上断言全部验证了所述现状；退出码 0 意味着问题复现成立，不代表问题已经修复。SupervisedProcess 两个对照场景正常返回：忽略 SIGTERM 的子进程约 0.214 秒结束，预先取消约 0.001 秒返回。这不证明所有取消时序都正确，因此没有把未经复现的取消竞态列成确定缺陷。编译有一条已有 String(cString:) 废弃警告。
+
+| 模块范围 | 本轮检查内容 | 证据与缺口 |
+| --- | --- | --- |
+| App、入口、生命周期 | 初始化、恢复、退出、会话持有、语言和更新 | 源码；新旧差异复核；未启动新版 UI |
+| AudioCapture、AudioCue、SpeechActivityGate | 设备绑定、首帧、PCM 队列、转换、VAD、媒体暂停 | 源码和现有测试；硬件仍需专项测试 |
+| Coordinator、State、Reasoning/Diagnostics 扩展 | 开始/停止/取消、流式事件、兜底、deadline、外部副作用 | 端到端调用链审查；并发问题标为源码风险 |
+| Hotkeys、Permission、ObjC bridge | 注册、吞键、释放、系统权限和异常边界 | 源码；TCC、输入法和睡眠恢复需真机 |
+| Persistence 全部文件 | SQLite、事务、Keychain、设置迁移、历史、学习 | 生产方法复现及现有用例抽查；没有读取真实历史正文 |
+| TextInsertion、CorrectionCapture | AX、焦点、Secure Input、剪贴板、锚点 | 源码；跨应用覆盖率未实测 |
+| 全部 ASR adapters 与 ReasoningService | 请求字段、协议终止、分段、热词、错误/限制 | 官方契约、隔离 fixtures；未调用收费云接口 |
+| LocalModelCatalog/Installer/Runtime/SupervisedProcess | 安装路径、完整性、服务生命周期、进程/网络边界 | Turbo 与进程复现、锁定上游源码；未下载真实模型 |
+| ControlPanel、全部设置页、History、Onboarding、Capsule | 状态、草稿、可恢复性、语言、无障碍语义与布局约束 | 源码审查；不声称新版像素级视觉或 VoiceOver 验收完成 |
+| CI、Release、9 个 scripts、project.yml、Info/entitlements | 门禁、双架构、签名、版本、artifact、更新与回退 | 远端 job 结果与源码；未新建 release 或改动证书 |
+| 文档、测试和依赖 | 旧审计排除、验收清单、生产调用与测试断言关联 | 11 个测试文件按相关场景抽查；没有用单测数量证明准确率 |
+
+已经具有价值、应保留的设计：Swift 6 并发检查；历史保留与 SQLite 参数绑定；Keychain 凭据；用户许可控制 fallback；纠错默认关闭、批次提取、人工批准；学习批次 revision 校验；原 ASR 保留；SSE 完成检查；稳定签名及更新包 EdDSA；已补充的首帧验证和测试替身。
+
+以上是基线审计结论，不是修复完成声明。2026-12-01 起已按用户授权在当前目录实施；本报告迁入仓库，实施状态、回归与残余验收统一记录在 [执行台账](../plans/2026-12-01-comprehensive-repair.md)。安装中的 App 尚未替换，正式发布仍须通过全部门禁。
+
+续查官方接口确认：AX 原生超时只对指定对象实例生效，不能假定相等对象共享设置；消息无法完成也不提供“写入一定未发生”的事务保证，因此采用分对象超时、写后读回和不确定时不重试。定向键盘事件使用 macOS 10.11 起提供的 `CGEvent.postToPid`，发送前仍核对前台与安全输入；这不等同于获得编辑器的粘贴确认。[Apple AX 超时](https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout)、[Apple AX 错误](https://developer.apple.com/documentation/applicationservices/axuielement_h)、[Apple 定向事件](https://developer.apple.com/documentation/coregraphics/cgevent/posttopid(_:))。
+
+测试环境隔离使用 XcodeGen 的 Test action 环境变量，而非依赖 App 启动后才发现 XCTest。更新包签名将使用实际归档 App 中的公钥重新验证，与生成签名时的私钥来源分离。[XcodeGen Scheme 配置](https://github.com/yonaskolb/XcodeGen/blob/master/Docs/ProjectSpec.md)、[Sparkle 更新安全](https://sparkle-project.org/documentation/security-and-reliability/)。

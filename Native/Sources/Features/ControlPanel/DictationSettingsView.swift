@@ -25,7 +25,7 @@ struct DictationSettingsView: View {
                     title: "speech.spokenLanguage",
                     showsDivider: environment.settings.useLocalTranscription
                 ) {
-                    Picker("", selection: settingBinding(environment, \.preferredLanguage)) {
+                    Picker("speech.spokenLanguage", selection: settingBinding(environment, \.preferredLanguage)) {
                         Text("language.auto").tag("auto")
                         Text("language.zhHans").tag("zh-CN")
                         Text("language.zhHant").tag("zh-TW")
@@ -37,10 +37,24 @@ struct DictationSettingsView: View {
                 }
                 if environment.settings.useLocalTranscription {
                     SettingsRow(icon: "arrow.triangle.branch", title: "speech.fallback", showsDivider: false) {
-                        Toggle("", isOn: settingBinding(environment, \.allowCloudFallback))
+                        Toggle("speech.fallback", isOn: settingBinding(environment, \.allowCloudFallback))
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
+                    }
+                } else {
+                    SettingsRow(icon: "arrow.triangle.branch", title: "speech.localFallback", detail: "speech.localFallback.detail") {
+                        Toggle("speech.localFallback", isOn: settingBinding(environment, \.allowLocalFallback))
+                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    }
+                    if environment.settings.allowLocalFallback {
+                        SettingsRow(icon: "cpu", title: "speech.fallbackModel", detail: "speech.fallbackModel.detail", showsDivider: false) {
+                            Picker("speech.fallbackModel", selection: settingBinding(environment, \.fallbackWhisperModel)) {
+                                ForEach(LocalModelCatalog.models(for: .whisper)) { model in
+                                    Text("\(model.displayName) · \(model.sizeLabel)").tag(model.id)
+                                }
+                            }.labelsHidden().frame(width: 240)
+                        }
                     }
                 }
             }
@@ -56,7 +70,7 @@ struct TranscriptionModePicker: View {
         SettingsRow(icon: "cloud", title: "speech.location", showsDivider: showsDivider) {
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
-                Picker("", selection: settingBinding(environment, \.useLocalTranscription)) {
+                Picker("speech.location", selection: settingBinding(environment, \.useLocalTranscription)) {
                     Text("speech.cloud").tag(false)
                     Text("speech.local").tag(true)
                 }
@@ -87,21 +101,27 @@ struct CloudProviderSelector: View {
     }
 
     private func select(_ provider: String) {
-        var settings = environment.settings
+        environment.saveSettings(CloudTranscriptionSupport.select(provider, in: environment.settings))
+    }
+}
+
+extension CloudTranscriptionSupport {
+    static func select(_ provider: String, in current: AppSettings) -> AppSettings {
+        var settings = current
+        settings.cloudTranscriptionModelsByProvider[settings.cloudTranscriptionProvider] = settings.cloudTranscriptionModel
         if settings.cloudTranscriptionProvider == "bailian",
            BailianASRModel(rawValue: settings.cloudTranscriptionModel) != nil {
             settings.bailianTranscriptionModel = settings.cloudTranscriptionModel
         }
         settings.cloudTranscriptionProvider = provider
-        settings.cloudTranscriptionModel = CloudTranscriptionSupport.model(
+        settings.cloudTranscriptionModel = settings.cloudTranscriptionModelsByProvider[provider] ?? CloudTranscriptionSupport.model(
             afterSelecting: provider,
-            current: settings.cloudTranscriptionModel,
+            current: "",
             rememberedBailianModel: settings.bailianTranscriptionModel
         )
-        if provider != "custom" {
-            settings.cloudTranscriptionBaseURL = CloudTranscriptionSupport.defaultBaseURL(for: provider)
-        }
-        environment.saveSettings(settings)
+        // Only the custom provider uses this address; switching vendors must
+        // not erase the custom endpoint the user will return to.
+        return settings
     }
 }
 
@@ -128,7 +148,7 @@ struct CloudTranscriptionRows: View {
         ) {
             if environment.settings.cloudTranscriptionProvider == "bailian" {
                 HStack(spacing: 8) {
-                    Picker("", selection: bailianModelBinding) {
+                    Picker("speech.model", selection: bailianModelBinding) {
                         ForEach(BailianASRModel.allCases, id: \.rawValue) { model in
                             Text(LocalizedStringKey(model.titleKey)).tag(model.rawValue)
                         }
@@ -150,8 +170,10 @@ struct CloudTranscriptionRows: View {
                     "speech.model.placeholder",
                     value: environment.settings.cloudTranscriptionModel,
                     keyPath: \.cloudTranscriptionModel,
-                    width: SettingsControlMetrics.configurationFieldWidth
+                    width: SettingsControlMetrics.configurationFieldWidth,
+                    ownerProvider: environment.settings.cloudTranscriptionProvider
                 )
+                .id("asr-model-" + environment.settings.cloudTranscriptionProvider)
             }
         }
         if environment.settings.cloudTranscriptionProvider == "custom" {
@@ -160,8 +182,10 @@ struct CloudTranscriptionRows: View {
                     "http://127.0.0.1:8080/v1",
                     value: environment.settings.cloudTranscriptionBaseURL,
                     keyPath: \.cloudTranscriptionBaseURL,
-                    width: 280
+                    width: 280,
+                    ownerProvider: environment.settings.cloudTranscriptionProvider
                 )
+                .id("asr-url-" + environment.settings.cloudTranscriptionProvider)
             }
         } else {
             realtimeRow
@@ -199,21 +223,21 @@ struct CloudTranscriptionRows: View {
         switch environment.settings.cloudTranscriptionProvider {
         case "deepgram":
             SettingsRow(icon: "bolt", title: "speech.realtime", showsDivider: false) {
-                Toggle("", isOn: settingBinding(environment, \.deepgramStreamingEnabled))
+                Toggle("speech.realtime", isOn: settingBinding(environment, \.deepgramStreamingEnabled))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
             }
         case "soniox":
             SettingsRow(icon: "bolt", title: "speech.realtime", showsDivider: false) {
-                Toggle("", isOn: settingBinding(environment, \.sonioxRealtimeEnabled))
+                Toggle("speech.realtime", isOn: settingBinding(environment, \.sonioxRealtimeEnabled))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
             }
         case "assemblyai":
             SettingsRow(icon: "bolt", title: "speech.realtime", showsDivider: false) {
-                Toggle("", isOn: settingBinding(environment, \.assemblyAIStreaming))
+                Toggle("speech.realtime", isOn: settingBinding(environment, \.assemblyAIStreaming))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
@@ -233,11 +257,13 @@ private struct ModelHelpIcon: View {
     }
 
     var body: some View {
-        Image(systemName: "info.circle")
+        Button { showsHelp.toggle() } label: {
+            Image(systemName: "info.circle")
             .foregroundStyle(.tertiary)
             .frame(width: 24, height: 24)
             .contentShape(Rectangle())
-            .onHover { showsHelp = $0 }
+        }
+            .buttonStyle(.plain)
             .popover(isPresented: $showsHelp, arrowEdge: .top) {
                 Text(message)
                     .font(.caption)
@@ -259,7 +285,7 @@ struct LocalTranscriptionRows: View {
 
     var body: some View {
         SettingsRow(icon: "cpu", title: "speech.localEngine") {
-            Picker("", selection: settingBinding(environment, \.localTranscriptionProvider)) {
+            Picker("speech.localEngine", selection: settingBinding(environment, \.localTranscriptionProvider)) {
                 Text("Whisper").tag(LocalTranscriptionProvider.whisper)
                 Text("Parakeet").tag(LocalTranscriptionProvider.parakeet)
                 Text("Qwen ASR MLX").tag(LocalTranscriptionProvider.qwen)
@@ -272,7 +298,7 @@ struct LocalTranscriptionRows: View {
             }
         }
         SettingsRow(icon: "shippingbox", title: "speech.localModel") {
-            Picker("", selection: localModelBinding) {
+            Picker("speech.localModel", selection: localModelBinding) {
                 ForEach(LocalModelCatalog.models(for: environment.settings.localTranscriptionProvider)) { model in
                     Text("\(model.displayName) · \(model.sizeLabel)").tag(model.id)
                 }
@@ -293,33 +319,60 @@ struct LocalTranscriptionRows: View {
                 }
                 .help(environment.selectedLocalModelInstalled ? "speech.removeModel" : "speech.installModel")
                 .accessibilityLabel(environment.selectedLocalModelInstalled ? "speech.removeModel" : "speech.installModel")
-                .disabled(isInstalling)
+                .disabled(isInstalling || (!environment.selectedLocalModelInstalled
+                          && (!environment.selectedLocalModelSupported || !environment.selectedLocalRuntimeAvailable)))
+                if isInstalling {
+                    Button("common.cancel") { environment.cancelLocalModelOperation() }
+                }
             }
         }
         .task(id: "\(environment.settings.localTranscriptionProvider.rawValue):\(selectedModelID)") {
             ensureDefaultModel(for: environment.settings.localTranscriptionProvider)
             environment.refreshLocalModelStatus()
-            onAvailabilityChange?(environment.selectedLocalModelInstalled)
+            onAvailabilityChange?(localModelReady)
         }
-        .onChange(of: environment.selectedLocalModelInstalled) { _, installed in
-            onAvailabilityChange?(installed)
+        .onChange(of: localModelReady) { _, ready in
+            onAvailabilityChange?(ready)
         }
+    }
+
+    private var localModelReady: Bool {
+        Self.isReady(modelInstalled: environment.selectedLocalModelInstalled,
+                     runtimeAvailable: environment.selectedLocalRuntimeAvailable,
+                     platformSupported: environment.selectedLocalModelSupported)
+    }
+
+    nonisolated static func isReady(modelInstalled: Bool, runtimeAvailable: Bool, platformSupported: Bool) -> Bool {
+        modelInstalled && runtimeAvailable && platformSupported
     }
 
     @ViewBuilder
     private var installationStatus: some View {
         switch environment.modelInstallationState {
-        case .installing(_, let detail):
-            InlineStatus(verbatim: detail, kind: .progress)
+        case .installing:
+            VStack(alignment: .leading, spacing: 4) {
+                InlineStatus("speech.installing", kind: .progress)
+                if let progress = environment.localModelDownloadProgress {
+                    ProgressView(value: progress)
+                        .accessibilityLabel("speech.downloadProgress")
+                        .frame(width: 150)
+                }
+            }
         case .failed(_, let message):
             InlineStatus(verbatim: message, kind: .error)
                 .frame(maxWidth: 220)
                 .help(message)
         default:
-            InlineStatus(
-                environment.selectedLocalModelInstalled ? "speech.installed" : "speech.notInstalled",
-                kind: environment.selectedLocalModelInstalled ? .success : .neutral
-            )
+            if !environment.selectedLocalModelSupported {
+                InlineStatus("speech.unsupportedPlatform", kind: .warning)
+            } else if !environment.selectedLocalRuntimeAvailable {
+                InlineStatus("speech.runtimeMissing", kind: .warning)
+            } else {
+                InlineStatus(
+                    environment.selectedLocalModelInstalled ? "speech.installed" : "speech.notInstalled",
+                    kind: environment.selectedLocalModelInstalled ? .success : .neutral
+                )
+            }
         }
     }
 
@@ -415,12 +468,4 @@ enum CloudTranscriptionSupport {
         return clean.isEmpty || knownDefaults.contains(clean) ? fallback : current
     }
 
-    static func defaultBaseURL(for provider: String) -> String {
-        switch provider {
-        case "bailian": "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        case "openai": "https://api.openai.com/v1"
-        case "groq": "https://api.groq.com/openai/v1"
-        default: "https://api.openai.com/v1"
-        }
-    }
 }

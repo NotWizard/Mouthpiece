@@ -3,11 +3,22 @@ import Foundation
 struct BatchTranscriptionClient: Sendable {
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = ProviderHTTP.session) {
         self.session = session
     }
 
     func transcribe(wavData: Data, configuration: BatchTranscriptionConfiguration) async throws -> String {
+        _ = try AppSettings.validatedServiceURL(configuration.endpoint.absoluteString)
+        try Task.checkCancellation()
+        let maximum = configuration.provider == "bailian" ? Self.bailianMaximumWAVBytes : 24_000_000
+        if wavData.count > maximum {
+            var results: [String] = []
+            for chunk in try Self.audioChunks(wavData, maximumBytes: maximum) {
+                try Task.checkCancellation()
+                results.append(try await transcribe(wavData: chunk, configuration: configuration))
+            }
+            return results.reduce("") { TranscriptJoiner.join($0, $1, language: configuration.language) }
+        }
         switch configuration.provider {
         case "deepgram":
             return try await transcribeDeepgram(wavData: wavData, configuration: configuration)
@@ -55,11 +66,16 @@ struct BatchTranscriptionClient: Sendable {
                 form = form.text(name: "context_bias", value: term)
             }
         }
+        if configuration.provider == "openai", configuration.model == "gpt-transcribe" {
+            for term in ProviderCatalog.terms(configuration.preferredTerms) {
+                form = form.text(name: "keywords[]", value: term)
+            }
+        }
         request.httpBody = form
             .file(name: "file", filename: "recording.wav", mimeType: "audio/wav", data: wavData)
             .finalize()
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -83,6 +99,8 @@ struct BatchTranscriptionClient: Sendable {
             URLQueryItem(name: "smart_format", value: "true"),
         ]
         if let language = configuration.language { query.append(URLQueryItem(name: "language", value: language)) }
+        query += ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 450).map { URLQueryItem(name: "keyterm", value: $0) }
+        query.append(URLQueryItem(name: "redact_usage", value: "true"))
         components.queryItems = query
         var request = URLRequest(url: components.url!)
         request.httpMethod = "POST"
@@ -104,6 +122,7 @@ struct BatchTranscriptionClient: Sendable {
         wavData: Data,
         configuration: BatchTranscriptionConfiguration
     ) async throws -> String {
+        await RemoteResourceCleanup.shared.retry(provider: "assemblyai", apiKey: configuration.apiKey, session: session)
         var upload = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/upload")!)
         upload.httpMethod = "POST"
         upload.timeoutInterval = 120
@@ -116,7 +135,11 @@ struct BatchTranscriptionClient: Sendable {
         }
 
         var body: [String: Any] = ["audio_url": audioURL]
+        let realtimeModels = ["", "universal-3-6-pro", "assemblyai-stt-3-7-realtime", "assemblyai-stt-3-7-realtime-agent"]
+        body["speech_models"] = [realtimeModels.contains(configuration.model) ? "assemblyai-stt-3-7" : configuration.model, "universal-2"]
+        body["keyterms_prompt"] = ProviderCatalog.terms(configuration.preferredTerms)
         if let language = configuration.language { body["language_code"] = baseLanguage(language) }
+        else { body["language_detection"] = true }
         var create = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/transcript")!)
         create.httpMethod = "POST"
         create.timeoutInterval = 30
@@ -128,6 +151,12 @@ struct BatchTranscriptionClient: Sendable {
             throw BailianRealtimeError.protocolError("AssemblyAI did not return a transcript ID")
         }
 
+        try await RemoteResourceCleanup.shared.register(provider: "assemblyai", path: "transcript/\(id)", apiKey: configuration.apiKey)
+        defer {
+            Task.detached(priority: .utility) {
+                await RemoteResourceCleanup.shared.finish(provider: "assemblyai", paths: ["transcript/\(id)"], apiKey: configuration.apiKey, session: session)
+            }
+        }
         return try await poll(timeout: .seconds(180)) {
             var request = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/transcript/\(id)")!)
             request.setValue(configuration.apiKey, forHTTPHeaderField: "Authorization")
@@ -144,6 +173,7 @@ struct BatchTranscriptionClient: Sendable {
         wavData: Data,
         configuration: BatchTranscriptionConfiguration
     ) async throws -> String {
+        await RemoteResourceCleanup.shared.retry(provider: "soniox", apiKey: configuration.apiKey, session: session)
         let boundary = "Mouthpiece-\(UUID().uuidString)"
         var upload = URLRequest(url: URL(string: "https://api.soniox.com/v1/files")!)
         upload.httpMethod = "POST"
@@ -157,6 +187,7 @@ struct BatchTranscriptionClient: Sendable {
         guard let fileID = uploaded["id"] as? String else {
             throw BailianRealtimeError.protocolError("Soniox upload did not return a file ID")
         }
+        try await RemoteResourceCleanup.shared.register(provider: "soniox", path: "files/\(fileID)", apiKey: configuration.apiKey)
 
         var transcriptionID: String?
         do {
@@ -177,6 +208,7 @@ struct BatchTranscriptionClient: Sendable {
                 throw BailianRealtimeError.protocolError("Soniox did not return a transcription ID")
             }
             transcriptionID = id
+            try await RemoteResourceCleanup.shared.register(provider: "soniox", path: "transcriptions/\(id)", apiKey: configuration.apiKey)
 
             let result = try await poll(timeout: .seconds(180)) {
                 var request = URLRequest(url: URL(string: "https://api.soniox.com/v1/transcriptions/\(id)")!)
@@ -283,7 +315,7 @@ struct BatchTranscriptionClient: Sendable {
             wavBase64: wavData.base64EncodedString(),
             preferredTerms: configuration.preferredTerms
         ))
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -323,14 +355,14 @@ struct BatchTranscriptionClient: Sendable {
             switch try await operation() {
             case .pending: try await Task.sleep(for: .seconds(1))
             case .completed(let text): return text
-            case .failed(let message): throw BailianRealtimeError.protocolError(message)
+            case .failed: throw BailianRealtimeError.protocolError("The provider could not complete transcription. Check its account status and retry.")
             }
         }
         throw BailianRealtimeError.protocolError("Transcription timed out")
     }
 
     private func json(_ request: URLRequest) async throws -> [String: Any] {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -343,40 +375,44 @@ struct BatchTranscriptionClient: Sendable {
         return payload
     }
 
-    private static func deleteSonioxResource(
-        path: String,
-        apiKey: String,
-        session: URLSession
-    ) async {
-        var request = URLRequest(url: URL(string: "https://api.soniox.com/v1/\(path)")!)
-        request.httpMethod = "DELETE"
-        request.timeoutInterval = 15
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        _ = try? await session.data(for: request)
-    }
-
     private func deleteSonioxResources(fileID: String, transcriptionID: String?, apiKey: String) async {
-        let session = session
-        let cleanup = Task.detached(priority: .utility) {
-            if let transcriptionID {
-                await Self.deleteSonioxResource(
-                    path: "transcriptions/\(transcriptionID)",
-                    apiKey: apiKey,
-                    session: session
-                )
-            }
-            await Self.deleteSonioxResource(
-                path: "files/\(fileID)",
-                apiKey: apiKey,
-                session: session
-            )
-        }
-        guard !Task.isCancelled else { return }
-        await cleanup.value
+        let paths = ["files/\(fileID)"] + (transcriptionID.map { ["transcriptions/\($0)"] } ?? [])
+        await RemoteResourceCleanup.shared.finish(provider: "soniox", paths: paths, apiKey: apiKey, session: session)
     }
 
     private func baseLanguage(_ language: String) -> String {
         language.split(separator: "-").first.map(String.init) ?? language
+    }
+
+    // Only the canonical WAV emitted by our recorder may be split. Prefer a
+    // low-energy 20 ms boundary in the last second; never drop or repeat bytes.
+    static func audioChunks(_ wav: Data, maximumBytes: Int) throws -> [Data] {
+        guard wav.count >= 44, String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF",
+              String(decoding: wav[36..<40], as: UTF8.self) == "data", (wav.count - 44) % 2 == 0,
+              maximumBytes > 32_044 else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        let pcm = Data(wav.dropFirst(44))
+        let capacity = (maximumBytes - 44) / 2 * 2
+        var offset = 0
+        var result: [Data] = []
+        while offset < pcm.count {
+            var end = min(pcm.count, offset + capacity)
+            if end < pcm.count {
+                var lowestEnergy = Double.infinity
+                for candidate in stride(from: max(offset + 640, end - 32_000), through: end, by: 640) {
+                    var energy = 0.0
+                    for sample in stride(from: candidate - 640, to: candidate, by: 2) {
+                        let value = Double(Int16(bitPattern: UInt16(pcm[sample]) | UInt16(pcm[sample + 1]) << 8))
+                        energy += value * value
+                    }
+                    if energy < lowestEnergy { lowestEnergy = energy; end = candidate }
+                }
+            }
+            result.append(WAVEncoder.pcm16Mono(Data(pcm[offset..<end])))
+            offset = end
+        }
+        return result
     }
 }
 

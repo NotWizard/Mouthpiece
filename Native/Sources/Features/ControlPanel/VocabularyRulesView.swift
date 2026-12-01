@@ -136,7 +136,7 @@ private struct EditableTermRow: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 20)
             if isEditing {
-                TextField("", text: $draft)
+                TextField("learning.spelling", text: $draft)
                     .onSubmit(commit)
             } else {
                 Text(verbatim: term)
@@ -155,6 +155,7 @@ private struct EditableTermRow: View {
             }
             .buttonStyle(.plain)
             .help(isEditing ? "common.done" : "common.edit")
+            .accessibilityLabel(isEditing ? "common.done" : "common.edit")
             Button(action: onDelete) {
                 Image(systemName: "trash")
                     .frame(
@@ -165,6 +166,7 @@ private struct EditableTermRow: View {
             }
             .buttonStyle(.plain)
             .help("common.delete")
+            .accessibilityLabel("common.delete")
         }
         .padding(.horizontal, 13)
         .frame(minHeight: 44)
@@ -190,8 +192,17 @@ struct PromptStudioSheet: View {
     @State private var tab = PromptStudioTab.edit
     @State private var draft = ""
     @State private var testInput = ""
+    @State private var testOutput: String?
+    @State private var testError: String?
+    @State private var previewTask: Task<Void, Never>?
+    @State private var previewID: UUID?
     @State private var showingDiscardConfirmation = false
     @FocusState private var testEditorFocused: Bool
+
+    init(initialTestInput: String? = nil) {
+        _tab = State(initialValue: initialTestInput == nil ? .edit : .test)
+        _testInput = State(initialValue: initialTestInput ?? "")
+    }
 
     // The editor always shows and compares against the default for the
     // current UI language, so saving it verbatim still means "use default".
@@ -216,7 +227,7 @@ struct PromptStudioSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Picker("", selection: $tab) {
+                Picker("promptStudio.title", selection: $tab) {
                     Label("promptStudio.edit", systemImage: "pencil").tag(PromptStudioTab.edit)
                     Label("promptStudio.test", systemImage: "testtube.2").tag(PromptStudioTab.test)
                 }
@@ -270,6 +281,9 @@ struct PromptStudioSheet: View {
         .onAppear {
             draft = savedPrompt
         }
+        .onDisappear { previewTask?.cancel() }
+        .onChange(of: testInput) { _, _ in invalidatePreview() }
+        .onChange(of: draft) { _, _ in invalidatePreview() }
     }
 
     @ViewBuilder
@@ -277,6 +291,7 @@ struct PromptStudioSheet: View {
         switch tab {
         case .edit:
             TextEditor(text: $draft)
+                .accessibilityLabel("promptStudio.edit")
                 .font(.system(.caption, design: .monospaced))
                 .padding(8)
                 .background(Color(nsColor: .textBackgroundColor))
@@ -288,20 +303,24 @@ struct PromptStudioSheet: View {
         case .test:
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Label("promptStudio.testShortcutHint", systemImage: "keyboard")
+                    Label("promptStudio.testDraft", systemImage: "testtube.2")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(verbatim: dictationHotkeyName)
-                        .font(.callout.monospaced().weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                    if previewID != nil {
+                        ProgressView().controlSize(.small)
+                        Button("common.cancel") { cancelPreview() }
+                    } else {
+                        Button("promptStudio.runTest") { runPreview() }
+                            .disabled(testInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
+                Text("promptStudio.testPrivacy").font(.caption).foregroundStyle(.secondary)
 
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: $testInput)
                         .font(.body)
+                        .accessibilityLabel("promptStudio.testInput")
                         .focused($testEditorFocused)
                         .padding(8)
                     if testInput.isEmpty && !testEditorFocused {
@@ -318,15 +337,54 @@ struct PromptStudioSheet: View {
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
                 }
+                if let testError {
+                    Text(testError).foregroundStyle(.red).textSelection(.enabled)
+                }
+                if let testOutput {
+                    Text("promptStudio.testOutput").font(.headline)
+                    ScrollView {
+                        Text(testOutput).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 80, maxHeight: 150)
+                }
             }
         }
     }
 
-    private var dictationHotkeyName: String {
-        HotkeyCapture.displayName(
-            for: environment.settings.dictationKey,
-            language: environment.settings.uiLanguage
-        )
+    private func cancelPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        previewID = nil
+    }
+
+    private func invalidatePreview() {
+        cancelPreview()
+        testOutput = nil
+        testError = nil
+    }
+
+    private func runPreview() {
+        cancelPreview()
+        let id = UUID()
+        let input = testInput
+        let prompt = draft
+        previewID = id
+        testOutput = nil
+        testError = nil
+        previewTask = Task {
+            defer { if previewID == id { previewID = nil } }
+            do {
+                let output = try await environment.previewReasoning(text: input, prompt: prompt)
+                guard !Task.isCancelled, previewID == id else { return }
+                testOutput = output
+            } catch is CancellationError {
+                return
+            } catch {
+                guard previewID == id else { return }
+                testError = AppLocalization.error(error, language: environment.settings.uiLanguage)
+            }
+        }
     }
 }
 

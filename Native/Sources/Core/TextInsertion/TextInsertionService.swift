@@ -35,23 +35,27 @@ struct TextInsertionTarget: Equatable, @unchecked Sendable {
     let bundleIdentifier: String?
     let applicationName: String
     let focusedElement: AXUIElement?
+    let isSecureInput: Bool
 
     init(
         processIdentifier: pid_t,
         bundleIdentifier: String?,
         applicationName: String,
-        focusedElement: AXUIElement? = nil
+        focusedElement: AXUIElement? = nil,
+        isSecureInput: Bool = false
     ) {
         self.processIdentifier = processIdentifier
         self.bundleIdentifier = bundleIdentifier
         self.applicationName = applicationName
         self.focusedElement = focusedElement
+        self.isSecureInput = isSecureInput
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.processIdentifier == rhs.processIdentifier
             && lhs.bundleIdentifier == rhs.bundleIdentifier
             && lhs.applicationName == rhs.applicationName
+            && lhs.isSecureInput == rhs.isSecureInput
     }
 }
 
@@ -62,6 +66,8 @@ enum TextInsertionError: LocalizedError {
     case targetBusy(String)
     case secureInputActive
     case insertionFailed(AXError)
+    case insertionUncertain
+    case clipboardUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -70,8 +76,10 @@ enum TextInsertionError: LocalizedError {
         case .accessibilityPermissionDenied: "Accessibility permission is required to insert text."
         case .targetBusy(let name): "\(name) is busy and could not accept text. Try again."
         case .secureInputActive:
-            "Secure Input is active, so the text was copied to the clipboard instead of pasted."
+            "Secure Input is active. Automatic insertion and clipboard copying are disabled."
         case .insertionFailed(let error): "Text insertion failed with Accessibility error \(error.rawValue)."
+        case .insertionUncertain: "The input field did not confirm the write. Check it before inserting the text again."
+        case .clipboardUnavailable: "The current clipboard cannot be temporarily replaced safely. Clear or copy it elsewhere before trying again."
         }
     }
 }
@@ -90,16 +98,22 @@ struct SensitivityGate: Sendable {
     // The captured frontmost app matched the sensitive list and the user left
     // the master protection switch on. Every decision below derives from it.
     let isProtectedSession: Bool
+    private let requiresProtection: Bool
     private let settings: AppSettings
 
     init(target: TextInsertionTarget?, settings: AppSettings) {
-        isProtectedSession = settings.sensitiveAppProtectionEnabled
-            && target.map { TextInsertionService.isSensitive($0) } == true
+        requiresProtection = target?.isSecureInput == true || target?.bundleIdentifier.map {
+            settings.correctionExcludedApplications.contains($0.lowercased())
+        } == true
+        isProtectedSession = requiresProtection || (settings.sensitiveAppProtectionEnabled
+            && target.map { TextInsertionService.isSensitive($0) } == true)
         self.settings = settings
     }
 
     // Unchanged semantics: master switch plus the per-policy insertion toggle.
-    var blocksInsertion: Bool { isProtectedSession && settings.sensitiveAppBlockInsertion }
+    var blocksInsertion: Bool { isProtectedSession }
+
+    var blocksCloudTranscription: Bool { isProtectedSession }
 
     // History rows and any transcript-bearing log metadata. Deliberately has no
     // per-policy opt-out: keeping a password field on disk is never intended,
@@ -111,7 +125,7 @@ struct SensitivityGate: Sendable {
     // Pre-fix this one branch ignored the master switch, so the sinks disagreed
     // in both directions; the switch now governs all of them uniformly.
     var blocksCloudReasoning: Bool {
-        isProtectedSession && !settings.allowSensitiveAppCloudReasoning
+        isProtectedSession
     }
 }
 
@@ -165,6 +179,7 @@ final class TextInsertionService {
         if let capturedTargetOverride { return capturedTargetOverride() }
         #endif
         let frontmost = NSWorkspace.shared.frontmostApplication
+        let secure = secureInputActive()
         if isExternalApplication(frontmost) { rememberExternalApplication(frontmost) }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         // Mouthpiece frontmost means a real window of ours is key (control panel,
@@ -185,7 +200,8 @@ final class TextInsertionService {
                 processIdentifier: app.processIdentifier,
                 bundleIdentifier: app.bundleIdentifier,
                 applicationName: app.localizedName ?? app.bundleIdentifier ?? "Unknown App",
-                focusedElement: nil
+                focusedElement: nil,
+                isSecureInput: secure
             )
         }
         // Never block the main thread on AX messaging: a hung target app makes
@@ -193,12 +209,28 @@ final class TextInsertionService {
         // thread, which poisons the Swift concurrency executor state and leads
         // to delayed EXC_BAD_ACCESS crashes in unrelated @MainActor code.
         let focused = await Self.currentFocusedElement(processIdentifier: app.processIdentifier)
+        let secureField = await Self.isSecureField(focused.element)
         return TextInsertionTarget(
             processIdentifier: app.processIdentifier,
             bundleIdentifier: app.bundleIdentifier,
             applicationName: app.localizedName ?? app.bundleIdentifier ?? "Unknown App",
-            focusedElement: focused.element
+            focusedElement: focused.element,
+            isSecureInput: secure || secureField
         )
+    }
+
+    nonisolated static func isSecureField(_ element: AXUIElement?) async -> Bool {
+        guard let element else { return false }
+        let box = AXElementBox(element: element)
+        return await raceWithTimeout(.milliseconds(700)) {
+            AXUIElementSetMessagingTimeout(box.element, 0.3)
+            var subrole: CFTypeRef?
+            AXUIElementCopyAttributeValue(box.element, kAXSubroleAttribute as CFString, &subrole)
+            if subrole as? String == kAXSecureTextFieldSubrole { return true }
+            var protected: CFTypeRef?
+            AXUIElementCopyAttributeValue(box.element, "AXProtectedContent" as CFString, &protected)
+            return protected as? Bool == true
+        } ?? false
     }
 
     private func rememberExternalApplication(_ application: NSRunningApplication?) {
@@ -234,6 +266,9 @@ final class TextInsertionService {
         into target: TextInsertionTarget,
         settings: AppSettings
     ) async throws {
+        if SensitivityGate(target: target, settings: settings).blocksInsertion {
+            throw TextInsertionError.blockedSensitiveApplication(target.applicationName)
+        }
         #if DEBUG
         if let insertOverride {
             try await insertOverride(text, target, settings)
@@ -243,11 +278,11 @@ final class TextInsertionService {
         guard let application = NSRunningApplication(processIdentifier: target.processIdentifier) else {
             throw TextInsertionError.targetUnavailable
         }
-        // P2-10: same decision the coordinator's sinks read, so the insertion
-        // policy cannot drift from the history/log/cloud policies again.
-        if SensitivityGate(target: target, settings: settings).blocksInsertion {
-            throw TextInsertionError.blockedSensitiveApplication(target.applicationName)
+        try Task.checkCancellation()
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
+            throw TextInsertionError.targetBusy(target.applicationName)
         }
+        guard !secureInputActive() else { throw TextInsertionError.secureInputActive }
         guard AXIsProcessTrusted() else {
             throw TextInsertionError.accessibilityPermissionDenied
         }
@@ -262,21 +297,7 @@ final class TextInsertionService {
 
         if try await insertViaAccessibilityPreferringLiveFocus(text, into: target) { return }
 
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
-            application.activate(options: [.activateIgnoringOtherApps])
-            for _ in 0..<20 {
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
-                    break
-                }
-                try await Task.sleep(for: .milliseconds(30))
-            }
-            let focusedResult = await Self.currentFocusedElement(processIdentifier: target.processIdentifier)
-            switch await Self.insertViaAccessibility(text, on: focusedResult.element) {
-            case .inserted: return
-            case .denied: throw TextInsertionError.accessibilityPermissionDenied
-            case .notInserted: break
-            }
-        }
+        try Task.checkCancellation()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
             throw TextInsertionError.targetBusy(target.applicationName)
         }
@@ -306,18 +327,14 @@ final class TextInsertionService {
         }
     ) async throws -> Bool {
         let live = await readFocusedElement(target.processIdentifier)
+        try Task.checkCancellation()
+        if await Self.isSecureField(live.element) { throw TextInsertionError.secureInputActive }
+        try Task.checkCancellation()
         switch await write(text, live.element.map(AXElementBox.init(element:))) {
         case .inserted: return true
         case .denied: throw TextInsertionError.accessibilityPermissionDenied
+        case .uncertain: throw TextInsertionError.insertionUncertain
         case .notInserted: break
-        }
-
-        if live.element == nil || live.error != .success {
-            switch await write(text, target.focusedElement.map(AXElementBox.init(element:))) {
-            case .inserted: return true
-            case .denied: throw TextInsertionError.accessibilityPermissionDenied
-            case .notInserted: break
-            }
         }
 
         if live.error == .apiDisabled {
@@ -338,6 +355,29 @@ final class TextInsertionService {
         case inserted
         case denied
         case notInserted
+        case uncertain
+    }
+
+    // Once a write was dispatched, a missing reply cannot authorize another write.
+    final class AXWriteAttempt: @unchecked Sendable {
+        private let lock = NSLock()
+        private var expired = false
+        private var dispatched = false
+
+        func beginWrite() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !expired else { return false }
+            dispatched = true
+            return true
+        }
+
+        func expire() -> AXInsertOutcome {
+            lock.lock()
+            defer { lock.unlock() }
+            expired = true
+            return dispatched ? .uncertain : .notInserted
+        }
     }
 
     private final class ResumeGate: @unchecked Sendable {
@@ -365,6 +405,7 @@ final class TextInsertionService {
     ) async -> (element: AXUIElement?, error: AXError) {
         let appElement = AXElementBox(element: AXUIElementCreateApplication(processIdentifier))
         let result = await raceWithTimeout(.milliseconds(1500)) {
+            AXUIElementSetMessagingTimeout(appElement.element, 0.5)
             var focusedValue: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(
                 appElement.element,
@@ -386,7 +427,10 @@ final class TextInsertionService {
     ) async -> AXInsertOutcome {
         guard let element else { return .notInserted }
         let box = AXElementBox(element: element)
-        let outcome = await raceWithTimeout(.seconds(3)) { () -> AXInsertOutcome in
+        let attempt = AXWriteAttempt()
+        let outcome = await withTaskCancellationHandler {
+          await raceWithTimeout(.seconds(3)) { () -> AXInsertOutcome in
+            AXUIElementSetMessagingTimeout(box.element, 0.5)
             var roleValue: CFTypeRef?
             let roleError = AXUIElementCopyAttributeValue(
                 box.element,
@@ -403,23 +447,39 @@ final class TextInsertionService {
             var beforeValue: CFTypeRef?
             AXUIElementCopyAttributeValue(box.element, kAXValueAttribute as CFString, &beforeValue)
             let before = beforeValue as? String
+            var selectionValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(box.element, kAXSelectedTextRangeAttribute as CFString, &selectionValue)
+            var selection = CFRange()
+            let expected: String?
+            if let before, let selectionValue, CFGetTypeID(selectionValue) == AXValueGetTypeID(),
+               AXValueGetValue(unsafeDowncast(selectionValue, to: AXValue.self), .cfRange, &selection),
+               selection.location >= 0, selection.length >= 0,
+               selection.location <= before.utf16.count,
+               selection.length <= before.utf16.count - selection.location {
+                expected = (before as NSString).replacingCharacters(
+                    in: NSRange(location: selection.location, length: selection.length), with: text
+                )
+            } else { expected = nil }
+            guard attempt.beginWrite() else { return .notInserted }
             let setError = AXUIElementSetAttributeValue(
                 box.element,
                 kAXSelectedTextAttribute as CFString,
                 text as CFTypeRef
             )
             if setError == .apiDisabled { return .denied }
-            if setError != .success { return .notInserted }
-            // Some fields (VS Code, Google Docs, terminals) report .success but do not
-            // change; verify the value actually moved before trusting the write.
-            var afterValue: CFTypeRef?
-            AXUIElementCopyAttributeValue(box.element, kAXValueAttribute as CFString, &afterValue)
-            if let before, let after = afterValue as? String, before == after {
+            if setError == .attributeUnsupported || setError == .notImplemented || setError == .illegalArgument {
                 return .notInserted
             }
-            return .inserted
+            guard setError == .success else { return .uncertain }
+            var afterValue: CFTypeRef?
+            AXUIElementCopyAttributeValue(box.element, kAXValueAttribute as CFString, &afterValue)
+            guard let expected, let after = afterValue as? String else { return .uncertain }
+            return after == expected ? .inserted : .uncertain
+          }
+        } onCancel: {
+            _ = attempt.expire()
         }
-        return outcome ?? .notInserted
+        return outcome ?? attempt.expire()
     }
 
     // AX calls are blocking C APIs that ignore Task cancellation, so race them
@@ -431,18 +491,13 @@ final class TextInsertionService {
         private let lock = NSLock()
         private var outstanding = 0
 
-        var hasCapacity: Bool {
+        func acquire() -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            // ponytail: fixed cap of 8 abandoned AX threads; raise or make
-            // per-target if a legitimate workload ever hits it.
-            return outstanding < 8
-        }
-
-        func markAbandoned() {
-            lock.lock()
-            defer { lock.unlock() }
+            // ponytail: eight total in-flight AX requests; per-app quotas only if measured contention warrants them.
+            guard outstanding < 8 else { return false }
             outstanding += 1
+            return true
         }
 
         func markReturned() {
@@ -459,20 +514,18 @@ final class TextInsertionService {
         // Each timeout leaves one GCD thread blocked inside the hung AX call;
         // stop attempting new ones before the pool (~64 threads) drains and
         // let callers fall through to the Cmd+V paste path instead.
-        guard AbandonedBudget.shared.hasCapacity else { return nil }
+        guard AbandonedBudget.shared.acquire() else { return nil }
         let gate = ResumeGate()
         return await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
+                defer { AbandonedBudget.shared.markReturned() }
                 let result = operation()
                 if gate.claim() {
                     continuation.resume(returning: result)
-                } else {
-                    AbandonedBudget.shared.markReturned()
                 }
             }
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
                 if gate.claim() {
-                    AbandonedBudget.shared.markAbandoned()
                     continuation.resume(returning: nil)
                 }
             }
@@ -484,22 +537,21 @@ final class TextInsertionService {
         return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    private nonisolated static func postPasteEvents() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let source = CGEventSource(stateID: .hidSystemState),
-                      let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else {
-                    continuation.resume()
-                    return
-                }
-                down.flags = .maskCommand
-                up.flags = .maskCommand
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-                continuation.resume()
-            }
+    private func postPasteEvents(to target: TextInsertionTarget) throws {
+        try Task.checkCancellation()
+        guard !secureInputActive() else { throw TextInsertionError.secureInputActive }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
+            throw TextInsertionError.targetBusy(target.applicationName)
         }
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else {
+            throw TextInsertionError.targetUnavailable
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(target.processIdentifier)
+        up.postToPid(target.processIdentifier)
     }
 
     private struct PendingRestore {
@@ -535,21 +587,14 @@ final class TextInsertionService {
         )
     }
 
-    // Secure Input (password fields, `sudo` in Terminal, some login forms) makes
-    // the window server drop synthetic keystrokes, so the Cmd+V below silently
-    // no-ops; the delayed restore would then wipe the transcript from the
-    // clipboard too and the dictation vanished with no error at all. Leave the
-    // transcript on the clipboard for a manual paste, drop any pending restore
-    // that would erase it, and report why. The flag is global rather than
-    // per-field (TN2150), so `false` is not a success guarantee — the AX path is
-    // still tried first and the paste itself stays best-effort.
-    // Internal (not private) so tests can cover both outcomes without posting
-    // synthetic keystrokes.
+    // Secure Input blocks both automatic insertion and clipboard disclosure.
     func retainTranscriptIfSecureInputActive(_ text: String, pasteboard: NSPasteboard) throws {
         guard secureInputActive() else { return }
-        pendingRestore?.task.cancel()
-        pendingRestore = nil
-        pasteboard.writeTranscriptText(text)
+        if let pending = pendingRestore {
+            pending.task.cancel()
+            pendingRestore = nil
+            Self.restore(pending.items, ifUnchanged: pending.changeCount, expectedText: pending.text, pasteboard: pasteboard)
+        }
         throw TextInsertionError.secureInputActive
     }
 
@@ -564,19 +609,26 @@ final class TextInsertionService {
             // cancelled restore was still holding.
             pending.task.cancel()
             pendingRestore = nil
-            oldItems = Self.snapshotForNewPaste(
+            guard let snapshot = Self.snapshotForNewPaste(
                 pendingItems: pending.items,
                 pendingChangeCount: pending.changeCount,
                 pendingText: pending.text,
                 pasteboard: pasteboard
-            )
+            ) else { throw TextInsertionError.clipboardUnavailable }
+            oldItems = snapshot
         } else {
-            oldItems = Self.snapshot(of: pasteboard)
+            guard let snapshot = Self.boundedSnapshot(of: pasteboard) else { throw TextInsertionError.clipboardUnavailable }
+            oldItems = snapshot
         }
         pasteboard.writeTranscriptText(text, transient: true)
         let insertedChangeCount = pasteboard.changeCount
 
-        await Self.postPasteEvents()
+        do {
+            try postPasteEvents(to: target)
+        } catch {
+            Self.restore(oldItems, ifUnchanged: insertedChangeCount, expectedText: text, pasteboard: pasteboard)
+            throw error
+        }
 
         // Restore the original clipboard only after giving the target time to
         // consume it. Some apps (Electron, browsers, busy apps) read the
@@ -616,6 +668,29 @@ final class TextInsertionService {
         } ?? []
     }
 
+    static func boundedSnapshot(of pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]]? {
+        let items = pasteboard.pasteboardItems ?? []
+        guard items.count <= 16 else { return nil }
+        // Do not resolve file promises or image providers simply to paste text.
+        let allowed: Set<NSPasteboard.PasteboardType> = [
+            .string, .rtf, .html, .URL, .fileURL, NSPasteboard.concealedTranscriptType, NSPasteboard.transientTranscriptType,
+        ]
+        guard items.allSatisfy({ Set($0.types).isSubset(of: allowed) }) else { return nil }
+        var bytes = 0
+        var result: [[NSPasteboard.PasteboardType: Data]] = []
+        for item in items {
+            var values: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                guard let data = item.data(forType: type) else { return nil }
+                bytes += data.count
+                guard bytes <= 4 * 1024 * 1024 else { return nil }
+                values[type] = data
+            }
+            result.append(values)
+        }
+        return result
+    }
+
     // If the pasteboard still holds our previous dictation text, the user's
     // real clipboard is the snapshot the cancelled restore was holding; if the
     // user copied something new since, snapshot the live pasteboard instead.
@@ -624,12 +699,12 @@ final class TextInsertionService {
         pendingChangeCount: Int,
         pendingText: String,
         pasteboard: NSPasteboard
-    ) -> [[NSPasteboard.PasteboardType: Data]] {
+    ) -> [[NSPasteboard.PasteboardType: Data]]? {
         if pasteboard.changeCount == pendingChangeCount,
            pasteboard.string(forType: .string) == pendingText {
             return pendingItems
         }
-        return snapshot(of: pasteboard)
+        return boundedSnapshot(of: pasteboard)
     }
 
     static func restore(

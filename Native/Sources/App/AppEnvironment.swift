@@ -4,6 +4,13 @@ import ServiceManagement
 
 @MainActor
 final class AppEnvironment: ObservableObject {
+    nonisolated static var isTestHost: Bool {
+        let values = ProcessInfo.processInfo.environment
+        return values["MOUTHPIECE_TEST_HOST"] == "1"
+            || values["XCTestConfigurationFilePath"] != nil
+            || values["XCTestBundlePath"] != nil
+    }
+
     @Published private(set) var isReady = false
     @Published private(set) var settings = AppSettings()
     @Published private(set) var transcriptions: [TranscriptionRecord] = []
@@ -16,6 +23,9 @@ final class AppEnvironment: ObservableObject {
     @Published private(set) var microphones: [AudioInputDevice] = []
     @Published private(set) var dictionaryWords: [String] = []
     @Published private(set) var selectedLocalModelInstalled = false
+    @Published private(set) var selectedLocalRuntimeAvailable = false
+    @Published private(set) var selectedLocalModelSupported = true
+    @Published private(set) var localModelDownloadProgress: Double?
     @Published private(set) var modelInstallationState = ModelInstallationState.idle
     // P2-7: `startupError` is the FATAL channel — only the two genuine
     // init failures write it (a corrupted settings store in init(), the
@@ -28,6 +38,7 @@ final class AppEnvironment: ObservableObject {
     // hide an operation failure by occupying the only slot.
     @Published private(set) var startupError: String?
     @Published private(set) var operationError: String?
+    private var operationFailure: Error?
     // P2-14: `initialize()` used to set `isReady = true` on BOTH its
     // success and its failure tail, so an init that never built the
     // DictationCoordinator still reported a live app: the dictation UI
@@ -89,20 +100,33 @@ final class AppEnvironment: ObservableObject {
     private var localModelStatusRequest = 0
     private var dictionarySaveRevision = 0
     private var dictionarySaveTask: Task<Void, Never>?
+    private var dictionaryCacheRevision = 0
     private var initializationTask: Task<Void, Never>?
     // P2-14: guards `startInitialization()` so a second Retry click (or a
     // retry racing the bootstrap attempt) cannot run two initializations
     // against the same coordinator/history slots.
     private var isInitializing = false
     private var localModelOperationTask: Task<Void, Never>?
+    private var localModelOperationID: UUID?
     private static let historyPageSize = 200
     private var historyQuery = ""
     private var historyLoadRevision = 0
 
     init(bootstrap: Bool = true, autoMarkReady: Bool = true, settingsRepository: SettingsRepository? = nil) {
         self.settingsRepository = settingsRepository ?? SettingsRepository()
+        updates.onAvailabilityChange = { [weak self] in
+            guard let self else { return }
+            self.updateVersion = self.updates.availableVersion
+        }
+        if Self.isTestHost && !bootstrap {
+            settings = self.settingsRepository.load()
+            learning.settings = settings
+            dictionaryWords = settings.terminologyProfile.preferredTerms
+            isReady = autoMarkReady
+            return
+        }
         if self.settingsRepository.loadFailed {
-            reportStartupFailure(SettingsRepositoryError.corruptedStore.localizedDescription)
+            reportStartupFailure(AppLocalization.error(SettingsRepositoryError.corruptedStore, language: settings.uiLanguage))
         }
         toggleDictationObserver = NotificationCenter.default.addObserver(
             forName: .mouthpieceToggleDictation,
@@ -112,10 +136,6 @@ final class AppEnvironment: ObservableObject {
             Task { @MainActor in self?.toggleDictation() }
         }
         registerLifecycleObservers()
-        updates.onAvailabilityChange = { [weak self] in
-            guard let self else { return }
-            self.updateVersion = self.updates.availableVersion
-        }
         AppDelegate.shutdownHandler = { [weak self] in
             await self?.shutdown()
         }
@@ -134,9 +154,14 @@ final class AppEnvironment: ObservableObject {
 
     func saveSettings(_ next: AppSettings) {
         do {
+            var next = next
+            next.terminologyProfile.preferredTerms = dictionaryWords
+            try next.validateEndpoints()
             let previous = settings
             settings = try settingsRepository.update { $0 = next }
             learning.settings = settings
+            if let operationFailure { operationError = AppLocalization.error(operationFailure, language: settings.uiLanguage) }
+            if Self.isTestHost { return }
             updateCorrectionHotkey()
             let changes = RuntimeSettingsChanges(previous: previous, current: settings)
             if changes.debugLogging {
@@ -148,6 +173,22 @@ final class AppEnvironment: ObservableObject {
             }
             if changes.systemIntegrations { applySystemSettings() }
             if changes.localModel { refreshLocalModelStatus() }
+            if previous.cloudTranscriptionProvider != settings.cloudTranscriptionProvider {
+                synchronizeVocabularyIfNeeded()
+            }
+            if previous.historyRetentionDays != settings.historyRetentionDays
+                || previous.historyMaximumRecords != settings.historyMaximumRecords {
+                Task { [weak self] in
+                    guard let self, let history = self.history else { return }
+                    await history.configureRetention(days: self.settings.historyRetentionDays,
+                                                     maximumRecords: self.settings.historyMaximumRecords)
+                    do {
+                        _ = try await history.prune()
+                        try await self.reloadHistory()
+                        await self.learning.refresh()
+                    } catch { self.report(error) }
+                }
+            }
         } catch {
             report(error)
         }
@@ -249,10 +290,6 @@ final class AppEnvironment: ObservableObject {
         next.terminologyProfile.preferredTerms = words
         next.normalize()
         let normalizedWords = next.terminologyProfile.preferredTerms
-        saveSettings(next)
-        guard settings.terminologyProfile.preferredTerms == normalizedWords else { return }
-        dictionaryWords = normalizedWords
-
         dictionarySaveRevision += 1
         let revision = dictionarySaveRevision
         let previousSave = dictionarySaveTask
@@ -264,9 +301,14 @@ final class AppEnvironment: ObservableObject {
                     self.dictionarySaveTask = nil
                 }
             }
-            guard let history = self.history else { return }
+            guard let history = self.history else {
+                if Self.isTestHost { self.applyDictionaryCache(normalizedWords) }
+                return
+            }
             do {
                 try await history.replaceDictionary(normalizedWords)
+                guard revision == self.dictionarySaveRevision else { return }
+                await self.refreshDictionaryCache()
             } catch {
                 guard revision == self.dictionarySaveRevision else { return }
                 self.report(error)
@@ -274,8 +316,44 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    private func applyDictionaryCache(_ words: [String]) {
+        dictionaryWords = words
+        settings.terminologyProfile.preferredTerms = words
+        learning.settings = settings
+        // SQLite is authoritative. A cache-write failure must not undo an approved term.
+        do { try settingsRepository.save(settings) } catch { report(error) }
+        synchronizeVocabularyIfNeeded()
+    }
+
+    private func synchronizeVocabularyIfNeeded() {
+        guard !Self.isTestHost, !isShuttingDown, settings.cloudTranscriptionProvider == "bailian" else { return }
+        let terms = dictionaryWords
+        let keychain = keychain
+        Task {
+            guard let key = try? await keychain.read(.bailian), !key.isEmpty else { return }
+            _ = try? await BailianVocabularyService.shared.vocabularyID(apiKey: key, terms: terms)
+        }
+    }
+
+    private func refreshDictionaryCache() async {
+        guard let history else { return }
+        dictionaryCacheRevision += 1
+        let revision = dictionaryCacheRevision
+        do {
+            let words = try await history.dictionary()
+            guard revision == dictionaryCacheRevision else { return }
+            applyDictionaryCache(words)
+        } catch { report(error) }
+    }
+
+    func backupHistory(to destination: URL) async throws {
+        guard let history else { throw HistoryRepositoryError.sqlite(message: "History is not ready.") }
+        try await history.exportBackup(to: destination)
+    }
+
     func credential(_ account: CredentialAccount) async throws -> String {
-        try await keychain.read(account) ?? ""
+        if ProcessInfo.processInfo.environment["MOUTHPIECE_UI_FIXTURE"] == "1" { return "" }
+        return try await keychain.read(account) ?? ""
     }
 
     func saveCredential(_ value: String, account: CredentialAccount) async throws {
@@ -317,6 +395,12 @@ final class AppEnvironment: ObservableObject {
     func shutdown() async {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        let cleanup = Task { await self.finishShutdown() }
+        await Self.awaitStopWithTimeout(cleanup, timeout: .seconds(8))
+        insertion.flushPendingRestore()
+    }
+
+    private func finishShutdown() async {
         // P3-5: SettingsRepository.save() debounces the UserDefaults write, so
         // the very last user mutation (a slider dragged moments before quit,
         // a checkbox toggle right before Cmd+Q) can still sit in memory when
@@ -381,7 +465,7 @@ final class AppEnvironment: ObservableObject {
     // Application Support directory or SQLite — the same rationale as
     // P2-7's reportStartupFailure, and the same real production writer.
     func reportInitializationFailure(_ error: Error) {
-        let reason = error.localizedDescription
+        let reason = AppLocalization.error(error, language: settings.uiLanguage)
         reportStartupFailure(reason)
         isReady = false
         degradedReason = reason
@@ -401,10 +485,13 @@ final class AppEnvironment: ObservableObject {
     // P2-7: transient channel. Recoverable runtime failures land here and
     // are shown as an auto-dismissing toast, so they neither overwrite nor
     // get blocked by a fatal `startupError`.
-    func report(_ error: Error) { operationError = error.localizedDescription }
+    func report(_ error: Error) {
+        operationFailure = error
+        operationError = AppLocalization.error(error, language: settings.uiLanguage)
+    }
 
     func dismissStartupError() { startupError = nil }
-    func dismissOperationError() { operationError = nil }
+    func dismissOperationError() { operationFailure = nil; operationError = nil }
     func checkForUpdates() { updates.checkForUpdates() }
 
     func suspendHotkeysForCapture() {
@@ -425,6 +512,8 @@ final class AppEnvironment: ObservableObject {
         localModelStatusRequest += 1
         let request = localModelStatusRequest
         selectedLocalModelInstalled = false
+        selectedLocalRuntimeAvailable = false
+        selectedLocalModelSupported = LocalModelCatalog.isSupported(provider: provider)
         if localModelOperationTask == nil,
            modelInstallationState.modelID != nil,
            modelInstallationState.modelID != model {
@@ -438,11 +527,13 @@ final class AppEnvironment: ObservableObject {
         // while the check was in flight.
         Task { [weak self, modelInstaller] in
             let installed = await modelInstaller.isInstalled(provider: provider, model: model)
+            let runtimeAvailable = await modelInstaller.runtimeAvailable(provider: provider)
             guard let self,
                   request == self.localModelStatusRequest,
                   provider == self.settings.localTranscriptionProvider,
                   model == self.selectedLocalModelID else { return }
             self.selectedLocalModelInstalled = installed
+            self.selectedLocalRuntimeAvailable = runtimeAvailable
         }
     }
 
@@ -450,23 +541,36 @@ final class AppEnvironment: ObservableObject {
         guard localModelOperationTask == nil else { return }
         let provider = settings.localTranscriptionProvider
         let model = selectedLocalModelID
+        let operationID = UUID()
+        localModelOperationID = operationID
         localModelOperationTask = Task { [weak self] in
             guard let self else { return }
             defer { finishLocalModelOperation() }
             do {
-                try await modelInstaller.install(provider: provider, model: model) { [weak self] state in
+                try await modelInstaller.install(provider: provider, model: model, onState: { [weak self] state in
                     Task { @MainActor in
                         guard let self,
+                              self.localModelOperationID == operationID,
                               provider == self.settings.localTranscriptionProvider,
                               model == self.selectedLocalModelID else { return }
+                        if case .failed = state { return }
                         self.modelInstallationState = state
                     }
-                }
+                }, onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.localModelOperationID == operationID,
+                              provider == self.settings.localTranscriptionProvider,
+                              model == self.selectedLocalModelID else { return }
+                        self.localModelDownloadProgress = progress
+                    }
+                })
+                guard provider == settings.localTranscriptionProvider, model == selectedLocalModelID else { return }
+                modelInstallationState = .installed(model: model)
             } catch {
-                guard !Task.isCancelled else { return }
                 guard provider == settings.localTranscriptionProvider,
                       model == selectedLocalModelID else { return }
-                modelInstallationState = .failed(model: model, message: error.localizedDescription)
+                if Task.isCancelled { modelInstallationState = .idle; return }
+                modelInstallationState = .failed(model: model, message: AppLocalization.error(error, language: settings.uiLanguage))
             }
         }
     }
@@ -475,6 +579,7 @@ final class AppEnvironment: ObservableObject {
         guard localModelOperationTask == nil else { return }
         let provider = settings.localTranscriptionProvider
         let model = selectedLocalModelID
+        localModelOperationID = UUID()
         localModelOperationTask = Task { [weak self] in
             guard let self else { return }
             defer { finishLocalModelOperation() }
@@ -484,16 +589,18 @@ final class AppEnvironment: ObservableObject {
                       model == selectedLocalModelID else { return }
                 modelInstallationState = .idle
             } catch {
-                guard !Task.isCancelled else { return }
                 guard provider == settings.localTranscriptionProvider,
                       model == selectedLocalModelID else { return }
-                modelInstallationState = .failed(model: model, message: error.localizedDescription)
+                if Task.isCancelled { modelInstallationState = .idle; return }
+                modelInstallationState = .failed(model: model, message: AppLocalization.error(error, language: settings.uiLanguage))
             }
         }
     }
 
     private func finishLocalModelOperation() {
+        localModelOperationID = nil
         localModelOperationTask = nil
+        localModelDownloadProgress = nil
         guard !isShuttingDown else { return }
         if modelInstallationState.modelID != nil,
            modelInstallationState.modelID != selectedLocalModelID {
@@ -531,6 +638,28 @@ final class AppEnvironment: ObservableObject {
         Task { await coordinator.cancel() }
     }
 
+    func previewReasoning(
+        text: String, prompt: String,
+        process: (@Sendable (String, AppSettings) async throws -> String)? = nil
+    ) async throws -> String {
+        var preview = settings
+        preview.customPrompt = prompt
+        preview.useReasoningModel = true
+        preview.translationEnabled = false
+        try preview.validateEndpoints()
+        let service = ReasoningService(keychain: keychain)
+        let configuration = preview
+        let operation = Task {
+            if let process { return try await process(text, configuration) }
+            return try await service.process(text, settings: configuration, target: nil)
+        }
+        return try await DictationCoordinator.reasoningWithTimeout(operation, timeout: .seconds(30))
+    }
+
+    func cancelLocalModelOperation() {
+        localModelOperationTask?.cancel()
+    }
+
     // P2-14: the single place an initialization attempt is launched —
     // init(bootstrap:) at startup and retryInitialize() from the degraded
     // control panel — so both share one re-entrancy guard and one counter.
@@ -552,6 +681,7 @@ final class AppEnvironment: ObservableObject {
             learning.settings = settings
             let history = try HistoryRepository()
             self.history = history
+            await history.configureRetention(days: settings.historyRetentionDays, maximumRecords: settings.historyMaximumRecords)
             let learningReasoning = ReasoningService(keychain: keychain)
             do {
                 try await learning.configure(history: history) { samples, excluded, settings in
@@ -572,12 +702,11 @@ final class AppEnvironment: ObservableObject {
             try ensureInitializationCanContinue()
             try await reloadHistory()
             try ensureInitializationCanContinue()
-            let storedDictionary = try await history.dictionary()
+            let storedDictionary = try await history.migrateDictionaryIfNeeded(preferredTerms: settings.terminologyProfile.preferredTerms)
             try ensureInitializationCanContinue()
-            dictionaryWords = settings.terminologyProfile.preferredTerms
-            if storedDictionary != dictionaryWords {
-                try await history.replaceDictionary(dictionaryWords)
-                try ensureInitializationCanContinue()
+            applyDictionaryCache(storedDictionary)
+            learning.onDictionaryChanged = { [weak self] _ in
+                Task { await self?.refreshDictionaryCache() }
             }
             microphones = audio.availableInputDevices()
             permissions = permissionsService.current()
@@ -589,6 +718,7 @@ final class AppEnvironment: ObservableObject {
                 logger: logger,
                 insertion: insertion,
                 capsule: capsule,
+                onFailure: { [weak self] error in self?.report(error) },
                 onTranscriptionSaved: { [weak self] record, target, before in
                     guard let self, !self.isShuttingDown else { return }
                     self.learning.receive(record, target: target, before: before)
@@ -599,7 +729,11 @@ final class AppEnvironment: ObservableObject {
                 // level/partial stream off AppEnvironment's publisher; the
                 // coarse follow-up below stays here because it only fires on
                 // real phase/session transitions.
+                let phaseChanged = self?.session.phase != snapshot.phase
                 self?.session.apply(snapshot)
+                if phaseChanged, snapshot.phase == .completed || snapshot.phase == .failed {
+                    self?.refreshHistory()
+                }
                 self?.learning.isDictating = snapshot.phase.isActive
                 self?.escapeHotkey.setSwallowArmed(snapshot.phase.isActive)
             }

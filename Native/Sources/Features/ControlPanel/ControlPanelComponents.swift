@@ -3,10 +3,7 @@ import SwiftUI
 
 enum SettingsControlMetrics {
     static let configurationFieldWidth: CGFloat = 280
-    // Apple HIG recommends a minimum 44×44 pt hit target for reliable pointer/touch
-    // input; every plain-styled icon button in ControlPanel/History/Onboarding routes
-    // its `.frame(minWidth:minHeight:) + .contentShape(Rectangle())` through this
-    // constant so the P3-2 regression test can pin the floor with a single seam.
+    // Generous targets for our icon-only row actions; not a universal macOS minimum.
     static let minIconHitTarget: CGFloat = 44
 }
 
@@ -84,29 +81,40 @@ struct SettingsRow<Content: View>: View {
     var detail: LocalizedStringKey?
     var showsDivider = true
     @ViewBuilder let content: Content
+    @State private var stacksContent = false
+
+    private var layout: AnyLayout {
+        stacksContent ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 12))
+    }
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 15))
-                .foregroundStyle(.secondary)
-                .frame(width: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.body)
-                if let detail {
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        layout {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.body)
+                    if let detail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
-            Spacer(minLength: 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
             content
-                .frame(minWidth: 320, alignment: .trailing)
+                .frame(minWidth: stacksContent ? nil : 280, alignment: stacksContent ? .leading : .trailing)
         }
         .padding(.horizontal, 13)
+        .padding(.vertical, stacksContent ? 10 : 6)
         .frame(minHeight: detail == nil ? 44 : 56)
+        .onGeometryChange(for: Bool.self) { $0.size.width < 620 } action: { stacksContent = $0 }
+        .accessibilityElement(children: .contain)
         .overlay(alignment: .bottom) {
             if showsDivider {
                 Divider()
@@ -293,7 +301,7 @@ struct InlineStatus: View {
                 Image(systemName: kind.icon)
             }
             text
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .font(.caption)
         .foregroundStyle(kind.color)
@@ -434,7 +442,7 @@ struct CredentialEditor: View {
             } catch is CancellationError {
                 return
             } catch {
-                state = .failed(error.localizedDescription)
+                state = .failed(AppLocalization.error(error, language: environment.settings.uiLanguage))
                 onSaved?(false)
             }
         }
@@ -485,7 +493,7 @@ struct CredentialEditor: View {
             } catch is CancellationError {
                 return
             } catch {
-                state = .failed(error.localizedDescription)
+                state = .failed(AppLocalization.error(error, language: environment.settings.uiLanguage))
                 onSaved?(false)
             }
         }
@@ -531,7 +539,7 @@ struct HotkeyRecorder: View {
     ]
 
     var body: some View {
-        Picker("", selection: selection) {
+        Picker("general.hotkey", selection: selection) {
             if !Self.presetValues.contains(value) {
                 Text(verbatim: displayName).tag(value)
             }
@@ -591,7 +599,7 @@ struct TranslationHotkeyRecorder: View {
             .lineLimit(1)
             Text(verbatim: "+")
                 .foregroundStyle(.secondary)
-            Picker("", selection: selection) {
+            Picker("processing.translationHotkey", selection: selection) {
                 if !Self.presetValues.contains(suffix) {
                     Text(verbatim: suffix.uppercased()).tag(suffix)
                 }
@@ -946,22 +954,25 @@ struct DeferredSettingTextField: View {
     private let placeholder: String
     private let keyPath: WritableKeyPath<AppSettings, String>
     private let width: CGFloat
+    private let ownerProvider: String?
     @State private var draft: String
 
     init(
         _ placeholder: String,
         value: String,
         keyPath: WritableKeyPath<AppSettings, String>,
-        width: CGFloat
+        width: CGFloat,
+        ownerProvider: String? = nil
     ) {
         self.placeholder = placeholder
         self.keyPath = keyPath
         self.width = width
+        self.ownerProvider = ownerProvider
         _draft = State(initialValue: value)
     }
 
     var body: some View {
-        TextField(placeholder, text: $draft)
+        TextField(LocalizedStringKey(placeholder), text: $draft)
             .textFieldStyle(.roundedBorder)
             .frame(width: width)
             .focused($isFocused)
@@ -970,17 +981,40 @@ struct DeferredSettingTextField: View {
                 if wasFocused && !focused { commit() }
             }
             .onChange(of: environment.settings[keyPath: keyPath]) { _, value in
-                if !isFocused { draft = value }
+                if !isFocused, Self.canCommit(ownerProvider: ownerProvider, currentProvider: currentProvider) { draft = value }
             }
             .onDisappear(perform: commit)
     }
 
     private func commit() {
-        let savedValue = environment.settings[keyPath: keyPath]
-        guard draft != savedValue else { return }
         var settings = environment.settings
-        settings[keyPath: keyPath] = draft
+        if Self.canCommit(ownerProvider: ownerProvider, currentProvider: currentProvider) {
+            guard draft != settings[keyPath: keyPath] else { return }
+            settings[keyPath: keyPath] = draft
+        } else if let ownerProvider, keyPath == \AppSettings.cloudTranscriptionModel {
+            settings.cloudTranscriptionModelsByProvider[ownerProvider] = draft
+        } else if let ownerProvider, keyPath == \AppSettings.reasoningModel {
+            settings.reasoningModelsByProvider[ownerProvider] = draft
+        } else if ownerProvider == "custom",
+                  keyPath == \AppSettings.cloudTranscriptionBaseURL || keyPath == \AppSettings.reasoningBaseURL {
+            do { _ = try AppSettings.validatedServiceURL(draft) }
+            catch { environment.report(error); return }
+            settings[keyPath: keyPath] = draft
+        } else { return }
         environment.saveSettings(settings)
-        draft = environment.settings[keyPath: keyPath]
+    }
+
+    private var currentProvider: String? {
+        switch keyPath {
+        case \AppSettings.cloudTranscriptionModel, \AppSettings.cloudTranscriptionBaseURL:
+            environment.settings.cloudTranscriptionProvider
+        case \AppSettings.reasoningModel, \AppSettings.reasoningBaseURL:
+            environment.settings.reasoningProvider
+        default: nil
+        }
+    }
+
+    nonisolated static func canCommit(ownerProvider: String?, currentProvider: String?) -> Bool {
+        ownerProvider == nil || ownerProvider == currentProvider
     }
 }

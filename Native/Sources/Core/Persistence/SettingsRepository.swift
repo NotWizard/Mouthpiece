@@ -97,6 +97,7 @@ final class SettingsRepository {
     func save(_ settings: AppSettings) throws {
         var normalized = settings
         normalized.normalize()
+        try normalized.validateEndpoints()
         let data = try JSONEncoder().encode(normalized)
         cached = normalized
         scheduleWrite(data: data)
@@ -194,10 +195,8 @@ final class SettingsRepository {
         // Pass 2: replace every leaf whose stored JSON type disagrees with
         // the default's JSON type by the default value, so a single wrong-
         // typed field degrades ONLY that field. Structural JSON matching
-        // (string / number / bool / array / dict / null) is the practical
-        // granularity here; deeper mismatches (e.g. a wrong-typed element
-        // inside an array-of-string) still fall through to .unrecoverable,
-        // which is acceptable per P2-8's stated scope.
+        // (string / number / bool / array / dict / null) preserves valid
+        // leaves, including string-array items and string-map entries.
         let sanitized = merge(
             defaults: defaultDict,
             stored: storedDict,
@@ -219,6 +218,10 @@ final class SettingsRepository {
         for (key, value) in stored {
             if let defaultObject = defaults[key] as? [String: Any] {
                 if let storedObject = value as? [String: Any] {
+                    if tolerateTypeMismatches, defaultObject.isEmpty {
+                        combined[key] = storedObject.filter { $0.value is String }
+                        continue
+                    }
                     combined[key] = merge(
                         defaults: defaultObject,
                         stored: storedObject,
@@ -233,6 +236,8 @@ final class SettingsRepository {
                 } else {
                     combined[key] = value
                 }
+            } else if tolerateTypeMismatches, defaults[key] is [String], let array = value as? [Any] {
+                combined[key] = array.compactMap { $0 as? String }
             } else if tolerateTypeMismatches,
                       let defaultLeaf = defaults[key],
                       !isSameJSONType(defaultLeaf, value) {
@@ -272,6 +277,8 @@ final class SettingsRepository {
         // rapid re-init cannot clobber the pre-corruption bytes.
         guard defaults.data(forKey: key) == nil else { return }
         defaults.set(data, forKey: key)
+        let keys = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(corruptBlobKeyPrefix) }.sorted().reversed()
+        for old in keys.dropFirst(3) { defaults.removeObject(forKey: old) }
     }
 
 }

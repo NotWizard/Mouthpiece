@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import OSLog
 
 enum BailianASRModel: String, CaseIterable, Sendable {
@@ -58,7 +59,6 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
     private var taskStarted = false
     private var taskFinished = false
     private var taskFailedMessage: String?
-    private var warmCreatedAt: Date?
     private var pendingAudio = Data()
     // Audit P2-3: raw `pendingAudio` also serves the running chunking path
     // (see the >= networkChunkBytes flush below), so instead of swapping
@@ -71,25 +71,10 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
     private var completedSentenceBegins = Set<Int>()
 
     private let networkChunkBytes = 3_200
-    private let warmTTL: TimeInterval = 5 * 60
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = ProviderHTTP.session) {
         self.session = session
-        self.vocabularyService = BailianVocabularyService(session: session)
-    }
-
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws {
-        guard !configuration.apiKey.isEmpty else { throw BailianRealtimeError.missingAPIKey }
-        if taskStarted,
-           self.configuration == configuration,
-           let warmCreatedAt,
-           Date().timeIntervalSince(warmCreatedAt) < warmTTL,
-           socket?.state == .running {
-            return
-        }
-        await closeSocket()
-        try await createTask(configuration)
-        warmCreatedAt = Date()
+        self.vocabularyService = BailianVocabularyService.shared
     }
 
     func connect(
@@ -100,16 +85,9 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         resetTranscript()
         eventHandler = onEvent
 
-        let canUseWarm = taskStarted
-            && self.configuration == configuration
-            && warmCreatedAt.map { Date().timeIntervalSince($0) < warmTTL } == true
-            && socket?.state == .running
-        if !canUseWarm {
-            await closeSocket()
-            try await createTask(configuration)
-        }
+        await closeSocket()
+        try await createTask(configuration)
         self.configuration = configuration
-        warmCreatedAt = nil
         startReceiveLoop()
     }
 
@@ -416,7 +394,6 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         socket = nil
         taskStarted = false
         taskFinished = false
-        warmCreatedAt = nil
         pendingAudio.removeAll(keepingCapacity: false)
         pendingAudioLeadingDropped = false
     }
@@ -451,19 +428,24 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
 }
 
 actor BailianVocabularyService {
+    static let shared = BailianVocabularyService()
     private static let endpoint = URL(
         string: "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/customization"
     )!
-    private static let prefix = "mouthpiece"
-
     private let session: URLSession
     private var cachedAPIKey = ""
     private var cachedTerms: [String] = []
     private var cachedVocabularyID: String?
     private var cachedAt: Date?
     private static let cacheLifetime: TimeInterval = 30 * 60
+    private var synchronization: Task<Void, Never>?
+    private struct OwnedVocabulary: Codable {
+        let id: String
+        let termsDigest: String
+        let verifiedAt: Date
+    }
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = ProviderHTTP.session) {
         self.session = session
     }
 
@@ -476,8 +458,25 @@ actor BailianVocabularyService {
            let cachedAt, Date().timeIntervalSince(cachedAt) < Self.cacheLifetime {
             return cachedVocabularyID
         }
+        let owned = readOwned(apiKey: apiKey)
+        let digest = Self.digest(terms.joined(separator: "\n"))
+        if let owned, owned.termsDigest == digest, Date().timeIntervalSince(owned.verifiedAt) < Self.cacheLifetime {
+            return owned.id
+        }
+        // Resource synchronization must not delay the live audio connection.
+        // The next session can use the persisted ready ID even after restart.
+        if synchronization == nil {
+            synchronization = Task { [weak self] in
+                await self?.synchronize(apiKey: apiKey, terms: terms, owned: owned)
+            }
+        }
+        return owned?.termsDigest == digest ? owned?.id : nil
+    }
 
-        let vocabularyID = try await existingVocabularyID(apiKey: apiKey)
+    private func synchronize(apiKey: String, terms: [String], owned: OwnedVocabulary?) async {
+        defer { synchronization = nil }
+        do {
+        let vocabularyID = owned?.id
         if let vocabularyID {
             _ = try await request(
                 apiKey: apiKey,
@@ -493,7 +492,8 @@ actor BailianVocabularyService {
                 input: [
                     "action": "create_vocabulary",
                     "target_model": BailianASRModel.funASR.rawValue,
-                    "prefix": Self.prefix,
+                    // Never list/update another installation's vocabulary.
+                    "prefix": "mp" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased(),
                     "vocabulary": Self.vocabularyEntries(terms),
                 ]
             )
@@ -501,6 +501,12 @@ actor BailianVocabularyService {
                 throw BailianRealtimeError.protocolError("Bailian did not return a vocabulary ID.")
             }
             cachedVocabularyID = createdID
+            // Persist ownership before polling, so a failed readiness query
+            // cannot cause each retry to create another remote resource.
+            let destination = ownedURL(apiKey: apiKey)
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(OwnedVocabulary(id: createdID, termsDigest: "", verifiedAt: .distantPast))
+                .write(to: destination, options: .atomic)
         }
 
         let resolvedID = vocabularyID ?? cachedVocabularyID
@@ -511,24 +517,29 @@ actor BailianVocabularyService {
         cachedAPIKey = apiKey
         cachedVocabularyID = resolvedID
         cachedAt = Date()
-        return resolvedID
+        if let resolvedID {
+            let record = OwnedVocabulary(id: resolvedID, termsDigest: Self.digest(terms.joined(separator: "\n")), verifiedAt: Date())
+            let destination = ownedURL(apiKey: apiKey)
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(record).write(to: destination, options: .atomic)
+        }
+        } catch {
+            Logger(subsystem: "com.mouthpiece.app", category: "bailian")
+                .warning("Vocabulary synchronization failed; next session will retry: \(LogRedactor.redact(error.localizedDescription), privacy: .public)")
+        }
     }
 
-    private func existingVocabularyID(apiKey: String) async throws -> String? {
-        let response = try await request(
-            apiKey: apiKey,
-            input: [
-                "action": "list_vocabulary",
-                "prefix": Self.prefix,
-                "page_index": 0,
-                "page_size": 10,
-            ]
-        )
-        let output = Self.output(response)
-        let values = output["vocabulary_list"] as? [[String: Any]]
-            ?? output["vocabularies"] as? [[String: Any]]
-            ?? []
-        return values.first?["vocabulary_id"] as? String
+    private func ownedURL(apiKey: String) -> URL {
+        AppPaths.applicationSupportDirectory.appendingPathComponent("vocabulary-resources/\(Self.digest(apiKey)).json")
+    }
+
+    private func readOwned(apiKey: String) -> OwnedVocabulary? {
+        guard let data = try? Data(contentsOf: ownedURL(apiKey: apiKey)) else { return nil }
+        return try? JSONDecoder().decode(OwnedVocabulary.self, from: data)
+    }
+
+    private static func digest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private func waitUntilReady(apiKey: String, vocabularyID: String) async throws {
@@ -541,7 +552,7 @@ actor BailianVocabularyService {
                 ]
             )
             let status = Self.output(response)["status"] as? String
-            if status == nil || status == "OK" { return }
+            if status == "OK" { return }
             if status == "FAILED" {
                 throw BailianRealtimeError.protocolError("Bailian vocabulary synchronization failed.")
             }
@@ -560,7 +571,7 @@ actor BailianVocabularyService {
             "model": "speech-biasing",
             "input": input,
         ])
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -659,12 +670,10 @@ enum BailianMessageParser {
     }
 
     static func errorMessage(_ payload: [String: Any]) -> String {
-        if let header = payload["header"] as? [String: Any] {
-            return header["error_message"] as? String
-                ?? header["error_code"] as? String
-                ?? "Alibaba Bailian realtime ASR error"
-        }
-        return payload["message"] as? String ?? "Alibaba Bailian realtime ASR error"
+        let header = payload["header"] as? [String: Any] ?? [:]
+        let code = header["error_code"] as? String ?? ""
+        let data = (try? JSONSerialization.data(withJSONObject: ["code": code])) ?? Data()
+        return ProviderErrorSanitizer.message(from: data, statusCode: 400)
     }
 }
 

@@ -45,7 +45,7 @@ struct HistoryView: View {
                                 onCopyProcessed: { copy(item.text) },
                                 onCopyOriginal: { rawText in copy(rawText) },
                                 onDelete: { delete(item) },
-                                onCorrect: environment.settings.correctionLearningEnabled
+                                onCorrect: environment.settings.correctionLearningEnabled && item.completion == "complete"
                                     ? { environment.learning.editCorrection(item) } : nil
                             )
                         }
@@ -63,13 +63,11 @@ struct HistoryView: View {
                 }
             }
 
-            // P1-8: 保留策略披露——固定文案说明 90 天/2000 行的自动清理阈值。
-            // 与 HistoryRepository.retention* 常量绑定，确保 UI 与实际策略一致。
             Text(
-                String(
-                    format: NSLocalizedString("history.retentionFooter", comment: ""),
-                    HistoryRepository.retentionDays,
-                    HistoryRepository.retentionMaxRows
+                AppLocalization.format(
+                    "history.retentionFooter", language: environment.settings.uiLanguage,
+                    environment.settings.historyRetentionDays,
+                    environment.settings.historyMaximumRecords
                 )
             )
             .font(.caption)
@@ -126,8 +124,9 @@ struct HistoryView: View {
     }
 }
 
-private struct HistoryCard: View {
+struct HistoryCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var environment: AppEnvironment
 
     let item: TranscriptionRecord
     let onCopyProcessed: () -> Void
@@ -145,7 +144,7 @@ private struct HistoryCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "clock")
-                Text(item.timestamp.formatted(date: .long, time: .shortened))
+                Text(AppLocalization.date(item.timestamp, language: environment.settings.uiLanguage))
                 Spacer()
                 if let onCorrect {
                     Button("learning.correct", action: onCorrect)
@@ -166,9 +165,15 @@ private struct HistoryCard: View {
 
             Divider()
 
+            if item.completion == "partial" {
+                Label("history.partial", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(alignment: .top, spacing: 16) {
                 textColumn(
-                    title: "history.processedText",
+                    title: item.completion == "partial" ? "history.partialText" : "history.processedText",
                     text: item.text,
                     copyLabel: "history.copyProcessed",
                     onCopy: onCopyProcessed
@@ -283,21 +288,5 @@ enum HistoryDateFilter: String, CaseIterable, Identifiable {
         case .month:
             date >= calendar.date(byAdding: .month, value: -1, to: now) ?? .distantPast
         }
-    }
-}
-
-enum HistorySearch {
-    static func matches(
-        _ item: TranscriptionRecord,
-        query: String,
-        dateFilter: HistoryDateFilter,
-        now: Date = .now,
-        calendar: Calendar = .current
-    ) -> Bool {
-        guard dateFilter.includes(item.timestamp, now: now, calendar: calendar) else { return false }
-        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanQuery.isEmpty else { return true }
-        return item.text.localizedCaseInsensitiveContains(cleanQuery)
-            || item.rawText?.localizedCaseInsensitiveContains(cleanQuery) == true
     }
 }

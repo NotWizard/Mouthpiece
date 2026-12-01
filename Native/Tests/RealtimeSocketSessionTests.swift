@@ -6,13 +6,8 @@ import XCTest
 // (mirrors the P1-10 move of `LocalModelRuntime` regressions into
 // `LocalModelRuntimeTests.swift`).
 final class RealtimeSocketSessionTests: XCTestCase {
-    // Non-Bailian providers (Volcengine / Deepgram / AssemblyAI / Soniox)
-    // now fall through to best-partial when `task-finished` / `is_last_package`
-    // / `Termination` / `<fin>` never arrives within the shared budget.
-    // Exercise the wait return value that each `finish()` reads immediately
-    // before that fall-through: if this returns true, the shared constant
-    // would keep every provider hanging on its socket.
-    func testProviderFinishTimeoutFallsBackToBestPartial() async throws {
+    // An expired wait is incomplete; callers must recover the retained audio.
+    func testProviderFinishTimeoutReportsIncomplete() async throws {
         XCTAssertEqual(RealtimeSocketSession.defaultFinalizeTimeoutSeconds, 5)
         let ok = try await RealtimeSocketSession.waitForCondition(
             timeout: .milliseconds(100),

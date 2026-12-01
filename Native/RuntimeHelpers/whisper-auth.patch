@@ -1,0 +1,21 @@
+--- a/examples/server/server.cpp
++++ b/examples/server/server.cpp
+@@ -696,2 +696,14 @@
+     std::unique_ptr<httplib::Server> svr = std::make_unique<httplib::Server>();
++    const char * key_env = std::getenv("MOUTHPIECE_LOCAL_API_KEY");
++    const std::string session_key = key_env ? key_env : "";
++    if (session_key.empty()) return 4;
++    svr->set_pre_routing_handler([session_key](const Request & req, Response & res) {
++        if (req.has_header("Origin") ||
++            req.get_header_value("Authorization") != "Bearer " + session_key) {
++            res.status = 401;
++            res.set_content("Unauthorized", "text/plain");
++            return httplib::Server::HandlerResponse::Handled;
++        }
++        return httplib::Server::HandlerResponse::Unhandled;
++    });
+     std::atomic<server_state> state{SERVER_STATE_LOADING_MODEL};
+@@ -1181,2 +1193,3 @@
+     svr->set_error_handler([](const Request &req, Response &res) {
++        if (res.status == 401) return;
+         if (res.status == 400) {

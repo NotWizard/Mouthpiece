@@ -2,7 +2,7 @@ import XCTest
 @testable import Mouthpiece
 
 final class LocalModelRuntimeTests: XCTestCase {
-    func testStaleServerRecordFromDeadOwnerIsReaped() throws {
+    func testStaleServerRecordFromDeadOwnerIsReaped() async throws {
         let scanRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("Mouthpiece-Reap-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: scanRoot, withIntermediateDirectories: true)
@@ -22,11 +22,12 @@ final class LocalModelRuntimeTests: XCTestCase {
             "ownerPID": Int(deadOwner.processIdentifier),
             "port": 8178, "executable": "/bin/sleep", "model": "test-model",
             "launchedAt": Date().timeIntervalSince1970,
+            "processStart": try XCTUnwrap(LocalModelRuntime.processStartIdentity(child.processIdentifier)),
         ]).write(to: recordURL, options: .atomic)
-        LocalModelRuntime.reapOrphanServers(directory: scanRoot)
+        await LocalModelRuntime.reapOrphanServers(directory: scanRoot)
         XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
         let deadline = Date().addingTimeInterval(3)
-        while child.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        while child.isRunning, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertFalse(child.isRunning)
     }
 }

@@ -8,9 +8,39 @@ struct LocalModelDescriptor: Identifiable, Equatable, Sendable {
     let downloadURL: URL?
     let expectedSizeBytes: Int64
     let remoteModelID: String?
+
+    var localFileName: String { downloadURL?.lastPathComponent ?? id }
+
+    var expectedSHA256: String? {
+        if provider == .parakeet { return "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9" }
+        guard provider == .whisper else { return nil }
+        return [
+            "tiny": "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+            "base": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+            "small": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+            "medium": "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+            "large": "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
+            "turbo": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+        ][id]
+    }
+
+    var remoteRevision: String? {
+        switch id {
+        case "qwen3-asr-0.6b-mlx": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+        case "qwen3-asr-1.7b-mlx": "7278e1e70fe206f11671096ffdd38061171dd6e5"
+        default: nil
+        }
+    }
 }
 
 enum LocalModelCatalog {
+    static func isSupported(provider: LocalTranscriptionProvider) -> Bool {
+        #if arch(arm64)
+        true
+        #else
+        provider != .qwen
+        #endif
+    }
     static let models: [LocalModelDescriptor] = [
         whisper("tiny", name: "Whisper Tiny", size: "75 MB", bytes: 78_000_000),
         whisper("base", name: "Whisper Base", size: "142 MB", bytes: 148_000_000),
@@ -68,7 +98,7 @@ enum LocalModelCatalog {
             provider: .whisper,
             displayName: name,
             sizeLabel: size,
-            downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(filename)"),
+            downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/\(filename)"),
             expectedSizeBytes: bytes,
             remoteModelID: nil
         )

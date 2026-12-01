@@ -18,9 +18,7 @@ actor VolcengineRealtimeProvider: RealtimeTranscriptionProvider {
     private var stableText = ""
     private var terminalError: String?
 
-    init(session: URLSession = .shared) { self.session = session }
-
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws {}
+    init(session: URLSession = ProviderHTTP.session) { self.session = session }
 
     func connect(
         configuration: RealtimeTranscriptionConfiguration,
@@ -95,7 +93,7 @@ actor VolcengineRealtimeProvider: RealtimeTranscriptionProvider {
             await cancel()
             throw RealtimePendingAudioError.leadingAudioDropped
         }
-        guard let socket else { return liveText }
+        guard let socket else { throw RealtimeIncompleteError(partialText: liveText, reason: "Connection closed before finalization") }
         let generation = self.generation
         try await socket.send(.data(VolcengineFrameCodec.audio(Data(), isLast: true)))
         try ensureCurrent(socket: socket, generation: generation)
@@ -109,9 +107,9 @@ actor VolcengineRealtimeProvider: RealtimeTranscriptionProvider {
             onTick: { try ensureCurrent(socket: socket, generation: generation) }
         )
         if let terminalError { throw VolcengineRealtimeError.protocolError(terminalError) }
-        if !finalizedInTime { RealtimeSocketSession.logFinalizeTimeout(provider: "Volcengine") }
         let result = liveText
         await cancel()
+        guard finalizedInTime else { throw RealtimeIncompleteError(partialText: result, reason: "Volcengine finalization timed out") }
         return result
     }
 
@@ -184,6 +182,21 @@ actor VolcengineRealtimeProvider: RealtimeTranscriptionProvider {
 
 enum VolcengineFrameCodec {
     static func fullRequest(configuration: RealtimeTranscriptionConfiguration) throws -> Data {
+        var parameters: [String: Any] = [
+            "model_name": VolcengineRealtimeProvider.model,
+            "enable_itn": true,
+            "enable_punc": true,
+            "enable_ddc": true,
+            "show_utterances": true,
+            "enable_nonstream": true,
+            "result_type": "full",
+            "end_window_size": configuration.silenceDurationMilliseconds,
+        ]
+        let terms = ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 2_000)
+        if !terms.isEmpty {
+            let context = try JSONSerialization.data(withJSONObject: ["hotwords": terms.map { ["word": $0] }])
+            parameters["context"] = String(decoding: context, as: UTF8.self)
+        }
         let request: [String: Any] = [
             "user": ["uid": UUID().uuidString],
             "audio": [
@@ -193,16 +206,7 @@ enum VolcengineFrameCodec {
                 "bits": 16,
                 "channel": 1,
             ],
-            "request": [
-                "model_name": VolcengineRealtimeProvider.model,
-                "enable_itn": true,
-                "enable_punc": true,
-                "enable_ddc": true,
-                "show_utterances": true,
-                "enable_nonstream": true,
-                "result_type": "full",
-                "end_window_size": configuration.silenceDurationMilliseconds,
-            ],
+            "request": parameters,
         ]
         let payload = try JSONSerialization.data(withJSONObject: request)
         return frame(header: [0x11, 0x10, 0x10, 0x00], payload: payload)
@@ -233,8 +237,8 @@ enum VolcengineFrameCodec {
                 let code = readUInt32(bytes, at: offset)
                 offset += 4
                 let payload = try payload(bytes, offset: offset)
-                let message = String(data: payload, encoding: .utf8) ?? "Unknown server error"
-                return VolcengineServerMessage(errorMessage: "\(code): \(message)", isLast: true)
+                _ = payload // The error body may echo dictated text.
+                return VolcengineServerMessage(errorMessage: "Volcengine error code \(code)", isLast: true)
             }
             guard messageType == 0x09 else { throw VolcengineRealtimeError.invalidFrame }
             if flags & 0x01 != 0 {
@@ -243,7 +247,7 @@ enum VolcengineFrameCodec {
             }
             let payload = try payload(bytes, offset: offset)
             let envelope = try JSONDecoder().decode(VolcengineResponseEnvelope.self, from: payload)
-            let errorMessage = envelope.code.map { $0 == 0 ? nil : envelope.message ?? "Server error \($0)" } ?? nil
+            let errorMessage = envelope.code.map { $0 == 0 ? nil : "Volcengine error code \($0)" } ?? nil
             return VolcengineServerMessage(
                 result: envelope.payloadMessage?.result,
                 errorMessage: errorMessage,

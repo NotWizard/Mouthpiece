@@ -50,18 +50,23 @@ final class DictationAndProviderTests: XCTestCase {
         )
         XCTAssertFalse(LocalModelInstallationService.qwenCacheIsComplete(root))
 
-        try "revision-1".write(
+        let revision = String(repeating: "a", count: 40)
+        try revision.write(
             to: root.appendingPathComponent("refs/main"),
             atomically: true,
             encoding: .utf8
         )
-        let snapshot = root.appendingPathComponent("snapshots/revision-1", isDirectory: true)
+        let snapshot = root.appendingPathComponent("snapshots/\(revision)", isDirectory: true)
         try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: snapshot.appendingPathComponent("config.json"))
         XCTAssertFalse(LocalModelInstallationService.qwenCacheIsComplete(root))
 
         try Data([0]).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        for filename in ["tokenizer_config.json", "vocab.json", "merges.txt"] {
+            try Data("{}".utf8).write(to: snapshot.appendingPathComponent(filename))
+        }
         XCTAssertTrue(LocalModelInstallationService.qwenCacheIsComplete(root))
+        XCTAssertFalse(LocalModelInstallationService.qwenCacheIsComplete(root, expectedRevision: String(repeating: "b", count: 40)))
     }
 
     func testLocalModelFilesMustContainExpectedData() throws {
@@ -577,11 +582,11 @@ final class DictationAndProviderTests: XCTestCase {
             ReasoningService.providerErrorMessage(
                 Data(#"{"error":{"message":"Invalid API key","code":401}}"#.utf8), statusCode: 401
             ),
-            "Invalid API key"
+            "HTTP 401: Authentication failed. Check the API key and access."
         )
         XCTAssertEqual(
             ReasoningService.providerErrorMessage(Data(#"{"message":"quota exceeded"}"#.utf8), statusCode: 429),
-            "quota exceeded"
+            "HTTP 429: Rate limit or quota reached. Check the provider account."
         )
         XCTAssertEqual(
             ReasoningService.providerErrorMessage(Data("<html><body>502</body></html>".utf8), statusCode: 502),
@@ -590,14 +595,13 @@ final class DictationAndProviderTests: XCTestCase {
     }
 
     func testProviderErrorBodyIsTruncatedAndSanitized() {
-        // JSON error.message is preserved so users still see the provider's
-        // actionable text (rather than a bare status code).
+        // JSON messages can echo dictated text; retain only a stable category.
         XCTAssertEqual(
             ProviderErrorSanitizer.message(
                 from: Data(#"{"error":{"message":"Missing hotword \"alpha\""}}"#.utf8),
                 statusCode: 400
             ),
-            "Missing hotword \"alpha\""
+            "HTTP 400"
         )
 
         // HTML pages must never surface: no markup and no request echoes
@@ -622,7 +626,7 @@ final class DictationAndProviderTests: XCTestCase {
         let longJSON = Data("{\"error\":{\"message\":\"\(longMessage)\"}}".utf8)
         let capped = ProviderErrorSanitizer.message(from: longJSON, statusCode: 429)
         XCTAssertLessThanOrEqual(capped.count, ProviderErrorSanitizer.maximumLength)
-        XCTAssertTrue(capped.hasPrefix("A"))
+        XCTAssertFalse(capped.hasPrefix("A"))
 
         // Empty body still yields a meaningful HTTP <code> fallback rather
         // than an empty error string.
@@ -638,7 +642,7 @@ final class DictationAndProviderTests: XCTestCase {
                 from: Data(#"{"detail":"Rate limited"}"#.utf8),
                 statusCode: 429
             ),
-            "Rate limited"
+            "HTTP 429: Rate limit or quota reached. Check the provider account."
         )
     }
 
@@ -683,7 +687,7 @@ final class DictationAndProviderTests: XCTestCase {
             )
         )
         XCTAssertEqual(BailianMessageParser.sentence(in: payloads[1])?.sentenceEnd, true)
-        XCTAssertEqual(BailianMessageParser.errorMessage(payloads[2]), "bad frame")
+        XCTAssertEqual(BailianMessageParser.errorMessage(payloads[2]), "HTTP 400")
     }
 
     func testBailianChunkDetachSurvivesNonZeroStartIndexAcrossFlushes() {
@@ -921,11 +925,11 @@ final class DictationAndProviderTests: XCTestCase {
 
         XCTAssertEqual(messages, [
             .begin,
-            .turn(transcript: "hello wor", endOfTurn: false, isFormatted: false),
-            .turn(transcript: "hello world", endOfTurn: true, isFormatted: false),
-            .turn(transcript: "Hello, world.", endOfTurn: true, isFormatted: true),
+            .turn(transcript: "hello wor", endOfTurn: false, isFormatted: false, turnOrder: 0),
+            .turn(transcript: "hello world", endOfTurn: true, isFormatted: false, turnOrder: 0),
+            .turn(transcript: "Hello, world.", endOfTurn: true, isFormatted: true, turnOrder: 0),
             .termination,
-            .error("Invalid API key"),
+            .error("HTTP 400"),
         ])
 
         // Empty transcripts and unknown message types are dropped, and an
@@ -934,34 +938,36 @@ final class DictationAndProviderTests: XCTestCase {
         XCTAssertNil(AssemblyAIRealtimeProvider.parseMessage(["type": "UsageReport"]))
         XCTAssertEqual(
             AssemblyAIRealtimeProvider.parseMessage(["type": "Error"]),
-            .error("AssemblyAI error")
+            .error("HTTP 400")
         )
     }
 
     func testAssemblyAIFormattedTurnReplacesItsUnformattedDuplicate() {
         var turns: [String] = []
-        var normalized: [String] = []
+        var ids: [Int] = []
 
         AssemblyAIRealtimeProvider.mergeTurn(
-            "hello world", isFormatted: false, into: &turns, normalized: &normalized
+            "hello world", isFormatted: false, turnOrder: 0, into: &turns, ids: &ids
         )
         // The formatted re-delivery replaces the raw duplicate instead of
         // doubling the sentence in the final transcript.
         AssemblyAIRealtimeProvider.mergeTurn(
-            "Hello, world.", isFormatted: true, into: &turns, normalized: &normalized
+            "Hello, world.", isFormatted: true, turnOrder: 0, into: &turns, ids: &ids
         )
         XCTAssertEqual(turns, ["Hello, world."])
 
         AssemblyAIRealtimeProvider.mergeTurn(
-            "second turn", isFormatted: false, into: &turns, normalized: &normalized
+            "second turn", isFormatted: false, turnOrder: 1, into: &turns, ids: &ids
         )
         XCTAssertEqual(turns, ["Hello, world.", "second turn"])
 
         // An identical unformatted repeat is not appended twice.
         AssemblyAIRealtimeProvider.mergeTurn(
-            "second turn", isFormatted: false, into: &turns, normalized: &normalized
+            "second turn", isFormatted: false, turnOrder: 1, into: &turns, ids: &ids
         )
         XCTAssertEqual(turns, ["Hello, world.", "second turn"])
+        AssemblyAIRealtimeProvider.mergeTurn("second turn", isFormatted: false, turnOrder: 2, into: &turns, ids: &ids)
+        XCTAssertEqual(turns, ["Hello, world.", "second turn", "second turn"])
     }
 
     func testDeepgramFixturesDecodeInterimFinalFinalizeAndError() throws {
@@ -984,14 +990,13 @@ final class DictationAndProviderTests: XCTestCase {
         XCTAssertEqual(try parse(speechStartedJSON), .speechStarted)
         XCTAssertEqual(
             try parse(errorJSON),
-            .error("Deepgram did not receive audio within the timeout window.")
+            .error("HTTP 400")
         )
 
-        // Metadata frames and empty transcripts are dropped, and an error
-        // without a description keeps a readable fallback.
-        XCTAssertNil(try parse(#"{"type":"Metadata","request_id":"r-1"}"#))
+        // Metadata confirms stream completion; empty transcript frames add no text.
+        XCTAssertEqual(try parse(#"{"type":"Metadata","request_id":"r-1"}"#), .metadata)
         XCTAssertNil(try parse(#"{"type":"Results","is_final":true,"channel":{"alternatives":[{"transcript":""}]}}"#))
-        XCTAssertEqual(try parse(#"{"type":"Error"}"#), .error("Deepgram error"))
+        XCTAssertEqual(try parse(#"{"type":"Error"}"#), .error("HTTP 400"))
     }
 
     func testReasoningPromptIncludesDictionaryTranslationAndCustomInstructions() {
@@ -1057,11 +1062,45 @@ final class DictationAndProviderTests: XCTestCase {
     }
 
     func testReasoningResponsesJoinEveryProviderTextBlock() throws {
-        let anthropic = Data(#"{"content":[{"type":"text","text":"first "},{"type":"tool_use"},{"type":"text","text":"second"}]}"#.utf8)
-        let gemini = Data(#"{"candidates":[{"content":{"parts":[{"text":"first "},{"text":"second"}]}}]}"#.utf8)
+        let anthropic = Data(#"{"stop_reason":"end_turn","content":[{"type":"text","text":"first "},{"type":"tool_use"},{"type":"text","text":"second"}]}"#.utf8)
+        let gemini = Data(#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"first "},{"text":"second"}]}}]}"#.utf8)
 
         XCTAssertEqual(try ReasoningService.anthropicText(from: anthropic), "first second")
         XCTAssertEqual(try ReasoningService.geminiText(from: gemini), "first second")
+    }
+
+    func testTruncatedProviderReasoningNeverReplacesTranscript() {
+        let anthropic = Data(#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}"#.utf8)
+        let gemini = Data(#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"partial"}]}}]}"#.utf8)
+        XCTAssertThrowsError(try ReasoningService.anthropicText(from: anthropic))
+        XCTAssertThrowsError(try ReasoningService.geminiText(from: gemini))
+        XCTAssertEqual(ReasoningService.applyReplacementRules("OpenAI AI", rules: ["AI": "人工智能"]), "OpenAI 人工智能")
+        XCTAssertEqual(ReasoningService.applyReplacementRules("A B", rules: ["A": "B", "B": "C"]), "B C")
+    }
+
+    func testSSEDecodesCompleteMultilineEventsAndRejectsOversize() throws {
+        var decoder = ReasoningSSEDecoder()
+        let fixture = "event: message\r\ndata: {\"choices\":\r\ndata: []}\r\n\r\n"
+        let events = try fixture.utf8.compactMap { try decoder.append($0) }
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.event, "message")
+        XCTAssertEqual(events.first?.data, "{\"choices\":\n[]}")
+        var bounded = ReasoningSSEDecoder()
+        XCTAssertThrowsError(try (0...1_048_576).forEach { _ in _ = try bounded.append(65) })
+    }
+
+    func testLongAudioChunksPreserveEveryPCMByte() throws {
+        let pcm = Data((0..<100_000).map { UInt8($0 % 256) })
+        let chunks = try BatchTranscriptionClient.audioChunks(WAVEncoder.pcm16Mono(pcm), maximumBytes: 40_000)
+        XCTAssertTrue(chunks.allSatisfy { $0.count <= 40_000 })
+        XCTAssertEqual(chunks.reduce(into: Data()) { $0.append($1.dropFirst(44)) }, pcm)
+    }
+
+    func testProviderErrorsRedactSecretsAndTermsHaveBudgets() {
+        let error = Data(#"{"error":{"message":"Bearer sk-1234567890123456"}}"#.utf8)
+        XCTAssertFalse(ProviderErrorSanitizer.message(from: error, statusCode: 400).contains("1234567890123456"))
+        let terms = ProviderCatalog.terms(["Mouthpiece", "mouthpiece", "bad\nterm", "Other"], maximumBytes: 10)
+        XCTAssertEqual(terms, ["Mouthpiece"])
     }
 
     func testSensitiveAppDetectionUsesBundleAndDisplayName() async {
@@ -1085,10 +1124,10 @@ final class DictationAndProviderTests: XCTestCase {
         ProviderStubURLProtocol.handler = { request in
             switch (request.httpMethod, request.url?.path) {
             case ("POST", "/v1/files"):
-                return (200, #"{"id":"file-1"}"#)
+                return (200, #"{"id":"file-create-failure"}"#)
             case ("POST", "/v1/transcriptions"):
                 return (500, #"{"error":"creation failed"}"#)
-            case ("DELETE", "/v1/files/file-1"):
+            case ("DELETE", "/v1/files/file-create-failure"):
                 return (200, #"{}"#)
             default:
                 return (404, #"{}"#)
@@ -1111,9 +1150,13 @@ final class DictationAndProviderTests: XCTestCase {
             XCTFail("Expected Soniox transcription creation to fail")
         } catch {}
 
+        for _ in 0..<100 {
+            if ProviderStubURLProtocol.requests.contains(where: { $0.httpMethod == "DELETE" && $0.url?.path == "/v1/files/file-create-failure" }) { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertTrue(
             ProviderStubURLProtocol.requests.contains {
-                $0.httpMethod == "DELETE" && $0.url?.path == "/v1/files/file-1"
+                $0.httpMethod == "DELETE" && $0.url?.path == "/v1/files/file-create-failure"
             }
         )
     }
@@ -1374,15 +1417,16 @@ final class DictationAndProviderTests: XCTestCase {
         XCTAssertNil(result, "finish() should invalidate the transcript when the cold-start buffer overflowed")
     }
 
-    func testLocalModelRuntimeForceStopsProcessThatIgnoresTermination() throws {
+    func testLocalModelRuntimeForceStopsProcessThatIgnoresTermination() async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", "trap '' TERM; exec /bin/sleep 10"]
         try process.run()
-        Thread.sleep(forTimeInterval: 0.05)
+        try await Task.sleep(for: .milliseconds(50))
 
         let startedAt = Date()
-        LocalModelRuntime.terminate(process, gracePeriod: 0.05)
+        await LocalModelRuntime.terminate(process, gracePeriod: 0.05)
+        for _ in 0..<50 where process.isRunning { try await Task.sleep(for: .milliseconds(10)) }
 
         XCTAssertFalse(process.isRunning)
         XCTAssertLessThan(Date().timeIntervalSince(startedAt), 1)
@@ -1400,7 +1444,6 @@ private actor DownloadProbe {
 private struct HangingFinishProvider: RealtimeTranscriptionProvider {
     var result: String?
 
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws {}
     func connect(
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void

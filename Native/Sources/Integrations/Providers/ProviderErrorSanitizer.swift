@@ -4,34 +4,39 @@ import Foundation
 // that echoes parts of the request (hotword lists, prompt fragments) plus
 // internal request IDs. Surfacing it verbatim in the UI is scary, leaks
 // vocabulary back to a bystander, and clutters the capsule with markup.
-// This helper extracts a short, safe message the user can act on; raw
-// bodies still reach the redacted debug log via LogRedactor unchanged.
+// Only stable categories are displayed. Raw error messages can contain the
+// user's transcript even after credential redaction and are never returned.
 enum ProviderErrorSanitizer {
     /// Maximum characters returned in a user-visible provider error.
     static let maximumLength = 300
 
     /// Turn a non-2xx HTTP response body into a bounded, user-safe string.
-    /// Prefers the provider's own error field (`error.message`, `message`,
-    /// `error`, `detail`) when present; otherwise returns a short plain-text
-    /// snippet, or falls back to `HTTP <statusCode>` for HTML and oversize
-    /// bodies so upstream stack traces never surface in the UI.
     static func message(from body: Data, statusCode: Int) -> String {
+        var code = ""
         if let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-            let candidates: [String?] = [
-                (object["error"] as? [String: Any])?["message"] as? String,
-                object["message"] as? String,
-                object["error"] as? String,
-                object["detail"] as? String,
-            ]
-            for candidate in candidates.compactMap({ $0 }) {
-                let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return String(trimmed.prefix(maximumLength))
-                }
+            let error = object["error"] as? [String: Any] ?? object
+            code = (error["code"] as? String ?? error["type"] as? String ?? "").lowercased()
+        }
+        let known: [String: String] = [
+            "invalid_api_key": "Authentication failed. Check the API key.",
+            "authentication_error": "Authentication failed. Check the API key.",
+            "rate_limit_exceeded": "Rate limit reached. Retry later.",
+            "insufficient_quota": "Account quota exhausted. Check provider billing.",
+            "context_length_exceeded": "Input exceeds the model context limit.",
+            "model_not_found": "Model unavailable. Check the model name and access.",
+            "invalid_request_error": "The provider rejected the request parameters.",
+        ]
+        let category: String?
+        if let recognized = known[code] { category = recognized }
+        else {
+            category = switch statusCode {
+            case 401, 403: "Authentication failed. Check the API key and access."
+            case 429: "Rate limit or quota reached. Check the provider account."
+            case 413: "Audio or input exceeds the provider size limit."
+            default: nil
             }
         }
-        let text = String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty, !text.hasPrefix("<"), text.count <= maximumLength { return text }
-        return "HTTP \(statusCode)"
+        let status = statusCode >= 400 ? "HTTP \(statusCode)" : "Provider request failed"
+        return category.map { "\(status): \($0)" } ?? status
     }
 }

@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: mouthpiece-release
+  cancel-in-progress: false
+
 jobs:
   prepare:
     runs-on: macos-15
@@ -34,47 +38,44 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           fi
           scripts/validate-release-version.sh "$VERSION"
+          git fetch --tags origin
+          test "$(git rev-parse "v$VERSION^{commit}")" = "$GITHUB_SHA"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
   verify:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, macos-26]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Select Xcode 26.3 on macOS 15
-        if: matrix.runner == 'macos-15'
-        run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate Xcode project
-        run: xcodegen generate
-      - name: Run native tests and replay benchmarks
-        # The live Accessibility fixture has its own explicit verification command.
-        run: |
-          xcodebuild -project Mouthpiece.xcodeproj -scheme Mouthpiece \
-            -skip-testing:MouthpieceTests/CorrectionCaptureLiveTests \
-            -configuration Debug -derivedDataPath .build/release-tests test \
-            CODE_SIGNING_ALLOWED=NO
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
   build:
     needs: [prepare, verify]
-    runs-on: macos-26
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm64, x64]
+        include:
+          - arch: arm64
+            runner: macos-26
+          - arch: x64
+            runner: macos-26-intel
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install build tools
         run: brew install xcodegen cmake
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/runtime-smoke-models
+          key: runtime-smoke-models-v1-${{ matrix.arch }}
+          restore-keys: runtime-smoke-models-v1-
+
+      - name: Install pinned Python for bundled Qwen runtime
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.13'
 
       - name: Import stable self-signing identity
         env:
@@ -91,7 +92,9 @@ jobs:
           security unlock-keychain -p runner "$KEYCHAIN_PATH"
           security import "$CERTIFICATE_PATH" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k runner "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d ' "')
+          KEYCHAINS=()
+          while IFS= read -r EXISTING_KEYCHAIN; do KEYCHAINS+=("$EXISTING_KEYCHAIN"); done < <(security list-keychains -d user | sed 's/^[[:space:]]*"//; s/"$//')
+          security list-keychain -d user -s "$KEYCHAIN_PATH" "${KEYCHAINS[@]}"
           # No System.keychain trust injection: signing only needs the identity
           # in the temp keychain, codesign --verify does not check trust, and
           # verify-native-artifact.sh explicitly tolerates the untrusted spctl
@@ -116,8 +119,38 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/mouthpiece-signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/mouthpiece-signing.p12"
 
-  publish:
+  minimum-system:
     needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: Mouthpiece-${{ matrix.arch }}
+          path: release-assets
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/runtime-smoke-models
+          key: runtime-smoke-models-v1-${{ matrix.arch }}
+      - name: Verify signed candidate on minimum macOS
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: scripts/verify-native-artifact.sh "release-assets/Mouthpiece-$VERSION-${{ matrix.arch }}.dmg" "${{ matrix.arch }}"
+
+  publish:
+    needs: [prepare, build, minimum-system]
     runs-on: macos-26
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -127,14 +160,9 @@ jobs:
           merge-multiple: true
 
       - name: Generate signed Sparkle appcast
-        # Rollback design: rather than migrating the feed to gh-pages (kept on
-        # releases/latest on purpose — no new hosting surface), every release
-        # ships an appcast that merges the previous release's items (fetched
-        # from releases/latest) and keeps the 5 newest versions. If a release
-        # is yanked, `latest` falls back to the prior release, whose
-        # multi-entry appcast still lets Sparkle compare versions and install
-        # the rollback. Old items keep their original EdDSA enclosure
-        # signatures, so the merge only splices XML nodes and never re-signs.
+        # Keep old signed entries for clients that have not upgraded yet.
+        # Installed clients require a higher patch/build containing the stable
+        # code to roll forward; old feed entries cannot automatically downgrade.
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -223,6 +251,26 @@ jobs:
             if [ -f "$PREVIOUS" ]; then
               merge_appcast "release-assets/appcast-$ARCH.xml" "$PREVIOUS"
             fi
+          done
+
+      - name: Verify update signatures against the app public key
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          xcrun swiftc scripts/verify-update-signature.swift -o "$RUNNER_TEMP/verify-update-signature"
+          PUBLIC_KEY=$(awk -F'"' '/SPARKLE_PUBLIC_ED_KEY:/ { print $2; exit }' project.yml)
+          for ARCH in arm64 x64; do
+            APP_ROOT="$RUNNER_TEMP/verify-sparkle-$ARCH"
+            mkdir -p "$APP_ROOT"
+            ditto -x -k "release-assets/Mouthpiece-$VERSION-$ARCH-mac.zip" "$APP_ROOT"
+            EMBEDDED_KEY=$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$APP_ROOT/Mouthpiece.app/Contents/Info.plist")
+            test "$EMBEDDED_KEY" = "$PUBLIC_KEY" || { echo "Packaged app public key differs from project.yml" >&2; exit 1; }
+            SIGNATURE=$(python3 - "release-assets/appcast-$ARCH.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          print(ET.parse(sys.argv[1]).find("./channel/item/enclosure").get("{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"))
+          PY
+            )
+            "$RUNNER_TEMP/verify-update-signature" "$EMBEDDED_KEY" "$SIGNATURE" "release-assets/Mouthpiece-$VERSION-$ARCH-mac.zip"
           done
 
       - name: Validate appcast has current release
@@ -361,17 +409,8 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          NOTES="docs/releases/v$VERSION.md"
-          TITLE=$(sed -n '1s/^# //p' "$NOTES")
-          test -n "$TITLE" || { echo "Release notes must start with '# Title' in $NOTES" >&2; exit 1; }
-          tail -n +2 "$NOTES" > "$RUNNER_TEMP/release-body.md"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/release-body.md" --latest
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            gh release create "$TAG" release-assets/* \
-              --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/release-body.md" --latest
-          fi
+          git fetch --tags origin
+          bash scripts/publish-native-release.sh "$VERSION" release-assets
 
       - name: Render Homebrew cask
         env:

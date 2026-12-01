@@ -15,8 +15,8 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     CLANG_ENABLE_MODULES: YES
     ENABLE_HARDENED_RUNTIME: YES
-    MARKETING_VERSION: 2.2.2
-    CURRENT_PROJECT_VERSION: 20202
+    MARKETING_VERSION: 2.2.3
+    CURRENT_PROJECT_VERSION: 20203
     SPARKLE_PUBLIC_ED_KEY: "xRChY2RKm/B9cIqShYuSXEzg9pOkg+FC2eV1StcYNsk="
 targets:
   Mouthpiece:
@@ -45,10 +45,6 @@ targets:
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Mouthpiece Code Signing
         SWIFT_OBJC_BRIDGING_HEADER: Native/Sources/Mouthpiece-Bridging-Header.h
-    scheme:
-      testTargets:
-        - MouthpieceTests
-      gatherCoverageData: true
   MouthpieceTests:
     type: bundle.unit-test
     platform: macOS
@@ -60,3 +56,21 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mouthpiece.app.tests
         GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Mouthpiece:
+    build:
+      targets:
+        Mouthpiece: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - MouthpieceTests
+      gatherCoverageData: true
+      environmentVariables:
+        MOUTHPIECE_TEST_HOST: "1"
+        MOUTHPIECE_DISABLE_UPDATES: "1"
+        MOUTHPIECE_DATA_ROOT: "$(TEMP_DIR)/MouthpieceTests-$(CURRENT_ARCH)"
+    archive:
+      config: Release

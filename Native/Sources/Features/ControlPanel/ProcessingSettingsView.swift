@@ -12,7 +12,7 @@ struct ProcessingSettingsView: View {
                     title: "processing.enableCleanup",
                     showsDivider: false
                 ) {
-                    Toggle("", isOn: cleanupEnabledBinding)
+                    Toggle("processing.enableCleanup", isOn: cleanupEnabledBinding)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -48,7 +48,7 @@ struct ProcessingSettingsView: View {
                     detail: "processing.translationRequiresCleanup",
                     showsDivider: environment.settings.translationEnabled
                 ) {
-                    Toggle("", isOn: translationEnabledBinding)
+                    Toggle("processing.enableTranslation", isOn: translationEnabledBinding)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -65,7 +65,7 @@ struct ProcessingSettingsView: View {
                         .disabled(!supportsTranslationSuffix)
                     }
                     SettingsRow(icon: "globe", title: "processing.targetLanguage", showsDivider: false) {
-                        Picker("", selection: settingBinding(environment, \.translationTargetLanguage)) {
+                        Picker("processing.targetLanguage", selection: settingBinding(environment, \.translationTargetLanguage)) {
                             ForEach(targetLanguages, id: \.value) { language in
                                 Text(language.key).tag(language.value)
                             }
@@ -136,8 +136,19 @@ struct ProcessingSettingsView: View {
                 "speech.model.placeholder",
                 value: environment.settings.reasoningModel,
                 keyPath: \.reasoningModel,
-                width: SettingsControlMetrics.configurationFieldWidth
+                width: SettingsControlMetrics.configurationFieldWidth,
+                ownerProvider: environment.settings.reasoningProvider
             )
+            .id("reasoning-model-" + environment.settings.reasoningProvider)
+        }
+        if ReasoningProviderSupport.isRetiredDefault(environment.settings.reasoningModel) {
+            SettingsRow(icon: "exclamationmark.triangle", title: "processing.retiredModel", detail: "processing.retiredModel.detail") {
+                Button("processing.useDefaultModel") {
+                    var settings = environment.settings
+                    settings.reasoningModel = ""
+                    environment.saveSettings(settings)
+                }
+            }
         }
         if environment.settings.reasoningProvider == "custom" {
             SettingsRow(icon: "link", title: "processing.baseURL") {
@@ -145,27 +156,29 @@ struct ProcessingSettingsView: View {
                     "http://127.0.0.1:8080/v1",
                     value: environment.settings.reasoningBaseURL,
                     keyPath: \.reasoningBaseURL,
-                    width: 280
+                    width: 280,
+                    ownerProvider: environment.settings.reasoningProvider
                 )
+                .id("reasoning-url-" + environment.settings.reasoningProvider)
             }
         }
         if environment.settings.reasoningProvider == "bailian" {
             SettingsRow(icon: "brain", title: "processing.enableThinking", showsDivider: false) {
-                Toggle("", isOn: settingBinding(environment, \.bailianReasoningEnableThinking))
+                Toggle("processing.enableThinking", isOn: settingBinding(environment, \.bailianReasoningEnableThinking))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
             }
         } else if environment.settings.reasoningProvider == "deepseek" {
             SettingsRow(icon: "brain", title: "processing.enableThinking", showsDivider: false) {
-                Toggle("", isOn: settingBinding(environment, \.deepseekReasoningEnableThinking))
+                Toggle("processing.enableThinking", isOn: settingBinding(environment, \.deepseekReasoningEnableThinking))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
             }
         } else if environment.settings.reasoningProvider == "custom" {
             SettingsRow(icon: "brain", title: "processing.enableThinking", showsDivider: false) {
-                Toggle("", isOn: settingBinding(environment, \.customReasoningEnableThinking))
+                Toggle("processing.enableThinking", isOn: settingBinding(environment, \.customReasoningEnableThinking))
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
@@ -254,14 +267,15 @@ struct ProcessingSettingsView: View {
 }
 
 enum ReasoningProviderSupport {
-    private static let defaults: [String: (model: String, baseURL: String)] = [
-        "openai": ("gpt-4o-mini", "https://api.openai.com/v1"),
-        "bailian": ("qwen-flash", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-        "anthropic": ("claude-3-5-haiku-latest", "https://api.anthropic.com/v1"),
-        "gemini": ("gemini-2.0-flash", "https://generativelanguage.googleapis.com/v1beta"),
-        "groq": ("llama-3.3-70b-versatile", "https://api.groq.com/openai/v1"),
-        "deepseek": ("deepseek-flash", "https://api.deepseek.com"),
-    ]
+    static func isRetiredDefault(_ model: String) -> Bool {
+        ["claude-3-5-haiku-latest", "gemini-2.0-flash"].contains(model.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static let defaults: [String: String] = Dictionary(
+        uniqueKeysWithValues: ["openai", "bailian", "anthropic", "gemini", "groq", "deepseek"].map {
+            ($0, ProviderCatalog.reasoningDefaultModel(for: $0))
+        }
+    )
 
     // Model selection for a provider switch: leaving a provider remembers
     // its current model under that provider's key (clearing the key when the
@@ -294,14 +308,12 @@ enum ReasoningProviderSupport {
         // provider's default; an empty model stays empty (requests already
         // resolve the provider default server-side) and custom models are
         // the user's own choice.
-        let model = Set(defaults.values.map { $0.model }).contains(currentModel)
-            ? fallback.model
+        let model = Set(defaults.values).contains(currentModel)
+            ? fallback
             : currentModel
-        let baseURL = currentBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || Set(defaults.values.map { $0.baseURL }).contains(currentBaseURL)
-            ? fallback.baseURL
-            : currentBaseURL
-        return (model, baseURL)
+        // Built-in providers resolve their own endpoints in the request layer.
+        // Keep the custom address intact while the user visits other vendors.
+        return (model, currentBaseURL)
     }
 
     static func displayName(for provider: String, language: UILanguage) -> String {

@@ -40,10 +40,13 @@ enum ControlPanelWindowAccess {
 @main
 struct MouthpieceApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var environment = AppEnvironment()
+    @StateObject private var environment = AppEnvironment(bootstrap: !AppEnvironment.isTestHost)
 
     var body: some Scene {
         Window("Mouthpiece", id: ControlPanelWindowAccess.id) {
+            if AppEnvironment.isTestHost {
+                EmptyView()
+            } else {
             ControlPanelView()
                 .environmentObject(environment)
                 .environment(\.locale, locale)
@@ -54,6 +57,7 @@ struct MouthpieceApp: App {
                     minHeight: environment.settings.onboardingCompleted
                         ? ControlPanelWindowMetrics.minimumContentSize.height : 560
                 )
+            }
         }
         .defaultSize(width: 1040, height: 700)
         .windowResizability(.contentMinSize)

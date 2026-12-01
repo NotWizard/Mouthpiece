@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import OSLog
 import Sparkle
+import Combine
 
 @MainActor
 final class ArchitectureUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
@@ -66,7 +67,7 @@ final class ArchitectureUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
 }
 
 @MainActor
-final class UpdateController {
+final class UpdateController: ObservableObject {
     enum Activation: Equatable, Sendable {
         case disabledByEnvironment
         case missingPublicKey
@@ -88,6 +89,8 @@ final class UpdateController {
 
     private let feedDelegate: ArchitectureUpdateFeedDelegate?
     private let controller: SPUStandardUpdaterController?
+    private var availabilityObservation: NSKeyValueObservation?
+    @Published private(set) var canCheckForUpdates = false
 
     init(bundle: Bundle = .main) {
         switch Self.activation(
@@ -121,11 +124,12 @@ final class UpdateController {
                 UserDefaults.standard.bool(forKey: Self.autoDownloadPreferenceKey)
             do {
                 try controller.updater.start()
+                self.controller = controller
             } catch {
                 Logger(subsystem: "com.mouthpiece.app", category: "updates")
                     .error("Sparkle updater failed to start: \(error.localizedDescription)")
+                self.controller = nil
             }
-            self.controller = controller
         }
         // Wired after every stored property is initialized so the weak-self
         // captures are legal in init.
@@ -135,6 +139,12 @@ final class UpdateController {
             }
             feedDelegate.onNoUpdate = { [weak self] in
                 Task { @MainActor in self?.markUpToDate() }
+            }
+        }
+        if let updater = controller?.updater {
+            availabilityObservation = updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] _, change in
+                let enabled = change.newValue ?? false
+                Task { @MainActor in self?.canCheckForUpdates = enabled }
             }
         }
     }
@@ -164,7 +174,6 @@ final class UpdateController {
     }
 
     var isConfigured: Bool { controller != nil }
-    var canCheckForUpdates: Bool { controller?.updater.canCheckForUpdates == true }
 
     /// Sparkle's own defaults key for the auto-download preference; shared
     /// storage keeps every control point (General-page toggle, Sparkle's

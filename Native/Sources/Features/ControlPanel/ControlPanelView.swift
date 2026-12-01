@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 enum ControlPanelWindowMetrics {
-    static let minimumContentSize = NSSize(width: 1000, height: 600)
-    static let minimumWindowSize = NSSize(width: 1000, height: 640)
+    static let minimumContentSize = NSSize(width: 860, height: 600)
+    static let minimumWindowSize = NSSize(width: 860, height: 640)
     static let defaultContentSize = NSSize(width: 1040, height: 700)
 }
 
@@ -94,20 +94,11 @@ struct ControlPanelView: View {
         } message: {
             Text(environment.startupError ?? "")
         }
-        // P2-7: transient operation failures get their own presentation so
-        // they neither overwrite nor are blocked by the fatal startup alert
-        // above. The toast auto-dismisses; a newer message restarts the
-        // window because changing the `.task` id cancels the pending timer.
+        // Errors remain available until dismissed, including failures the user missed in the capsule.
         .overlay(alignment: .bottom) {
             if let message = environment.operationError {
                 operationErrorToast(message)
             }
-        }
-        .task(id: environment.operationError) {
-            guard environment.operationError != nil else { return }
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
-            environment.dismissOperationError()
         }
     }
 
@@ -143,7 +134,8 @@ struct ControlPanelView: View {
                 .foregroundStyle(.orange)
             Text(message)
                 .font(.callout)
-                .lineLimit(2)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             Button {
                 environment.dismissOperationError()
             } label: {
@@ -159,6 +151,7 @@ struct ControlPanelView: View {
             .accessibilityLabel("common.close")
         }
         .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .frame(minHeight: 40)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .padding(.bottom, 16)

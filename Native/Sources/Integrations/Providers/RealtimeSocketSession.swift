@@ -24,14 +24,8 @@ enum RealtimeSocketSession {
 
     // Audit P2-4: single canonical finalize budget every provider uses to
     // wait for its terminal message (`is_last_package` / `Termination` /
-    // `finished`-close / `<fin>` endpoint / Bailian `task-finished`). When
-    // the wait elapses without that signal, each `finish()` falls through
-    // and returns the best available partial text — no throw, no hang.
-    // Prior to this audit Bailian threw `BailianRealtimeError.timedOut` on
-    // that path (dropping the tail entirely) and the magic `5` was copied
-    // verbatim in every provider; centralising the constant here also
-    // stops any provider from silently reverting to URLSession's ~60 s
-    // default via the operating-system socket layer.
+    // `finished` / Bailian `task-finished`). An unconfirmed end throws so
+    // the coordinator can recover from its complete retained PCM recording.
     static let defaultFinalizeTimeoutSeconds = 5
 
     // Central warning emitted by every provider's `finish()` when the
@@ -40,7 +34,7 @@ enum RealtimeSocketSession {
     static func logFinalizeTimeout(provider: String) {
         Logger(subsystem: "com.mouthpiece.app", category: "realtime")
             .warning(
-                "\(provider, privacy: .public) finalize timed out after \(defaultFinalizeTimeoutSeconds, privacy: .public)s; returning best available partial."
+                "\(provider, privacy: .public) finalize timed out after \(defaultFinalizeTimeoutSeconds, privacy: .public)s; requesting complete-audio recovery."
             )
     }
 

@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminationInFlight = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !AppEnvironment.isTestHost else { return }
         // A swallowed ObjC exception unwinding through Swift concurrency frames
         // corrupts the main thread's executor state and crashes later in
         // unrelated @MainActor code; fail fast at the true source instead.

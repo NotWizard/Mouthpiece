@@ -14,12 +14,7 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
     private var language: String?
     private var generation = 0
 
-    init(session: URLSession = .shared) { self.session = session }
-
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws {
-        // Deepgram accepts audio immediately after the WebSocket upgrade; cold-start
-        // buffering in send(pcm16:) covers the short connection window.
-    }
+    init(session: URLSession = ProviderHTTP.session) { self.session = session }
 
     func connect(
         configuration: RealtimeTranscriptionConfiguration,
@@ -53,6 +48,9 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
         if let language = configuration.language, !language.isEmpty {
             query.append(URLQueryItem(name: "language", value: language))
         }
+        query += ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 450)
+            .map { URLQueryItem(name: "keyterm", value: $0) }
+        query.append(URLQueryItem(name: "redact_usage", value: "true"))
         components.queryItems = query
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = 30
@@ -110,7 +108,7 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
             await cancel()
             throw RealtimePendingAudioError.leadingAudioDropped
         }
-        guard let socket else { return joinedTranscript() }
+        guard let socket else { throw RealtimeIncompleteError(partialText: joinedTranscript(), reason: "Connection closed before finalization") }
         let generation = self.generation
         try await socket.send(.string(#"{"type":"Finalize"}"#))
         try ensureCurrent(socket: socket, generation: generation)
@@ -131,9 +129,9 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
             await cancel()
             throw BailianRealtimeError.protocolError(terminalError)
         }
-        if !finishedInTime { RealtimeSocketSession.logFinalizeTimeout(provider: "Deepgram") }
         let result = joinedTranscript()
         await cancel()
+        guard finishedInTime else { throw RealtimeIncompleteError(partialText: result, reason: "Deepgram finalization timed out") }
         return result
     }
 
@@ -165,26 +163,28 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
                         eventHandler?(.partial(stable: joinedTranscript(), active: transcript))
                     }
                 case .speechStarted: eventHandler?(.speechStarted)
+                case .metadata:
+                    if closeRequested { finished = true }
                 case .error(let message):
                     terminalError = message
                     eventHandler?(.error(message))
                 }
             }
         } catch {
-            if isCurrent(socket: socket, generation: generation), !Task.isCancelled,
-               !RealtimeSocketSession.isBenignReceiveError(afterTerminalState: closeRequested || finished) {
-                terminalError = error.localizedDescription
-                eventHandler?(.error(error.localizedDescription))
+            if isCurrent(socket: socket, generation: generation), !Task.isCancelled {
+                if closeRequested, socket.closeCode == .normalClosure { finished = true }
+                if !finished {
+                    terminalError = error.localizedDescription
+                    eventHandler?(.error(error.localizedDescription))
+                }
             }
-        }
-        if isCurrent(socket: socket, generation: generation), !Task.isCancelled {
-            finished = true
         }
     }
 
     enum ServerMessage: Equatable, Sendable {
         case transcript(text: String, isFinal: Bool)
         case speechStarted
+        case metadata
         case error(String)
     }
 
@@ -201,7 +201,8 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
                 isFinal: payload["is_final"] as? Bool == true || payload["from_finalize"] as? Bool == true
             )
         case "SpeechStarted": return .speechStarted
-        case "Error": return .error(payload["description"] as? String ?? "Deepgram error")
+        case "Metadata": return .metadata
+        case "Error": return .error(ProviderErrorSanitizer.message(from: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), statusCode: 400))
         default: return nil
         }
     }

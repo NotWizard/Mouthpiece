@@ -50,8 +50,11 @@ enum AppPaths {
     static func prepareApplicationSupport() throws {
         try FileManager.default.createDirectory(
             at: applicationSupportDirectory,
-            withIntermediateDirectories: true
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
-        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: applicationSupportDirectory.path)
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
     }
 }

@@ -42,13 +42,16 @@ lipo "$EXECUTABLE" -verify_arch "$EXPECTED_ARCH"
 # AudioCueService resolve them at launch (Bundle.main.resourceURL/
 # Binaries/...). $ARCH matches the arch suffix produced by
 # scripts/download-native-binaries.sh (arm64|x64); $EXPECTED_ARCH is the
-# lipo-native arch (arm64|x86_64). qwen's mlx-qwen3-asr server is not
-# yet part of the release payload (download-native-binaries.sh does not
-# build it); add an entry to BUNDLED_RUNTIMES once it is.
+# lipo-native arch (arm64|x86_64).
 BUNDLED_RUNTIMES=(
   "$APP_PATH/Contents/Resources/Binaries/whisper/whisper-server-darwin-$ARCH"
-  "$APP_PATH/Contents/Resources/Binaries/parakeet/sherpa-onnx-ws-darwin-$ARCH"
+  "$APP_PATH/Contents/Resources/Binaries/parakeet/sherpa-onnx-ipc-darwin-$ARCH"
 )
+if [[ "$EXPECTED_ARCH" == arm64 ]]; then
+  BUNDLED_RUNTIMES+=("$APP_PATH/Contents/Resources/Binaries/qwen/mlx-qwen3-asr")
+  "$APP_PATH/Contents/Resources/Binaries/qwen/mlx-qwen3-asr" serve --help >/dev/null
+  test -s "$APP_PATH/Contents/Resources/Binaries/qwen/licenses/THIRD_PARTY_NOTICES.txt"
+fi
 for runtime in "${BUNDLED_RUNTIMES[@]}"; do
   if [[ ! -x "$runtime" ]]; then
     echo "Missing bundled runtime: $runtime" >&2
@@ -59,6 +62,12 @@ for runtime in "${BUNDLED_RUNTIMES[@]}"; do
     exit 1
   fi
 done
+"$APP_PATH/Contents/Resources/Binaries/parakeet/sherpa-onnx-ipc-darwin-$ARCH" --version
+for runtime in whisper parakeet; do
+  test -s "$APP_PATH/Contents/Resources/Binaries/$runtime/LICENSE"
+done
+python3 "$(dirname "$0")/verify-runtime-dependencies.py" "$APP_PATH/Contents/Resources/Binaries" "$EXPECTED_ARCH"
+python3 "$(dirname "$0")/smoke-native-runtimes.py" "$APP_PATH/Contents/Resources/Binaries" --arch "$ARCH"
 MRA_FRAMEWORK="$APP_PATH/Contents/Resources/Binaries/mediaremote/MediaRemoteAdapter.framework"
 if [[ ! -d "$MRA_FRAMEWORK" ]]; then
   echo "Missing bundled framework: $MRA_FRAMEWORK" >&2

@@ -12,7 +12,7 @@ enum ModelInstallationError: LocalizedError {
     case unknownModel
     case invalidDownload
     case checksumMismatch(expected: String, actual: String)
-    case pythonMissing
+    case runtimeMissing
     case commandFailed(String)
     case unsupported
     case operationInProgress
@@ -23,7 +23,7 @@ enum ModelInstallationError: LocalizedError {
         case .invalidDownload: "The downloaded model failed validation."
         case .checksumMismatch(let expected, let actual):
             "Downloaded model checksum did not match (expected \(expected), got \(actual))."
-        case .pythonMissing: "Python 3.10 or newer is required to install Qwen ASR MLX."
+        case .runtimeMissing: "The bundled Qwen runtime is missing. Reinstall Mouthpiece to restore it."
         case .commandFailed(let message): message
         case .unsupported: "Qwen ASR MLX requires an Apple Silicon Mac."
         case .operationInProgress: "Another local model operation is already in progress."
@@ -33,7 +33,7 @@ enum ModelInstallationError: LocalizedError {
 
 actor LocalModelInstallationService {
     private let fileManager: FileManager
-    private let download: @Sendable (URL) async throws -> (URL, URLResponse)
+    private let download: @Sendable (URL, @escaping @Sendable (Double?) -> Void) async throws -> (URL, URLResponse)
     private var operationInProgress = false
 
     init(fileManager: FileManager = .default, session: URLSession? = nil) {
@@ -45,7 +45,9 @@ actor LocalModelInstallationService {
             configuration.timeoutIntervalForResource = 2 * 60 * 60
             return URLSession(configuration: configuration)
         }()
-        download = { try await session.download(from: $0) }
+        download = { url, progress in
+            try await ResumableModelDownload.download(url, session: session, progress: progress)
+        }
     }
 
     init(
@@ -53,7 +55,17 @@ actor LocalModelInstallationService {
         download: @escaping @Sendable (URL) async throws -> (URL, URLResponse)
     ) {
         self.fileManager = fileManager
-        self.download = download
+        self.download = { url, progress in
+            progress(nil)
+            let result = try await download(url)
+            progress(1)
+            return result
+        }
+    }
+
+    func runtimeAvailable(provider: LocalTranscriptionProvider) -> Bool {
+        LocalModelCatalog.isSupported(provider: provider) && LocalModelRuntime.binaryCandidateURLs(for: provider)
+            .contains { fileManager.isExecutableFile(atPath: $0.path) && (try? LocalModelRuntime.validateRuntimeExecutable($0)) != nil }
     }
 
     func isInstalled(provider: LocalTranscriptionProvider, model: String) -> Bool {
@@ -75,7 +87,7 @@ actor LocalModelInstallationService {
         case .qwen:
             return [AppPaths.qwenASRModelsDirectory, AppPaths.legacyQwenASRModelsDirectory].contains { root in
                 let cache = qwenCacheURL(descriptor, root: root)
-                return Self.qwenCacheIsComplete(cache, fileManager: fileManager)
+                return Self.qwenCacheIsComplete(cache, expectedRevision: descriptor.remoteRevision, fileManager: fileManager)
             }
         }
     }
@@ -111,22 +123,31 @@ actor LocalModelInstallationService {
 
     nonisolated static func qwenCacheIsComplete(
         _ cache: URL,
+        expectedRevision: String? = nil,
         fileManager: FileManager = .default
     ) -> Bool {
         let reference = cache.appendingPathComponent("refs/main")
         guard let revision = try? String(contentsOf: reference, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
-              !revision.isEmpty else { return false }
+              revision.count == 40, revision.allSatisfy({ $0.isHexDigit }) else { return false }
+        if let expectedRevision, revision != expectedRevision { return false }
         let snapshot = cache.appendingPathComponent("snapshots/\(revision)", isDirectory: true)
-        guard fileManager.fileExists(atPath: snapshot.appendingPathComponent("config.json").path),
-              let enumerator = fileManager.enumerator(at: snapshot, includingPropertiesForKeys: nil) else {
-            return false
+        let root = cache.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        func validFile(_ name: String) -> Bool {
+            let url = snapshot.appendingPathComponent(name).resolvingSymlinksInPath().standardizedFileURL
+            guard url.path.hasPrefix(root),
+                  let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
+            return size > 0
         }
-        let weightExtensions: Set<String> = ["safetensors", "bin", "npz"]
-        return enumerator.contains { item in
-            guard let url = item as? URL else { return false }
-            return weightExtensions.contains(url.pathExtension.lowercased())
+        guard ["config.json", "tokenizer_config.json", "vocab.json", "merges.txt"].allSatisfy(validFile) else { return false }
+        let indexURL = snapshot.appendingPathComponent("model.safetensors.index.json")
+        if fileManager.fileExists(atPath: indexURL.path) {
+            guard let data = try? Data(contentsOf: indexURL),
+                  let index = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let weights = index["weight_map"] as? [String: String], !weights.isEmpty else { return false }
+            return Set(weights.values).allSatisfy(validFile)
         }
+        return validFile("model.safetensors")
     }
 
     /// Verifies `temp` against the pinned SHA-256 (when provided) then
@@ -177,6 +198,7 @@ actor LocalModelInstallationService {
         var hasher = SHA256()
         let chunkSize = 1_048_576
         while let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty {
+            try Task.checkCancellation()
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -185,21 +207,27 @@ actor LocalModelInstallationService {
     func install(
         provider: LocalTranscriptionProvider,
         model: String,
-        onState: @escaping @Sendable (ModelInstallationState) -> Void
+        onState: @escaping @Sendable (ModelInstallationState) -> Void,
+        onProgress: @escaping @Sendable (Double?) -> Void = { _ in }
     ) async throws {
         try beginOperation()
-        defer { operationInProgress = false }
+        defer { operationInProgress = false; onProgress(nil) }
         guard let descriptor = LocalModelCatalog.descriptor(provider: provider, id: model) else {
             throw ModelInstallationError.unknownModel
+        }
+        try fileManager.createDirectory(at: AppPaths.cacheDirectory, withIntermediateDirectories: true)
+        if let available = try? AppPaths.cacheDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+           available < descriptor.expectedSizeBytes * 2 {
+            throw ModelInstallationError.commandFailed("Not enough disk space to download and validate this model.")
         }
         do {
             switch provider {
             case .whisper:
                 onState(.installing(model: model, detail: "Downloading model"))
-                try await installWhisper(descriptor)
+                try await installWhisper(descriptor, onProgress: onProgress)
             case .parakeet:
                 onState(.installing(model: model, detail: "Downloading model"))
-                try await installParakeet(descriptor, onState: onState)
+                try await installParakeet(descriptor, onState: onState, onProgress: onProgress)
             case .qwen:
                 try await installQwen(descriptor, onState: onState)
             }
@@ -236,10 +264,10 @@ actor LocalModelInstallationService {
         operationInProgress = true
     }
 
-    private func installWhisper(_ descriptor: LocalModelDescriptor) async throws {
+    private func installWhisper(_ descriptor: LocalModelDescriptor, onProgress: @escaping @Sendable (Double?) -> Void) async throws {
         guard let remote = descriptor.downloadURL else { throw ModelInstallationError.unknownModel }
         try fileManager.createDirectory(at: AppPaths.whisperModelsDirectory, withIntermediateDirectories: true)
-        let (temporary, response) = try await download(remote)
+        let (temporary, response) = try await download(remote, onProgress)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               Self.whisperModelIsComplete(
                   temporary,
@@ -250,46 +278,64 @@ actor LocalModelInstallationService {
             throw ModelInstallationError.invalidDownload
         }
         let destination = whisperURL(descriptor)
-        // Atomic replace: preserves the pre-existing good model until the
-        // rename succeeds. `expectedSHA256` is nil because no whisper.cpp
-        // descriptor currently pins a hash; when a pin lands the helper
-        // will stream-verify before the swap (audit P2-12).
+        // Verify the pinned upstream blob before atomically replacing a model.
         try Self.atomicallyReplaceItem(
             at: destination,
             withItemAt: temporary,
-            expectedSHA256: nil,
+            expectedSHA256: descriptor.expectedSHA256,
             fileManager: fileManager
         )
     }
 
     private func installParakeet(
         _ descriptor: LocalModelDescriptor,
-        onState: @escaping @Sendable (ModelInstallationState) -> Void
+        onState: @escaping @Sendable (ModelInstallationState) -> Void,
+        onProgress: @escaping @Sendable (Double?) -> Void
     ) async throws {
         guard let remote = descriptor.downloadURL else { throw ModelInstallationError.unknownModel }
         try fileManager.createDirectory(at: AppPaths.parakeetModelsDirectory, withIntermediateDirectories: true)
-        let (archive, response) = try await download(remote)
+        let (archive, response) = try await download(remote, onProgress)
+        defer { try? fileManager.removeItem(at: archive) }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw ModelInstallationError.invalidDownload
         }
-        let staging = fileManager.temporaryDirectory
+        let staging = AppPaths.parakeetModelsDirectory
             .appendingPathComponent("Mouthpiece-Parakeet-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: staging) }
         let localArchive = staging.appendingPathComponent("model.tar.bz2")
         try fileManager.moveItem(at: archive, to: localArchive)
+        let actual = try Self.streamingSHA256(of: localArchive)
+        guard actual == descriptor.expectedSHA256 else {
+            throw ModelInstallationError.checksumMismatch(expected: descriptor.expectedSHA256 ?? "", actual: actual)
+        }
+        onProgress(nil)
         onState(.installing(model: descriptor.id, detail: "Extracting model"))
+        let entries = try await ProcessCommand.output(executable: URL(fileURLWithPath: "/usr/bin/tar"), arguments: ["-tjf", localArchive.path], timeout: .seconds(60))
+        guard entries.split(separator: "\n").allSatisfy({ name in
+            !name.hasPrefix("/") && !name.split(separator: "/").contains("..")
+        }) else { throw ModelInstallationError.invalidDownload }
+        let details = try await ProcessCommand.output(executable: URL(fileURLWithPath: "/usr/bin/tar"), arguments: ["-tvjf", localArchive.path], timeout: .seconds(60))
+        guard details.split(separator: "\n").allSatisfy({ $0.first == "-" || $0.first == "d" }) else {
+            throw ModelInstallationError.invalidDownload
+        }
         try await ProcessCommand.run(
             executable: URL(fileURLWithPath: "/usr/bin/tar"),
             arguments: ["-xjf", localArchive.path, "-C", staging.path]
         )
         let extracted = try findDirectory(containing: Self.requiredParakeetFiles, under: staging)
         let destination = AppPaths.parakeetModelsDirectory.appendingPathComponent(descriptor.id)
-        try? fileManager.removeItem(at: destination)
-        try fileManager.moveItem(at: extracted, to: destination)
-        guard isInstalled(provider: .parakeet, model: descriptor.id) else {
+        guard Self.parakeetModelIsComplete(extracted, fileManager: fileManager) else {
             throw ModelInstallationError.invalidDownload
         }
+        guard let runtime = LocalModelRuntime.binaryCandidateURLs(for: .parakeet).first(where: { fileManager.isExecutableFile(atPath: $0.path) }) else {
+            throw LocalModelRuntimeError.binaryMissing("Parakeet")
+        }
+        try LocalModelRuntime.validateRuntimeExecutable(runtime)
+        try await ProcessCommand.run(executable: runtime,
+            arguments: Self.requiredParakeetFiles.map { extracted.appendingPathComponent($0).path } + ["2", "--validate"],
+            timeout: .seconds(120))
+        try Self.atomicallyReplaceItem(at: destination, withItemAt: extracted, expectedSHA256: nil, fileManager: fileManager)
     }
 
     private func installQwen(
@@ -297,31 +343,18 @@ actor LocalModelInstallationService {
         onState: @escaping @Sendable (ModelInstallationState) -> Void
     ) async throws {
 #if arch(arm64)
-        guard let python = try await supportedPython() else { throw ModelInstallationError.pythonMissing }
-        try fileManager.createDirectory(at: AppPaths.cacheDirectory, withIntermediateDirectories: true)
+        guard let runtime = LocalModelRuntime.binaryCandidateURLs(for: .qwen).first(where: {
+            fileManager.isExecutableFile(atPath: $0.path)
+        }) else { throw ModelInstallationError.runtimeMissing }
+        try LocalModelRuntime.validateRuntimeExecutable(runtime)
         try fileManager.createDirectory(at: AppPaths.qwenASRModelsDirectory, withIntermediateDirectories: true)
-        let runtimePython = AppPaths.qwenASRRuntimeDirectory.appendingPathComponent("bin/python")
-        if !fileManager.fileExists(atPath: runtimePython.path) {
-            onState(.installing(model: descriptor.id, detail: "Creating MLX runtime"))
-            try await ProcessCommand.run(
-                executable: python,
-                arguments: ["-m", "venv", AppPaths.qwenASRRuntimeDirectory.path],
-                timeout: .seconds(120)
-            )
+        guard let remoteModelID = descriptor.remoteModelID, let revision = descriptor.remoteRevision else {
+            throw ModelInstallationError.unknownModel
         }
-        onState(.installing(model: descriptor.id, detail: "Installing MLX runtime"))
-        try await ProcessCommand.run(
-            executable: runtimePython,
-            arguments: ["-m", "pip", "install", "--upgrade", "pip", "mlx-qwen3-asr[serve]"],
-            environment: qwenEnvironment(),
-            timeout: .seconds(900)
-        )
-        guard let remoteModelID = descriptor.remoteModelID else { throw ModelInstallationError.unknownModel }
         onState(.installing(model: descriptor.id, detail: "Downloading model"))
-        let script = "from huggingface_hub import snapshot_download; import sys; snapshot_download(repo_id=sys.argv[1], cache_dir=sys.argv[2])"
         try await ProcessCommand.run(
-            executable: runtimePython,
-            arguments: ["-c", script, remoteModelID, AppPaths.qwenASRModelsDirectory.appendingPathComponent("hub").path],
+            executable: runtime,
+            arguments: ["download", remoteModelID, revision, AppPaths.qwenASRModelsDirectory.appendingPathComponent("hub").path],
             environment: qwenEnvironment(),
             timeout: .seconds(1_800)
         )
@@ -333,34 +366,13 @@ actor LocalModelInstallationService {
 #endif
     }
 
-    private func supportedPython() async throws -> URL? {
-        let candidates = [
-            "/opt/homebrew/bin/python3.12", "/opt/homebrew/bin/python3.11", "/opt/homebrew/bin/python3.10",
-            "/usr/local/bin/python3.12", "/usr/local/bin/python3.11", "/usr/local/bin/python3.10",
-            "/usr/bin/python3",
-        ]
-        for candidate in candidates where fileManager.isExecutableFile(atPath: candidate) {
-            let output = try? await ProcessCommand.output(
-                executable: URL(fileURLWithPath: candidate),
-                arguments: ["--version"],
-                timeout: .seconds(5)
-            )
-            if let output,
-               let match = output.firstMatch(of: /Python (\d+)\.(\d+)/),
-               let major = Int(match.1), let minor = Int(match.2),
-               major > 3 || (major == 3 && minor >= 10) {
-                return URL(fileURLWithPath: candidate)
-            }
-        }
-        return nil
-    }
-
     private func qwenEnvironment() -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
+        var environment = LocalModelRuntime.subprocessEnvironment(allowNetworkConfiguration: true)
         environment["HF_HOME"] = AppPaths.qwenASRModelsDirectory.path
         environment["HF_HUB_CACHE"] = AppPaths.qwenASRModelsDirectory.appendingPathComponent("hub").path
         environment["HUGGINGFACE_HUB_CACHE"] = environment["HF_HUB_CACHE"]
         environment["TOKENIZERS_PARALLELISM"] = "false"
+        environment["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
         return environment
     }
 
@@ -369,14 +381,8 @@ actor LocalModelInstallationService {
     }
 
     private func whisperURLs(_ descriptor: LocalModelDescriptor) -> [URL] {
-        let filename: String
-        switch descriptor.id {
-        case "large": filename = "ggml-large-v3.bin"
-        case "turbo": filename = "ggml-large-v3-turbo.bin"
-        default: filename = "ggml-\(descriptor.id).bin"
-        }
         return [AppPaths.whisperModelsDirectory, AppPaths.legacyWhisperModelsDirectory]
-            .map { $0.appendingPathComponent(filename) }
+            .map { $0.appendingPathComponent(descriptor.localFileName) }
     }
 
     private func qwenCacheURL(
@@ -450,7 +456,7 @@ enum ProcessCommand {
             outcome = try await SupervisedProcess.run(
                 executable: executable,
                 arguments: arguments,
-                environment: environment,
+                environment: environment ?? LocalModelRuntime.subprocessEnvironment(),
                 timeout: timeout
             )
         } catch let error as SupervisedProcess.LaunchError {
@@ -466,7 +472,7 @@ enum ProcessCommand {
         case .exited(0):
             return output
         case .exited:
-            let message = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = String(LogRedactor.redact(output.trimmingCharacters(in: .whitespacesAndNewlines)).prefix(600))
             throw ModelInstallationError.commandFailed(message.isEmpty ? "Command failed." : message)
         case .terminatedByTimeout:
             throw ModelInstallationError.commandFailed("Command timed out.")

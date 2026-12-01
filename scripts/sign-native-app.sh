@@ -6,6 +6,7 @@ IDENTITY=${MAC_SELFSIGN_IDENTITY:-Mouthpiece Code Signing}
 EXPECTED_SHA1=${MAC_SELFSIGN_CERT_SHA1:-DB4FFD2432826CB4DA396D12CD2B3193E51448D7}
 EXPECTED_SHA256=${MAC_SELFSIGN_CERT_SHA256:-AD386695155758F30DEDDDCE3A88022E3A74D2B6B60CD368FD0994DE677BA04F}
 ENTITLEMENTS=${2:-Native/Resources/Mouthpiece.entitlements}
+RUNTIME_ENTITLEMENTS="$(cd "$(dirname "$0")/.." && pwd)/Native/RuntimeHelpers/ModelRuntime.entitlements"
 
 ACTUAL_SHA1=$(security find-certificate -c "$IDENTITY" -Z 2>/dev/null \
   | awk '/SHA-1 hash:/ { print toupper($3); exit }' || true)
@@ -25,8 +26,18 @@ if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
 fi
 
 while IFS= read -r item; do
-  codesign --force --sign "$IDENTITY" --options runtime --timestamp=none "$item"
-done < <(find "$APP_PATH/Contents" -type f \( -perm -111 -o -name '*.dylib' \) | sort)
+  case "$(file -b "$item")" in
+    *Mach-O*)
+      case "$item" in
+        */Binaries/whisper/whisper-server-darwin-*|*/Binaries/parakeet/sherpa-onnx-ipc-darwin-*|*/Binaries/qwen/mlx-qwen3-asr)
+          # A stable self-signed identity has no Team ID. Only these helpers
+          # need to load their separately verified bundled model libraries.
+          codesign --force --sign "$IDENTITY" --options runtime --timestamp=none --entitlements "$RUNTIME_ENTITLEMENTS" "$item" ;;
+        *) codesign --force --sign "$IDENTITY" --options runtime --timestamp=none "$item" ;;
+      esac
+      ;;
+  esac
+done < <(find "$APP_PATH/Contents" -type f | sort)
 
 while IFS= read -r item; do
   codesign --force --sign "$IDENTITY" --options runtime --timestamp=none "$item"
@@ -48,8 +59,10 @@ fi
 
 codesign --verify --strict -R="identifier \"com.mouthpiece.app\" and certificate root = H\"$EXPECTED_SHA1\"" "$APP_PATH"
 while IFS= read -r item; do
-  codesign --verify --strict -R="certificate root = H\"$EXPECTED_SHA1\"" "$item"
-done < <(find "$APP_PATH/Contents" -type f \( -perm -111 -o -name '*.dylib' \) | sort)
+  case "$(file -b "$item")" in
+    *Mach-O*) codesign --verify --strict -R="certificate root = H\"$EXPECTED_SHA1\"" "$item" ;;
+  esac
+done < <(find "$APP_PATH/Contents" -type f | sort)
 while IFS= read -r item; do
   codesign --verify --strict -R="certificate root = H\"$EXPECTED_SHA1\"" "$item"
 done < <(find "$APP_PATH/Contents" -depth \( -name '*.xpc' -o -name '*.framework' -o -name '*.app' \) -type d | sort)

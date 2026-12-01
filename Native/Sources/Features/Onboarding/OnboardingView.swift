@@ -71,6 +71,7 @@ private final class OnboardingVerificationController: ObservableObject {
     private let hotkey = HotkeyService(swallowMatchedEvents: true)
     private let escape = HotkeyService(swallowMatchedEvents: true)
     private var selectedDeviceUID: String?
+    private var language = UILanguage.system
     private var sessionID: UUID?
     private var hideTask: Task<Void, Never>?
     private var captureTask: Task<Void, Never>?
@@ -79,6 +80,7 @@ private final class OnboardingVerificationController: ObservableObject {
     func activate(key: String, selectedDeviceUID: String?, language: UILanguage) {
         deactivate()
         self.selectedDeviceUID = selectedDeviceUID
+        self.language = language
         capsule.setLanguage(language)
         capsule.setTarget(
             processIdentifier: ProcessInfo.processInfo.processIdentifier,
@@ -96,7 +98,7 @@ private final class OnboardingVerificationController: ObservableObject {
         } catch {
             hotkey.stop()
             escape.stop()
-            state = .failed(error.localizedDescription)
+            state = .failed(AppLocalization.error(error, language: language))
         }
     }
 
@@ -161,7 +163,7 @@ private final class OnboardingVerificationController: ObservableObject {
                 self.hotkey.setSwallowArmed(false)
                 self.escape.setSwallowArmed(false)
                 self.capsule.hide()
-                self.state = .failed(error.localizedDescription)
+                self.state = .failed(AppLocalization.error(error, language: self.language))
             }
         }
     }

@@ -34,7 +34,6 @@ enum RealtimeTranscriptionEvent: Equatable, Sendable {
 }
 
 protocol RealtimeTranscriptionProvider: Sendable {
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws
     func connect(
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void
@@ -50,6 +49,12 @@ enum RealtimeSocketError: LocalizedError {
     var errorDescription: String? {
         "The realtime transcription server stopped responding."
     }
+}
+
+struct RealtimeIncompleteError: LocalizedError, Sendable {
+    let partialText: String
+    let reason: String
+    var errorDescription: String? { "The realtime transcript is incomplete: \(reason)" }
 }
 
 // Non-Bailian realtime providers used to borrow BailianRealtimeError, which
@@ -73,39 +78,51 @@ extension URLSessionWebSocketTask {
     // caller closes the socket.
     func receive(timeout: Duration) async throws -> Message {
         final class Gate: @unchecked Sendable {
-            private var claimed = false
             private let lock = NSLock()
-
-            func claim() -> Bool {
+            private var result: Result<Message, Error>?
+            private var continuation: CheckedContinuation<Message, Error>?
+            func install(_ continuation: CheckedContinuation<Message, Error>) {
                 lock.lock()
-                defer { lock.unlock() }
-                if claimed { return false }
-                claimed = true
+                if let result { lock.unlock(); continuation.resume(with: result) }
+                else { self.continuation = continuation; lock.unlock() }
+            }
+            @discardableResult func resolve(_ result: Result<Message, Error>) -> Bool {
+                lock.lock()
+                guard self.result == nil else { lock.unlock(); return false }
+                self.result = result
+                let continuation = self.continuation
+                self.continuation = nil
+                lock.unlock()
+                continuation?.resume(with: result)
                 return true
             }
         }
         let gate = Gate()
-        return try await withCheckedThrowingContinuation { continuation in
+        return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            gate.install(continuation)
             let timer = Task {
-                try? await Task.sleep(for: timeout)
-                if gate.claim() {
-                    continuation.resume(throwing: RealtimeSocketError.receiveTimedOut)
+                do { try await Task.sleep(for: timeout) } catch { return }
+                if gate.resolve(.failure(RealtimeSocketError.receiveTimedOut)) {
+                    self.cancel(with: .goingAway, reason: nil)
                 }
             }
             Task {
                 do {
                     let message = try await self.receive()
-                    if gate.claim() {
+                    if gate.resolve(.success(message)) {
                         timer.cancel()
-                        continuation.resume(returning: message)
                     }
                 } catch {
-                    if gate.claim() {
+                    if gate.resolve(.failure(error)) {
                         timer.cancel()
-                        continuation.resume(throwing: error)
                     }
                 }
             }
+        }
+        } onCancel: {
+            gate.resolve(.failure(CancellationError()))
+            self.cancel(with: .goingAway, reason: nil)
         }
     }
 }

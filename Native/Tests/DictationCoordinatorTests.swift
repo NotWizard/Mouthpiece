@@ -23,6 +23,10 @@ final class DictationCoordinatorTests: XCTestCase {
         }
         harness.audio.resumeStart()
         await startup.value
+        for _ in 0..<200 {
+            if await provider.sentByteCount == 32_000 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
         let sentBytes = await provider.sentByteCount
         XCTAssertEqual(sentBytes, 32_000, "First-frame verification must not discard leading speech")
         await harness.coordinator.cancel()
@@ -76,7 +80,7 @@ final class DictationCoordinatorTests: XCTestCase {
 
         let failure = harness.recorder.snapshots.first { $0.phase == .failed }
         XCTAssertNotNil(failure, "A realtime-only connect failure must surface a failed snapshot")
-        XCTAssertEqual(failure?.errorMessage, "socket refused")
+        XCTAssertEqual(failure?.errorMessage, AppLocalization.error(BailianRealtimeError.protocolError("socket refused"), language: makeSettings().uiLanguage))
         let afterFailure = await harness.coordinator.snapshot()
         XCTAssertEqual(afterFailure.phase, .idle, "The failed session must reset back to idle")
 
@@ -279,7 +283,7 @@ final class DictationCoordinatorTests: XCTestCase {
     // C1: a realtime-only provider error while recording must degrade the
     // connection instead of failing the session once a partial transcript
     // exists; stop() then completes with the retained partial.
-    func testRealtimeErrorAfterPartialDegradesAndStopCompletesWithPartial() async throws {
+    func testRealtimeErrorAfterPartialKeepsExplicitIncompleteHistory() async throws {
         let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "must not be used")
         let harness = try await makeHarness(provider: provider)
 
@@ -318,11 +322,13 @@ final class DictationCoordinatorTests: XCTestCase {
 
         await harness.coordinator.stop()
 
-        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .failed })
         let finishCalls = await provider.finishCallCount
         XCTAssertEqual(finishCalls, 0, "A degraded provider must not be asked to finish")
         let records = try await harness.history.recent(limit: 5)
         XCTAssertEqual(records.first?.text, "hello world")
+        XCTAssertEqual(records.first?.completion, "partial")
     }
 
     // C1: with no partial transcript there is nothing to salvage, so an early
@@ -345,7 +351,7 @@ final class DictationCoordinatorTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertNotNil(failure, "An early error without any partial transcript must fail the session")
-        XCTAssertEqual(failure?.errorMessage, "early boom")
+        XCTAssertEqual(failure?.errorMessage, AppLocalization.error(BailianRealtimeError.protocolError("early boom"), language: makeSettings().uiLanguage))
 
         // F2: after the 2.4s error display the session must actually reset to
         // idle — pre-fix the consumer self-awaited its own task and wedged in
@@ -361,10 +367,9 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertTrue(reachedIdle, "Session must reset to idle after the error display")
     }
 
-    // F2: starting a new session during the previous one's error display must
-    // survive the old error timer: the new session keeps recording and the
-    // stale reset neither steals the state machine nor hides its capsule.
-    func testNewSessionSurvivesPreviousErrorDisplay() async throws {
+    // Teardown owns the slot until idle; after that, old callbacks cannot
+    // mutate the next recording or hide its capsule.
+    func testRestartWaitsForFailureTeardownAndIgnoresOldEvents() async throws {
         let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "second session text")
         let harness = try await makeHarness(provider: provider)
         await harness.coordinator.start(settings: makeSettings())
@@ -376,11 +381,20 @@ final class DictationCoordinatorTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         await harness.coordinator.start(settings: makeSettings())
-        harness.audio.emitFrame()
-        // Outlast the old error display + scheduling slack.
-        try await Task.sleep(for: .seconds(3))
+        let duringFailure = await harness.coordinator.snapshot()
+        XCTAssertEqual(duringFailure.phase, .failed)
+        for _ in 0..<300 {
+            if await harness.coordinator.snapshot().phase == .idle { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await harness.coordinator.start(settings: makeSettings())
+        await provider.emit(.partial(stable: "", active: "old session text"), connection: 0)
+        await provider.emit(.error("old session error"), connection: 0)
+        try await Task.sleep(for: .milliseconds(100))
         let snapshot = await harness.coordinator.snapshot()
-        XCTAssertEqual(snapshot.phase, .recording, "New session must keep recording past the old error timer")
+        XCTAssertEqual(snapshot.phase, .recording)
+        XCTAssertEqual(snapshot.partialText, "")
+        harness.audio.emitFrame()
         await harness.coordinator.stop()
         let records = try await harness.history.recent(limit: 10)
         XCTAssertEqual(records.first?.text, "second session text")
@@ -455,15 +469,16 @@ final class DictationCoordinatorTests: XCTestCase {
         harness.audio.emitFrame()
         await harness.coordinator.stop()
 
-        XCTAssertFalse(
+        XCTAssertTrue(
             harness.recorder.snapshots.contains { $0.phase == .failed },
-            "A send failure with a retained partial must not fail the session"
+            "An unrecovered partial must be visibly incomplete"
         )
-        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
         let finalSnapshot = await harness.coordinator.snapshot()
         XCTAssertEqual(finalSnapshot.phase, .idle, "A completed session must reset back to idle")
         let records = try await harness.history.recent(limit: 5)
         XCTAssertEqual(records.first?.text, "hello world")
+        XCTAssertEqual(records.first?.completion, "partial")
     }
 
     // P1-2: for a realtime-only provider (no batch endpoint) an empty realtime
@@ -517,7 +532,7 @@ final class DictationCoordinatorTests: XCTestCase {
         let failure = silentHarness.recorder.snapshots.first { $0.phase == .failed }
         XCTAssertEqual(
             failure?.errorMessage,
-            DictationSessionError.noSpeech.localizedDescription,
+            AppLocalization.error(DictationSessionError.noSpeech, language: settings.uiLanguage),
             "A capture with no detected speech must still fail with noSpeech"
         )
         let silentLocalCalls = await silentLocalRuntime.transcribeCallCount
@@ -581,12 +596,12 @@ final class DictationCoordinatorTests: XCTestCase {
         let failure = strandedHarness.recorder.snapshots.first { $0.phase == .failed }
         XCTAssertEqual(
             failure?.errorMessage,
-            BailianRealtimeError.connectionLost("socket closed during finalize").localizedDescription,
+            AppLocalization.error(BailianRealtimeError.connectionLost("socket closed during finalize"), language: settings.uiLanguage),
             "Without a fallback the original realtime error must surface"
         )
         XCTAssertNotEqual(
             failure?.errorMessage,
-            DictationSessionError.noSpeech.localizedDescription,
+            AppLocalization.error(DictationSessionError.noSpeech, language: settings.uiLanguage),
             "Speech was detected, so noSpeech would blame the user for the provider's failure"
         )
         let strandedLocalCalls = await strandedRuntime.transcribeCallCount
@@ -798,13 +813,10 @@ final class DictationCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(partialSeen, "The partial must land before we wedge the drain")
 
-        // Wedge the provider event consumer: the next event's handle() parks
-        // on a 30 s Task.sleep before touching state, so providerEventTask
-        // never completes on its own. `.speechStarted` is applied as a
-        // no-op by handle(), so even if the wedged event resumes after we
-        // cancel the task, it cannot overwrite partialText.
+        // Cancelled delayed content must not overwrite the last settled
+        // partial when the watchdog resumes finalization.
         await harness.coordinator.setTestEventHandleDelay { _ in .seconds(30) }
-        await provider.emit(.speechStarted)
+        await provider.emit(.partial(stable: "", active: "delayed stale text"))
 
         let stopFinished = XCTestExpectation(description: "stop() completes within the drain watchdog")
         let coordinator = harness.coordinator
@@ -819,9 +831,9 @@ final class DictationCoordinatorTests: XCTestCase {
         // expectation trips instead of hanging the whole run.
         await fulfillment(of: [stopFinished], timeout: 8)
 
-        XCTAssertTrue(
+        XCTAssertFalse(
             harness.recorder.snapshots.contains { $0.phase == .completed },
-            "The retained partial must reach the completed phase once the watchdog fires"
+            "A drain timeout must not silently promote retained partial text to a complete result"
         )
         let records = try await harness.history.recent(limit: 5)
         XCTAssertEqual(
@@ -829,6 +841,7 @@ final class DictationCoordinatorTests: XCTestCase {
             "hello world",
             "The retained partial must be saved to history after the drain watchdog fires"
         )
+        XCTAssertEqual(records.first?.completion, "partial")
     }
 
     // P2-10: the sensitive-app gate used to be applied to insertion only.
@@ -864,22 +877,27 @@ final class DictationCoordinatorTests: XCTestCase {
         settings.sensitiveAppBlockInsertion = false
         settings.allowSensitiveAppCloudReasoning = false
         settings.useReasoningModel = true
+        let protectedProvider = ScriptedRealtimeProvider(connect: .succeed, finishText: "secret")
         let leaky = try await makeHarness(
-            provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "secret"),
+            provider: protectedProvider,
             capturedTarget: sensitiveTarget,
             logging: true,
             reasoningSession: makeStubbedReasoningSession()
         )
         await leaky.coordinator.start(settings: settings)
         let leakyRecording = await leaky.coordinator.snapshot()
-        XCTAssertEqual(leakyRecording.phase, .recording)
+        XCTAssertEqual(leakyRecording.phase, .idle)
         leaky.audio.emitFrame(rms: 0.02)
         await leaky.coordinator.stop()
 
-        XCTAssertTrue(
+        XCTAssertFalse(
             leaky.recorder.snapshots.contains { $0.phase == .completed },
-            "Allowing insertion must still complete the session; only the sinks are gated"
+            "A protected target must be rejected before recording or cloud connection"
         )
+        XCTAssertTrue(leaky.recorder.snapshots.contains { $0.phase == .failed })
+        XCTAssertEqual(leaky.audio.startCallCount, 0)
+        let protectedConnections = await protectedProvider.connectCallCount
+        XCTAssertEqual(protectedConnections, 0)
         let leakyRows = try await leaky.history.recent(limit: 10)
         XCTAssertTrue(
             leakyRows.isEmpty,
@@ -892,10 +910,7 @@ final class DictationCoordinatorTests: XCTestCase {
         )
         let leakyLog = try logContents(leaky.logDirectory)
         XCTAssertFalse(leakyLog.contains("secret"), "The debug log must not carry a sensitive transcript")
-        XCTAssertTrue(
-            leakyLog.contains("sensitiveApp"),
-            "The log sink must record that the gate closed, so the skip is auditable"
-        )
+        XCTAssertTrue(leakyLog.contains("Dictation session failed"))
 
         // The pre-existing insertion gate is unchanged: with the block policy on
         // the session fails with blockedSensitiveApplication and saves nothing.
@@ -913,7 +928,7 @@ final class DictationCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(
             blocking.recorder.snapshots.first { $0.phase == .failed }?.errorMessage,
-            TextInsertionError.blockedSensitiveApplication("1Password").localizedDescription
+            AppLocalization.error(TextInsertionError.blockedSensitiveApplication("1Password"), language: settings.uiLanguage)
         )
         let blockedRows = try await blocking.history.recent(limit: 10)
         XCTAssertTrue(blockedRows.isEmpty)
@@ -1374,6 +1389,237 @@ final class DictationCoordinatorTests: XCTestCase {
         let logDirectory: URL
     }
 
+    func testSlowSenderReceivesEveryPCMByteDespiteCoalescedNotifications() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "all audio retained")
+        await provider.setSendDelay(.milliseconds(2))
+        let harness = try await makeHarness(provider: provider)
+        await harness.coordinator.start(settings: makeSettings())
+        var expected = Data()
+        // Four seconds arrive without yielding; the old 50-frame notification
+        // buffer dropped most of this even though the microphone delivered it.
+        for index in 0..<200 {
+            let frame = Data(repeating: UInt8(index), count: 640)
+            expected.append(frame)
+            harness.audio.emitFrame(frame)
+        }
+        await harness.coordinator.stop()
+        let sent = await provider.sentPCM
+        XCTAssertEqual(sent, expected)
+        let records = try await harness.history.recent()
+        XCTAssertEqual(records.first?.completion, "complete")
+    }
+
+    func testPartialFinalizeRecoversUsingTheEntireRetainedRecording() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed)
+        await provider.setFinishError(.connectionLost("missing final acknowledgement"))
+        let runtime = StubLocalRuntime(text: "complete recovered sentence")
+        let harness = try await makeHarness(provider: provider, localRuntime: runtime)
+        var settings = makeSettings()
+        settings.allowLocalFallback = true
+        await harness.coordinator.start(settings: settings)
+        var expected = Data()
+        for index in 0..<80 {
+            let frame = Data(repeating: UInt8(index), count: 640)
+            expected.append(frame)
+            harness.audio.emitFrame(frame)
+        }
+        await provider.emit(.partial(stable: "", active: "incomplete prefix"))
+        for _ in 0..<200 {
+            if await harness.coordinator.snapshot().partialText == "incomplete prefix" { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await harness.coordinator.stop()
+        let received = await runtime.lastPCM
+        XCTAssertEqual(received, expected)
+        let records = try await harness.history.recent()
+        XCTAssertEqual(records.first?.text, "complete recovered sentence")
+        XCTAssertEqual(records.first?.completion, "complete")
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+    }
+
+    func testDisabledHistoryProducesNoPersistenceOrLearningCallback() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "private local result")
+        let harness = try await makeHarness(provider: provider)
+        var settings = makeSettings()
+        settings.historyEnabled = false
+        settings.correctionLearningEnabled = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
+        await harness.coordinator.stop()
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+        let rows = try await harness.history.recent()
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
+    }
+
+    func testCompleteResultIsSavedBeforeAnInsertionFailure() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "recoverable output")
+        let target = TextInsertionTarget(processIdentifier: ProcessInfo.processInfo.processIdentifier,
+                                         bundleIdentifier: "com.example.fixture", applicationName: "Fixture")
+        let harness = try await makeHarness(provider: provider, capturedTarget: target)
+        let history = harness.history
+        harness.insertion.insertOverride = { text, _, _ in
+            let persisted = try await history.recent()
+            XCTAssertEqual(persisted.first?.text, text, "History must commit before an uncertain editor write")
+            throw TextInsertionError.insertionUncertain
+        }
+        var settings = makeSettings()
+        settings.automaticallyPasteTranscription = true
+        settings.correctionLearningEnabled = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        let rows = try await harness.history.recent()
+        XCTAssertEqual(rows.first?.text, "recoverable output")
+        XCTAssertEqual(rows.first?.completion, "complete")
+        XCTAssertTrue(harness.recorder.savedRecords.isEmpty, "Unconfirmed insertion must not begin automatic capture")
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+    }
+
+    func testDeviceInterruptionRetainsPartialAndDoesNotInsert() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "before microphone disconnected")
+        let target = TextInsertionTarget(processIdentifier: ProcessInfo.processInfo.processIdentifier,
+                                         bundleIdentifier: "com.example.fixture", applicationName: "Fixture")
+        let harness = try await makeHarness(provider: provider, capturedTarget: target)
+        let probe = InsertionProbe()
+        harness.insertion.insertOverride = { text, _, _ in probe.record(text) }
+        var settings = makeSettings()
+        settings.automaticallyPasteTranscription = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
+        harness.audio.interrupt()
+        for _ in 0..<500 {
+            if harness.recorder.snapshots.contains(where: { $0.phase == .failed }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(probe.insertedText)
+        let records = try await harness.history.recent()
+        XCTAssertEqual(records.first?.text, "before microphone disconnected")
+        XCTAssertEqual(records.first?.completion, "partial")
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+        await harness.coordinator.shutdown()
+    }
+
+    func testLateFinalizeAfterCancellationCannotClearTheNextSession() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "new session output")
+        let harness = try await makeHarness(provider: provider)
+        await harness.coordinator.start(settings: makeSettings())
+        await provider.blockFinish()
+        let oldStop = Task { await harness.coordinator.stop() }
+        for _ in 0..<200 {
+            if await provider.finishCallCount > 0 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await harness.coordinator.cancel()
+        await harness.coordinator.start(settings: makeSettings())
+        let newSession = await harness.coordinator.snapshot().sessionID
+        await provider.releaseFinish()
+        await oldStop.value
+        await provider.emit(.final("stale old result"), connection: 0)
+        let current = await harness.coordinator.snapshot()
+        XCTAssertEqual(current.phase, .recording)
+        XCTAssertEqual(current.sessionID, newSession)
+        XCTAssertEqual(current.partialText, "")
+        let beforeNewStop = try await harness.history.recent()
+        XCTAssertTrue(beforeNewStop.isEmpty)
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        let records = try await harness.history.recent()
+        XCTAssertEqual(records.map(\.text), ["new session output"])
+    }
+
+    func testCancelDuringInsertionUnwindsAndDoesNotAffectNextSession() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "saved before insertion")
+        let target = TextInsertionTarget(processIdentifier: ProcessInfo.processInfo.processIdentifier,
+                                         bundleIdentifier: "com.example.fixture", applicationName: "Fixture")
+        let harness = try await makeHarness(provider: provider, capturedTarget: target)
+        let probe = InsertionProbe()
+        harness.insertion.insertOverride = { text, _, _ in
+            await probe.waitForRelease()
+            try Task.checkCancellation()
+            probe.record(text)
+        }
+        var settings = makeSettings()
+        settings.automaticallyPasteTranscription = true
+        settings.correctionLearningEnabled = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame()
+        let unwound = expectation(description: "Cancelled insertion task unwinds")
+        let oldStop = Task {
+            await harness.coordinator.stop()
+            unwound.fulfill()
+        }
+        for _ in 0..<200 where !probe.isWaiting {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(probe.isWaiting)
+        await harness.coordinator.cancel()
+        await fulfillment(of: [unwound], timeout: 1)
+        await harness.coordinator.start(settings: makeSettings())
+        let nextID = await harness.coordinator.snapshot().sessionID
+        probe.release()
+        await oldStop.value
+        try await Task.sleep(for: .milliseconds(30))
+        let current = await harness.coordinator.snapshot()
+        XCTAssertEqual(current.phase, .recording)
+        XCTAssertEqual(current.sessionID, nextID)
+        XCTAssertNil(probe.insertedText)
+        XCTAssertTrue(harness.recorder.savedRecords.isEmpty, "Cancelled insertion cannot begin correction capture")
+        await harness.coordinator.cancel()
+    }
+
+    func testStopDeadlineRetainsRecognizedTextWithoutInsertionOrDuplicates() async throws {
+        for historyEnabled in [true, false] {
+            ReasoningStubURLProtocol.reset()
+            ReasoningStubURLProtocol.handler = { _ in
+                Thread.sleep(forTimeInterval: 0.7)
+                return (200, Self.sseChatBody("late polished output"))
+            }
+            let target = TextInsertionTarget(processIdentifier: ProcessInfo.processInfo.processIdentifier,
+                                             bundleIdentifier: "com.example.fixture", applicationName: "Fixture")
+            let harness = try await makeHarness(
+                provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "recognized before deadline"),
+                capturedTarget: target, reasoningSession: makeStubbedReasoningSession()
+            )
+            let probe = InsertionProbe()
+            harness.insertion.insertOverride = { text, _, _ in probe.record(text) }
+            var settings = makeSettings()
+            settings.historyEnabled = historyEnabled
+            settings.correctionLearningEnabled = true
+            settings.automaticallyPasteTranscription = true
+            settings.useReasoningModel = true
+            settings.reasoningProvider = "openai"
+            await harness.coordinator.setTestStopTimeout(.milliseconds(100))
+            await harness.coordinator.start(settings: settings)
+            harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
+            await harness.coordinator.stop()
+            for _ in 0..<300 {
+                if await harness.coordinator.snapshot().phase == .idle { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .processing })
+            XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .failed })
+            let snapshot = await harness.coordinator.snapshot()
+            XCTAssertEqual(snapshot.phase, .idle)
+            XCTAssertNil(probe.insertedText)
+            XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
+            let records = try await harness.history.recent()
+            XCTAssertEqual(records.count, historyEnabled ? 1 : 0)
+            if historyEnabled {
+                XCTAssertEqual(records.first?.text, "recognized before deadline")
+                XCTAssertEqual(records.first?.completion, "partial")
+            }
+            // An uncooperative transport can complete after cancellation. It
+            // must not insert, add a second row, or turn the failure into success.
+            try await Task.sleep(for: .milliseconds(750))
+            let afterLateResponse = try await harness.history.recent()
+            XCTAssertEqual(afterLateResponse, records)
+            XCTAssertNil(probe.insertedText)
+            XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+        }
+        ReasoningStubURLProtocol.reset()
+    }
+
     private func makeSettings(provider: String = "volcengine") -> AppSettings {
         var settings = AppSettings()
         // Volcengine is realtime-only, so provider failures fail the session
@@ -1441,6 +1687,7 @@ final class DictationCoordinatorTests: XCTestCase {
             localRuntime: localRuntime,
             reasoningService: ReasoningService(keychain: keychain, session: reasoningSession),
             realtimeProviderOverride: provider,
+            onTranscriptionSaved: { record, _, _ in recorder.recordSaved(record) },
             onSnapshot: { recorder.append($0) }
         )
         return Harness(
@@ -1493,8 +1740,10 @@ final class DictationCoordinatorTests: XCTestCase {
 @MainActor
 private final class SnapshotRecorder {
     private(set) var snapshots: [DictationSnapshot] = []
+    private(set) var savedRecords: [TranscriptionRecord] = []
 
     func append(_ snapshot: DictationSnapshot) { snapshots.append(snapshot) }
+    func recordSaved(_ record: TranscriptionRecord) { savedRecords.append(record) }
 }
 
 // P2-5: records the text delivered to the stubbed insertion path so the
@@ -1503,13 +1752,22 @@ private final class SnapshotRecorder {
 @MainActor
 private final class InsertionProbe {
     private(set) var insertedText: String?
+    private var waiter: CheckedContinuation<Void, Never>?
+    var isWaiting: Bool { waiter != nil }
 
     func record(_ text: String) { insertedText = text }
+    func waitForRelease() async { await withCheckedContinuation { waiter = $0 } }
+    func release() {
+        waiter?.resume()
+        waiter = nil
+    }
 }
 
 @MainActor
 private final class StubAudioCapture: AudioCaptureService {
     private var frameSink: (@Sendable (Data, Double) -> Void)?
+    private var interruptionSink: (@Sendable () -> Void)?
+    private(set) var startCallCount = 0
     var holdStart = false
     private var startContinuation: CheckedContinuation<Void, Error>?
     var isHoldingStart: Bool { startContinuation != nil }
@@ -1529,11 +1787,14 @@ private final class StubAudioCapture: AudioCaptureService {
         // are accepted (signature parity with the A1/A3 production API) but
         // never fired, because no real device exists in unit tests.
         frameSink = onFrame
+        interruptionSink = onSessionInterrupted
+        startCallCount += 1
         if holdStart { try await withCheckedThrowingContinuation { startContinuation = $0 } }
     }
 
     override func stop() async {
         frameSink = nil
+        interruptionSink = nil
         let pending = startContinuation
         startContinuation = nil
         pending?.resume(throwing: CancellationError())
@@ -1543,6 +1804,9 @@ private final class StubAudioCapture: AudioCaptureService {
     func emitFrame(byteCount: Int = 640, rms: Double = 0.02) {
         frameSink?(Data(repeating: 0, count: byteCount), rms)
     }
+
+    func emitFrame(_ data: Data, rms: Double = 0.03) { frameSink?(data, rms) }
+    func interrupt() { interruptionSink?() }
 
     func resumeStart() {
         let pending = startContinuation
@@ -1560,6 +1824,8 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
     private var connectBehavior: ConnectBehavior
     private let finishText: String
     private var onEvent: (@Sendable (RealtimeTranscriptionEvent) -> Void)?
+    private var connections: [@Sendable (RealtimeTranscriptionEvent) -> Void] = []
+    private var sendDelay: Duration?
     // A2: simulates a socket that dies mid-stream so send() throws; defaults
     // off so existing scenarios are unaffected.
     private var shouldFailSend = false
@@ -1568,6 +1834,8 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
     private var finishError: BailianRealtimeError?
     private(set) var sentFrameCount = 0
     private(set) var sentByteCount = 0
+    private(set) var sentPCM = Data()
+    private(set) var connectCallCount = 0
     private(set) var cancelCount = 0
     private(set) var finishCallCount = 0
     // Captured at the moment finish() is entered: proves whether every queued
@@ -1589,6 +1857,8 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
         shouldFailSend = value
     }
 
+    func setSendDelay(_ delay: Duration) { sendDelay = delay }
+
     func setFinishError(_ error: BailianRealtimeError) {
         finishError = error
     }
@@ -1605,26 +1875,28 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
         finishGate = nil
     }
 
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws {}
-
     func connect(
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void
     ) async throws {
+        connectCallCount += 1
         switch connectBehavior {
         case .succeed:
             self.onEvent = onEvent
+            connections.append(onEvent)
         case .fail(let message):
             throw BailianRealtimeError.protocolError(message)
         }
     }
 
     func send(pcm16: Data) async throws {
+        if let sendDelay { try await Task.sleep(for: sendDelay) }
         if shouldFailSend {
             throw BailianRealtimeError.connectionLost("socket closed mid-stream")
         }
         sentFrameCount += 1
         sentByteCount += pcm16.count
+        sentPCM.append(pcm16)
     }
 
     func finish() async throws -> String {
@@ -1648,6 +1920,10 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
     func emit(_ event: RealtimeTranscriptionEvent) {
         onEvent?(event)
     }
+
+    func emit(_ event: RealtimeTranscriptionEvent, connection: Int) {
+        connections[connection](event)
+    }
 }
 
 // P1-2: the local transcription edge is an out-of-process whisper server in
@@ -1658,6 +1934,7 @@ private actor StubLocalRuntime: LocalTranscriptionRuntime {
     private let installedStatus: LocalModelStatus
     private(set) var transcribeCallCount = 0
     private(set) var lastSettings: AppSettings?
+    private(set) var lastPCM = Data()
 
     init(text: String, runtimeAvailable: Bool = true, modelAvailable: Bool = true) {
         self.text = text
@@ -1675,6 +1952,7 @@ private actor StubLocalRuntime: LocalTranscriptionRuntime {
     func transcribe(pcm16: Data, settings: AppSettings, prompt: String?) -> String {
         transcribeCallCount += 1
         lastSettings = settings
+        lastPCM = pcm16
         return text
     }
 

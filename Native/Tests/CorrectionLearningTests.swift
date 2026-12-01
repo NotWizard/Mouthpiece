@@ -91,7 +91,10 @@ final class CorrectionLearningTests: XCTestCase {
         XCTAssertTrue(pending.isEmpty)
         try await repository.delete(id: record.id)
         first.revision = UUID()
-        try await repository.saveCorrectionSample(first)
+        do {
+            try await repository.saveCorrectionSample(first)
+            XCTFail("A deleted history row must report that the correction was not saved")
+        } catch CorrectionLearningError.historyMissing { }
         let remaining = try await repository.correctionSamples(pendingOnly: false)
         XCTAssertTrue(remaining.isEmpty)
         let terms = try await repository.learnedTerms()
@@ -203,8 +206,10 @@ final class CorrectionLearningTests: XCTestCase {
         let controller = CorrectionLearningController()
         controller.settings.correctionLearningEnabled = true
         let entered = expectation(description: "Request started")
-        try await controller.configure(history: repository) { _, _, _ in
-            entered.fulfill()
+        let invocations = ExtractionRecorder()
+        try await controller.configure(history: repository) { samples, _, _ in
+            _ = try await invocations.extract(samples)
+            if await invocations.calls.count == 1 { entered.fulfill() }
             try? await Task.sleep(for: .milliseconds(300))
             return [LearnedTerm(term: "Mouthpiece", category: "product", evidence: [])]
         }
@@ -217,6 +222,16 @@ final class CorrectionLearningTests: XCTestCase {
         XCTAssertTrue(pending.isEmpty)
         XCTAssertTrue(terms.isEmpty)
         XCTAssertFalse(controller.isAnalyzing)
+        // Clearing is a usable reset, not a permanent stop until relaunch.
+        try await controller.recordCorrection(record, corrected: "打开 Mouthpiece 的设置")
+        await controller.waitForAnalysis()
+        controller.analyze(manual: true)
+        await controller.waitForAnalysis()
+        let nextBatch = try await repository.correctionSamples()
+        XCTAssertTrue(nextBatch.isEmpty)
+        XCTAssertNotNil(controller.lastAnalysis)
+        let requests = await invocations.calls
+        XCTAssertEqual(requests, [1, 1])
         await controller.shutdown()
     }
 }

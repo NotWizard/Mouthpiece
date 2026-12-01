@@ -5,6 +5,28 @@ import XCTest
 
 final class PersistenceTests: XCTestCase {
     @MainActor
+    func testNestedCollectionCorruptionPreservesValidPreferences() throws {
+        let suite = "MouthpieceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var stored = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(AppSettings())) as? [String: Any])
+        stored["dictationKey"] = "LeftCommand"
+        stored["terminologyProfile"] = [
+            "preferredTerms": ["Mouthpiece", 42, "Qwen"],
+            "avoidedTerms": [false, "bad"],
+            "replacementRules": ["wrong": "right", "broken": 7],
+        ] as [String: Any]
+        stored["correctionExcludedApplications"] = ["com.example.private", false]
+        defaults.set(try JSONSerialization.data(withJSONObject: stored), forKey: "native.settings.v1")
+        let repository = SettingsRepository(defaults: defaults)
+        XCTAssertFalse(repository.loadFailed)
+        XCTAssertEqual(repository.load().dictationKey, "LeftCommand")
+        XCTAssertEqual(repository.load().terminologyProfile.preferredTerms, ["Mouthpiece", "Qwen"])
+        XCTAssertEqual(repository.load().terminologyProfile.replacementRules, ["wrong": "right"])
+        XCTAssertEqual(repository.load().correctionExcludedApplications, ["com.example.private"])
+    }
+
+    @MainActor
     func testCorruptSettingsSurfaceLoadFailureAndKeepTheBlob() throws {
         let suite = "MouthpieceTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -145,7 +167,7 @@ final class PersistenceTests: XCTestCase {
         let loaded = repository.load()
         XCTAssertEqual(loaded.dictationKey, "RightCommand")
         XCTAssertEqual(loaded.translationHotkeySuffix, TranslationHotkey.defaultSuffix)
-        XCTAssertEqual(loaded.cloudTranscriptionBaseURL, "https://api.openai.com/v1")
+        XCTAssertEqual(loaded.cloudTranscriptionBaseURL, "not a url")
         XCTAssertEqual(loaded.cloudTranscriptionModel, BailianASRModel.funASR.rawValue)
         XCTAssertEqual(loaded.bailianTranscriptionModel, BailianASRModel.funASR.rawValue)
         XCTAssertTrue(loaded.pauseOtherMediaDuringDictation)
@@ -259,14 +281,19 @@ final class PersistenceTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let repository = SettingsRepository(defaults: defaults)
         var settings = AppSettings()
+        settings.cloudTranscriptionProvider = "custom"
+        settings.reasoningProvider = "custom"
         settings.cloudTranscriptionBaseURL = "http://api.example.com/v1"
         settings.reasoningBaseURL = "http://api.example.com/v1"
 
-        try repository.save(settings)
+        let previous = repository.load()
+        XCTAssertThrowsError(try repository.save(settings))
+        XCTAssertEqual(repository.load(), previous, "A rejected endpoint must not change the cache or pending save")
 
-        let loaded = repository.load()
-        XCTAssertEqual(loaded.cloudTranscriptionBaseURL, "https://api.openai.com/v1")
-        XCTAssertEqual(loaded.reasoningBaseURL, "https://api.openai.com/v1")
+        defaults.set(try JSONEncoder().encode(settings), forKey: "native.settings.v1")
+        let loaded = SettingsRepository(defaults: defaults).load()
+        XCTAssertEqual(loaded.cloudTranscriptionBaseURL, "http://api.example.com/v1")
+        XCTAssertEqual(loaded.reasoningBaseURL, "http://api.example.com/v1")
     }
 
     @MainActor
@@ -276,6 +303,8 @@ final class PersistenceTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let repository = SettingsRepository(defaults: defaults)
         var settings = AppSettings()
+        settings.cloudTranscriptionProvider = "custom"
+        settings.reasoningProvider = "custom"
         settings.cloudTranscriptionBaseURL = "http://127.0.0.1:8080/v1/"
         settings.reasoningBaseURL = "http://localhost:11434/v1/"
 

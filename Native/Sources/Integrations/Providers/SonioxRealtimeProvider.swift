@@ -16,9 +16,7 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
     private var pendingAudio = RealtimePendingAudioBuffer()
     private var generation = 0
 
-    init(session: URLSession = .shared) { self.session = session }
-
-    func warmup(configuration: RealtimeTranscriptionConfiguration) async throws {}
+    init(session: URLSession = ProviderHTTP.session) { self.session = session }
 
     func connect(
         configuration: RealtimeTranscriptionConfiguration,
@@ -101,12 +99,7 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
     }
 
     static func normalizedContextTerms(_ terms: [String]) -> [String] {
-        var seen = Set<String>()
-        return terms.compactMap { term in
-            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { return nil }
-            return trimmed
-        }
+        ProviderCatalog.terms(terms, maximumCount: 500, maximumBytes: 7_000)
     }
 
     func send(pcm16: Data) async throws {
@@ -124,11 +117,13 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
             await cancel()
             throw RealtimePendingAudioError.leadingAudioDropped
         }
-        guard let socket else { return liveText }
+        guard let socket else { throw RealtimeIncompleteError(partialText: liveText, reason: "Connection closed before finalization") }
         let generation = self.generation
         try await sendJSON(["type": "finalize"], socket: socket)
         try ensureCurrent(socket: socket, generation: generation)
-        try await socket.send(.data(Data()))
+        // Soniox ends input only on an empty TEXT frame; empty binary is
+        // an audio chunk and never confirms that all audio was processed.
+        try await socket.send(.string(""))
         try ensureCurrent(socket: socket, generation: generation)
         // Audit P2-4: shared finalize budget — falls through to best-partial
         // when the `<fin>` endpoint marker never arrives (P1-13 filtering
@@ -136,12 +131,13 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
         let finalizedInTime = try await RealtimeSocketSession.waitForCondition(
             timeout: .seconds(RealtimeSocketSession.defaultFinalizeTimeoutSeconds),
             isSatisfied: { finalized },
-            terminalError: { nil },
+            terminalError: { connectionError },
             onTick: { try ensureCurrent(socket: socket, generation: generation) }
         )
-        if !finalizedInTime { RealtimeSocketSession.logFinalizeTimeout(provider: "Soniox") }
         let result = liveText
+        let error = connectionError
         await cancel()
+        guard finalizedInTime, error == nil else { throw RealtimeIncompleteError(partialText: result, reason: error ?? "Soniox finalization timed out") }
         return result
     }
 
@@ -171,18 +167,20 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
                 @unknown default: continue
                 }
                 guard let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                if let error = payload["error"] {
-                    if connectionError == nil { connectionError = String(describing: error) }
-                    eventHandler?(.error(String(describing: error)))
+                if payload["error_message"] != nil || payload["error"] != nil || payload["error_code"] != nil {
+                    let message = ProviderErrorSanitizer.message(from: data, statusCode: payload["error_code"] as? Int ?? 400)
+                    if connectionError == nil { connectionError = message }
+                    eventHandler?(.error(message))
                     continue
                 }
+                if payload["finished"] as? Bool == true { finalized = true }
                 guard let rawTokens = payload["tokens"] as? [[String: Any]] else { continue }
                 // Audit P1-13: route all control-token filtering through the
                 // pure decoder so `<end>` (emitted by Soniox alongside `<fin>`
                 // when endpoint detection is enabled) cannot leak into the
                 // transcript through any single missed string compare.
                 let frame = SonioxMessageDecoder.decode(rawTokens: rawTokens)
-                if frame.hasEndpointToken { finalized = true }
+                // <fin>/<end> complete an utterance, not the whole stream.
                 for token in frame.stableTokens where stableKeys.insert(token.signature).inserted {
                     stableTokens.append(token)
                 }

@@ -26,11 +26,6 @@ actor DictationCoordinator {
     private let insertion: TextInsertionService
     private let capsule: CapsuleController
     private let batchClient: BatchTranscriptionClient
-    private let bailianProvider: BailianRealtimeProvider
-    private let deepgramProvider: DeepgramRealtimeProvider
-    private let sonioxProvider: SonioxRealtimeProvider
-    private let assemblyAIProvider: AssemblyAIRealtimeProvider
-    private let volcengineProvider: VolcengineRealtimeProvider
     private let localRuntime: any LocalTranscriptionRuntime
     private let reasoning: ReasoningService
     private let mediaPlayback = MediaPlaybackController()
@@ -38,11 +33,15 @@ actor DictationCoordinator {
     // unit tests; nil (the default) keeps the production provider wiring.
     private let realtimeProviderOverride: (any RealtimeTranscriptionProvider)?
     private let onSnapshot: @MainActor @Sendable (DictationSnapshot) -> Void
+    private let onFailure: (@MainActor @Sendable (Error) -> Void)?
     private let onTranscriptionSaved: (@MainActor @Sendable (TranscriptionRecord, TextInsertionTarget?, CorrectionTextSnapshot?) -> Void)?
 
     private var machine = DictationStateMachine()
     private var target: TextInsertionTarget?
-    private var pcm = Data()
+    private var capture = RecordedAudioBuffer()
+    private var sentByteCount = 0
+    private var realtimeFailure: Error?
+    private var captureInterrupted = false
     private var provider: (any RealtimeTranscriptionProvider)?
     private var providerSessionID: UUID?
     private var audioStreamingStarted = false
@@ -55,7 +54,7 @@ actor DictationCoordinator {
     private var maximumDurationTask: Task<Void, Never>?
     private var preparingWatchdogTask: Task<Void, Never>?
     private var frameTask: Task<Void, Never>?
-    private var frameContinuation: AsyncStream<(Data, Double)>.Continuation?
+    private var frameContinuation: AsyncStream<Void>.Continuation?
     // P2-1: single-consumer AsyncStream drains provider events in emit
     // order. Pre-fix, one unstructured `Task { await handle(event) }` per
     // callback let a late `.partial` overwrite a `.final`. `testEventHandleDelay`
@@ -65,8 +64,15 @@ actor DictationCoordinator {
     private var providerEventContinuation: AsyncStream<RealtimeTranscriptionEvent>.Continuation?
     private var testEventHandleDelay: (@Sendable (RealtimeTranscriptionEvent) -> Duration?)?
     private var reasoningTask: Task<String, Error>?
+    private var transcriptionTask: Task<String, Error>?
+    private var insertionTask: Task<String, Error>?
+    private var stopWatchdogTask: Task<Void, Never>?
+    private var stopTimeout: Duration = .seconds(120)
+    private var recoverableText: String?
+    private var persistenceTask: Task<TranscriptionRecord, Error>?
     private var mediaPauseTask: Task<Void, Never>?
     private var cancellingSessionID: UUID?
+    private var tearingDown = false
 
     init(
         audio: AudioCaptureService,
@@ -76,14 +82,10 @@ actor DictationCoordinator {
         insertion: TextInsertionService,
         capsule: CapsuleController,
         batchClient: BatchTranscriptionClient = BatchTranscriptionClient(),
-        bailianProvider: BailianRealtimeProvider = BailianRealtimeProvider(),
-        deepgramProvider: DeepgramRealtimeProvider = DeepgramRealtimeProvider(),
-        sonioxProvider: SonioxRealtimeProvider = SonioxRealtimeProvider(),
-        assemblyAIProvider: AssemblyAIRealtimeProvider = AssemblyAIRealtimeProvider(),
-        volcengineProvider: VolcengineRealtimeProvider = VolcengineRealtimeProvider(),
         localRuntime: any LocalTranscriptionRuntime = LocalModelRuntime(),
         reasoningService: ReasoningService? = nil,
         realtimeProviderOverride: (any RealtimeTranscriptionProvider)? = nil,
+        onFailure: (@MainActor @Sendable (Error) -> Void)? = nil,
         onTranscriptionSaved: (@MainActor @Sendable (TranscriptionRecord, TextInsertionTarget?, CorrectionTextSnapshot?) -> Void)? = nil,
         onSnapshot: @escaping @MainActor @Sendable (DictationSnapshot) -> Void
     ) {
@@ -94,38 +96,18 @@ actor DictationCoordinator {
         self.insertion = insertion
         self.capsule = capsule
         self.batchClient = batchClient
-        self.bailianProvider = bailianProvider
-        self.deepgramProvider = deepgramProvider
-        self.sonioxProvider = sonioxProvider
-        self.assemblyAIProvider = assemblyAIProvider
-        self.volcengineProvider = volcengineProvider
         self.localRuntime = localRuntime
         self.reasoning = reasoningService ?? ReasoningService(keychain: keychain)
         self.realtimeProviderOverride = realtimeProviderOverride
         self.onSnapshot = onSnapshot
+        self.onFailure = onFailure
         self.onTranscriptionSaved = onTranscriptionSaved
     }
 
-    func warmup(settings: AppSettings) async {
-        guard settings.cloudTranscriptionProvider == "bailian",
-              let key = try? await keychain.read(.bailian),
-              !key.isEmpty else { return }
-        let configuration = realtimeConfiguration(settings: settings, apiKey: key)
-        do {
-            try await bailianProvider.warmup(configuration: configuration)
-            await logger.write(
-                .debug,
-                "Bailian realtime connection warmed",
-                metadata: bailianMetadata(configuration)
-            )
-        } catch {
-            var metadata = bailianMetadata(configuration)
-            metadata["error"] = error.localizedDescription
-            await logger.write(.warning, "Bailian warmup failed", metadata: metadata)
-        }
-    }
-
     func shutdown() async {
+        guard !tearingDown else { return }
+        tearingDown = true
+        defer { tearingDown = false }
         let endingSessionID = machine.snapshot.sessionID
         cancellingSessionID = endingSessionID
         defer { if cancellingSessionID == endingSessionID { cancellingSessionID = nil } }
@@ -140,32 +122,41 @@ actor DictationCoordinator {
         terminateProviderEventStream()
         reasoningTask?.cancel()
         reasoningTask = nil
-        await audio.stop()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        insertionTask?.cancel()
+        insertionTask = nil
+        stopWatchdogTask?.cancel()
+        stopWatchdogTask = nil
+        let endingProvider = provider
+        await stopAudioCapture()
         await resumePausedMedia()
-        await bailianProvider.cancel()
-        await deepgramProvider.cancel()
-        await sonioxProvider.cancel()
-        await assemblyAIProvider.cancel()
-        await volcengineProvider.cancel()
+        await endingProvider?.cancel()
         await localRuntime.stopAll()
         provider = nil
         providerSessionID = nil
         target = nil
         sensitivity = .inactive
-        pcm.removeAll(keepingCapacity: false)
+        capture.discard()
         machine.reset()
         await publish()
         await capsule.hide()
     }
 
     func start(settings: AppSettings) async {
-        guard !machine.snapshot.phase.isActive else { return }
+        guard machine.snapshot.sessionID == nil, cancellingSessionID == nil, !tearingDown else { return }
         let sessionID = UUID()
         do {
             try machine.begin(sessionID: sessionID, isTranslation: settings.translationEnabled)
             armPreparingWatchdog(for: sessionID)
             activeSettings = settings
+            try settings.validateEndpoints()
             audioStreamingStarted = false
+            sentByteCount = 0
+            realtimeFailure = nil
+            captureInterrupted = false
+            recoverableText = nil
+            persistenceTask = nil
             speechGate = SpeechActivityGate()
             if settings.pauseOtherMediaDuringDictation {
                 // The MediaRemote perl adapter can take seconds in the worst
@@ -184,9 +175,15 @@ actor DictationCoordinator {
                 }
             }
             await capsule.setLanguage(settings.uiLanguage)
-            pcm.removeAll(keepingCapacity: true)
-            target = await insertion.captureTarget()
+            guard isCurrent(sessionID, phase: .preparing) else { return }
+            capture = RecordedAudioBuffer()
+            let capturedTarget = await insertion.captureTarget()
+            guard isCurrent(sessionID, phase: .preparing) else { return }
+            target = capturedTarget
             sensitivity = SensitivityGate(target: target, settings: settings)
+            if sensitivity.isProtectedSession {
+                throw TextInsertionError.blockedSensitiveApplication(target?.applicationName ?? "")
+            }
             await capsule.setTarget(
                 processIdentifier: target?.processIdentifier,
                 applicationName: target?.applicationName
@@ -203,35 +200,45 @@ actor DictationCoordinator {
                 sessionID: sessionID
             )
             await Self.logPreparingStep("audioPermission.begin", logger: logger, sessionID: sessionID)
+            guard isCurrent(sessionID, phase: .preparing) else { return }
             guard await audio.requestPermission() else { throw AudioCaptureError.permissionDenied }
             await Self.logPreparingStep("audioPermission.end", logger: logger, sessionID: sessionID)
             guard isCurrent(sessionID, phase: .preparing) else { return }
             // One consumer task per session instead of one unstructured Task
             // per 20ms frame (50/s, ~90k per half-hour session). The stream
             // finishes when audio tear-down releases the onFrame closure.
-            let (frames, frameContinuation) = AsyncStream<(Data, Double)>.makeStream(
-                bufferingPolicy: .unbounded
+            let (frames, frameContinuation) = AsyncStream<Void>.makeStream(
+                bufferingPolicy: .bufferingNewest(1)
             )
             frameTask?.cancel()
             self.frameContinuation?.finish()
             self.frameContinuation = frameContinuation
             frameTask = Task { [weak self] in
-                for await (frame, rms) in frames {
-                    await self?.consume(frame: frame, rms: rms, sessionID: sessionID)
+                for await _ in frames {
+                    await self?.forwardRetainedAudio(sessionID: sessionID)
                 }
             }
+            let capture = capture
             await Self.logPreparingStep("audioStart.begin", logger: logger, sessionID: sessionID)
             try await audio.start(
                 selectedDeviceUID: settings.selectedMicrophoneUID,
-                onFrame: { frame, rms in frameContinuation.yield((frame, rms)) },
+                onFrame: { frame, rms in
+                    capture.append(frame, rms: rms)
+                    frameContinuation.yield(())
+                },
                 onLevel: nil,
                 onSessionInterrupted: { [weak self] in
                     Task { await self?.handleAudioSessionInterruption(sessionID: sessionID) }
                 },
                 onDiagnostics: { [weak self] droppedFrames in
+                    if droppedFrames > 0 { capture.markIncomplete() }
                     Task { await self?.reportDroppedFrames(droppedFrames, sessionID: sessionID) }
                 },
-                onCaptureEvent: { [logger] event, metadata in
+                onCaptureEvent: { [weak self, logger] event, metadata in
+                    if event == "Audio conversion failed", capture.count > 0 {
+                        capture.markIncomplete()
+                        Task { await self?.handleAudioSessionInterruption(sessionID: sessionID) }
+                    }
                     Task {
                         await logger.write(metadata["error"] == nil ? .debug : .warning,
                                            event, metadata: metadata, sessionID: sessionID)
@@ -240,7 +247,6 @@ actor DictationCoordinator {
             )
             await Self.logPreparingStep("audioStart.end", logger: logger, sessionID: sessionID)
             guard isCurrent(sessionID, phase: .preparing) else {
-                await audio.stop()
                 return
             }
 
@@ -281,7 +287,8 @@ actor DictationCoordinator {
                         await realtime.provider.cancel()
                         return
                     }
-                    try await replayStartupPCM(to: realtime.provider, sessionID: sessionID)
+                    audioStreamingStarted = true
+                    frameContinuation.yield(())
                 } catch {
                     await realtime.provider.cancel()
                     guard isCurrent(sessionID, phase: .preparing) else { return }
@@ -318,7 +325,7 @@ actor DictationCoordinator {
               machine.snapshot.phase == .recording || machine.snapshot.phase == .preparing else { return }
         // A fast double-toggle stops before any audio arrives; surfacing
         // noAudioFrames for 2.4s would punish the user for changing their mind.
-        if machine.snapshot.phase == .preparing, pcm.isEmpty {
+        if machine.snapshot.phase == .preparing, capture.count == 0 {
             await cancel()
             return
         }
@@ -328,8 +335,14 @@ actor DictationCoordinator {
             preparingWatchdogTask?.cancel()
             preparingWatchdogTask = nil
             try machine.transition(to: .stopping, sessionID: sessionID)
+            let timeout = stopTimeout
+            stopWatchdogTask = Task { [weak self] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                await self?.fail(DictationSessionError.finalizeTimedOut, sessionID: sessionID)
+            }
             await publish()
-            await audio.stop()
+            await stopAudioCapture()
+            guard isCurrent(sessionID, phase: .stopping) else { return }
             // audio.stop() drained the converter (emitRemainder included), so
             // every tail frame has been yielded by now. Finish the stream and
             // wait for the consumer to append/send them before snapshotting
@@ -349,17 +362,20 @@ actor DictationCoordinator {
             // available — losing an in-flight tail beats losing the whole
             // recording, which is what unbounded drains cost the user pre-fix.
             await runBoundedStopDrain(sessionID: sessionID)
+            guard isCurrent(sessionID, phase: .stopping) else { return }
             await resumePausedMedia()
             guard isCurrent(sessionID, phase: .stopping) else { return }
             try machine.transition(to: .finalizing, sessionID: sessionID)
             await publish()
 
-            let recordedPCM = speechGate.trimmed(pcm)
-            let capturedByteCount = pcm.count
+            captureInterrupted = captureInterrupted || capture.incomplete
+            let captured = capture.take()
+            speechGate = captured.gate
+            let recordedPCM = speechGate.trimmed(captured.pcm)
+            let capturedByteCount = captured.pcm.count
             // Free the raw capture buffer now (about 2 MB per recorded minute);
             // keeping it alive alongside the trimmed copy and the WAV payload
             // tripled peak memory on long sessions.
-            pcm.removeAll(keepingCapacity: false)
             await logger.write(
                 .debug,
                 "Audio capture completed",
@@ -380,7 +396,7 @@ actor DictationCoordinator {
             // Remember the error instead and let the same recovery ladder the
             // empty-transcript trigger uses decide; it resurfaces this error
             // when no fallback route exists.
-            var realtimeError: Error?
+            var realtimeError = realtimeFailure
             if let provider, providerSessionID == sessionID {
                 do {
                     let realtimeText = try await Self.finishWithTimeout(provider)
@@ -389,36 +405,58 @@ actor DictationCoordinator {
                 } catch {
                     guard isCurrent(sessionID, phase: .finalizing) else { return }
                     realtimeError = error
+                    if let incomplete = error as? RealtimeIncompleteError, !incomplete.partialText.isEmpty {
+                        rawText = incomplete.partialText
+                    }
                     let hasPartial = !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     await logger.write(
                         .warning,
                         hasPartial
-                            ? "Realtime finalize failed; using the latest partial transcript"
+                            ? "Realtime finalize failed; retaining the partial while recovering audio"
                             : "Realtime finalize failed; recovering from the retained audio",
                         metadata: ["error": error.localizedDescription],
                         sessionID: sessionID
                     )
                     guard isCurrent(sessionID, phase: .finalizing) else { return }
                 }
-                await provider.cancel()
                 self.provider = nil
                 providerSessionID = nil
+                await provider.cancel()
                 guard isCurrent(sessionID, phase: .finalizing) else { return }
             }
             guard isCurrent(sessionID, phase: .finalizing) else { return }
-            if rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                guard let recovered = try await recoverEmptyRealtimeTranscript(
+            if realtimeError != nil || rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                do {
+                    guard let recovered = try await recoverEmptyRealtimeTranscript(
                     pcm16: recordedPCM,
                     capturedByteCount: capturedByteCount,
                     realtimeError: realtimeError,
                     sessionID: sessionID
-                ) else { return }
-                rawText = recovered
+                    ) else { return }
+                    rawText = recovered
+                } catch {
+                    guard isCurrent(sessionID, phase: .finalizing), !(error is CancellationError) else { return }
+                    if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        _ = try await persistIfAllowed(text: rawText, rawText: rawText, completion: "partial")
+                        throw RealtimeIncompleteError(partialText: "", reason: "Recovery failed. Check the partial result in history before using it.")
+                    }
+                    throw error
+                }
             }
             guard isCurrent(sessionID, phase: .finalizing) else { return }
             let normalizedRawText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !normalizedRawText.isEmpty else {
                 throw DictationSessionError.noSpeech
+            }
+            recoverableText = normalizedRawText
+            if captureInterrupted {
+                _ = try await persistIfAllowed(text: normalizedRawText, rawText: normalizedRawText, completion: "partial")
+                throw AudioCaptureError.inputDeviceChanged
+            }
+            let processingTarget = await insertion.captureTarget()
+            guard isCurrent(sessionID, phase: .finalizing) else { return }
+            if SensitivityGate(target: processingTarget, settings: activeSettings).blocksCloudReasoning {
+                throw TextInsertionError.secureInputActive
             }
             let willProcess = ReasoningService.shouldCallModel(settings: activeSettings, target: target)
             if willProcess {
@@ -454,6 +492,12 @@ actor DictationCoordinator {
                 rawText: normalizedRawText, result: reasoningError == nil ? finalText : nil,
                 error: reasoningError, sessionID: sessionID
             )
+            guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID else { return }
+            let currentTarget = await insertion.captureTarget()
+            guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID else { return }
+            if SensitivityGate(target: currentTarget, settings: activeSettings).isProtectedSession {
+                throw TextInsertionError.secureInputActive
+            }
 
             // insert() only guards the auto-paste branch; without this the
             // transcript still lands in the clipboard while a password manager
@@ -462,6 +506,11 @@ actor DictationCoordinator {
             if sensitivity.blocksInsertion, let target {
                 throw TextInsertionError.blockedSensitiveApplication(target.applicationName)
             }
+
+            // A complete recognition survives an unavailable or uncertain editor.
+            // Learning starts only after a successful output, below.
+            let savedRecord = try await persistIfAllowed(text: finalText, rawText: normalizedRawText)
+            guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID else { return }
 
             let completionPhase: DictationPhase
             var correctionBefore: CorrectionTextSnapshot?
@@ -473,7 +522,18 @@ actor DictationCoordinator {
                     correctionBefore = await TextInsertionService.correctionSnapshot(for: target)
                     guard isCurrent(sessionID, phase: .inserting) else { return }
                 }
-                try await insertOrReportSecureInputBlock(finalText, into: target, sessionID: sessionID)
+                guard isCurrent(sessionID, phase: .inserting) else { return }
+                let insertion = insertion
+                let settings = activeSettings
+                let operation = Task {
+                    try await insertion.insert(finalText, into: target, settings: settings)
+                    return ""
+                }
+                let bounded = Task { try await Self.reasoningWithTimeout(operation, timeout: .seconds(6)) }
+                insertionTask = bounded
+                _ = try await bounded.value
+                guard isCurrent(sessionID, phase: .inserting) else { return }
+                insertionTask = nil
                 completionPhase = .inserting
             } else {
                 // F1: after reasoning the session is in .processing, not
@@ -491,7 +551,11 @@ actor DictationCoordinator {
             // allowed insertion into a password manager still got the password
             // written to the history database in clear text. The clipboard stays
             // tied to the insertion policy the user opted into above.
-            try await persistIfAllowed(text: finalText, rawText: normalizedRawText, correctionBefore: correctionBefore)
+            if let savedRecord, activeSettings.correctionLearningEnabled, !activeSettings.translationEnabled {
+                await onTranscriptionSaved?(
+                    savedRecord, activeSettings.automaticallyPasteTranscription ? target : nil, correctionBefore
+                )
+            }
             guard isCurrent(sessionID, phase: completionPhase) else { return }
             try machine.transition(to: .completed, sessionID: sessionID)
             await logger.write(.info, "Dictation session completed", sessionID: sessionID)
@@ -503,35 +567,20 @@ actor DictationCoordinator {
         }
     }
 
-    // Secure Input (password fields, `sudo`) makes the window server drop the
-    // synthetic Cmd+V; insert() detects it and leaves the transcript on the
-    // clipboard instead. Swallow that one error so the session still completes
-    // and the history entry is written — failing here would reset the session
-    // and leave the user with neither an insert nor an explanation.
-    private func insertOrReportSecureInputBlock(_ text: String, into target: TextInsertionTarget, sessionID: UUID) async throws {
-        do {
-            try await insertion.insert(text, into: target, settings: activeSettings)
-        } catch TextInsertionError.secureInputActive {
-            let message = "Secure Input blocked the automatic paste; transcript kept on the clipboard"
-            await logger.write(.warning, message, sessionID: sessionID)
-            await capsule.flashStatus(localizedKey: "capsule.secureInputBlocked")
-        }
-    }
-
-    // P2-10: history is a gated sink, not an unconditional one. Kept as its own
-    // method so stop() states the intent in one line and keeps its complexity.
-    private func persistIfAllowed(text: String, rawText: String, correctionBefore: CorrectionTextSnapshot?) async throws {
-        guard !sensitivity.blocksPersistence else { return }
-        let record = try await history.save(text: text, rawText: rawText)
-        if activeSettings.correctionLearningEnabled, !activeSettings.translationEnabled,
-           !IsSecureEventInputEnabled(),
-           target.map({ !TextInsertionService.isSensitive($0) }) ?? true {
-            await onTranscriptionSaved?(record, target, correctionBefore)
-        }
+    private func persistIfAllowed(
+        text: String, rawText: String, completion: String = "complete"
+    ) async throws -> TranscriptionRecord? {
+        guard activeSettings.historyEnabled, !sensitivity.blocksPersistence else { return nil }
+        if let persistenceTask { return try await persistenceTask.value }
+        let history = history
+        let task = Task { try await history.save(text: text, rawText: rawText, completion: completion) }
+        persistenceTask = task
+        return try await task.value
     }
 
     func cancel() async {
-        guard let sessionID = machine.snapshot.sessionID, machine.snapshot.phase.isActive else { return }
+        guard let sessionID = machine.snapshot.sessionID, machine.snapshot.phase.isActive,
+              cancellingSessionID == nil else { return }
         cancellingSessionID = sessionID
         defer { if cancellingSessionID == sessionID { cancellingSessionID = nil } }
         maximumDurationTask?.cancel()
@@ -540,8 +589,19 @@ actor DictationCoordinator {
         preparingWatchdogTask = nil
         reasoningTask?.cancel()
         reasoningTask = nil
-        await audio.stop()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        insertionTask?.cancel()
+        insertionTask = nil
+        stopWatchdogTask?.cancel()
+        stopWatchdogTask = nil
+        frameTask?.cancel()
+        frameContinuation?.finish()
+        capture.discard()
+        await stopAudioCapture()
+        guard machine.snapshot.sessionID == sessionID else { return }
         await resumePausedMedia()
+        guard machine.snapshot.sessionID == sessionID else { return }
         if providerSessionID == sessionID { await provider?.cancel() }
         do { try machine.transition(to: .cancelled, sessionID: sessionID) } catch { return }
         await logger.write(.info, "Dictation session cancelled", sessionID: sessionID)
@@ -588,41 +648,32 @@ actor DictationCoordinator {
 
     func snapshot() -> DictationSnapshot { machine.snapshot }
 
-    private func replayStartupPCM(to provider: any RealtimeTranscriptionProvider, sessionID: UUID) async throws {
-        // First-frame verification captures audio before the provider connects.
-        // Keep live forwarding paused until that prefix (including frames arriving
-        // during an awaited send) has been delivered in order.
-        var sentBytes = 0
-        while isCurrent(sessionID, phase: .preparing), providerSessionID == sessionID, sentBytes < pcm.count {
-            let end = min(pcm.count, sentBytes + AudioCaptureService.outputSampleRate * 2 / 50)
-            let pending = Data(pcm[sentBytes..<end])
-            sentBytes = end
-            try await provider.send(pcm16: pending)
-        }
-        if isCurrent(sessionID, phase: .preparing), providerSessionID == sessionID {
-            audioStreamingStarted = true
-        }
-    }
-
-    private func consume(frame: Data, rms: Double, sessionID: UUID) async {
+    private func forwardRetainedAudio(sessionID: UUID) async {
         guard machine.snapshot.sessionID == sessionID else { return }
-        // Frames are only meaningful while capture is live: preparing covers
-        // the audio.start-to-recording window and stopping covers the tail
-        // drain. isActive also spans finalizing/processing/inserting, where a
-        // late frame would land after the PCM snapshot and desync provider
-        // and history.
         switch machine.snapshot.phase {
         case .preparing, .recording, .stopping: break
         default: return
         }
-        let forwardLive = audioStreamingStarted
-        pcm.append(frame)
-        let activity = speechGate.consume(frame, rms: rms)
-        await consume(level: activity.visualLevel, sessionID: sessionID)
-        guard forwardLive, providerSessionID == sessionID, let provider else { return }
+        let buffer = capture
+        await consume(level: buffer.visualLevel, sessionID: sessionID)
+        if buffer.overflowed {
+            Task { await self.stopForMaximumDuration(sessionID) }
+        }
+        guard audioStreamingStarted, providerSessionID == sessionID, let provider else { return }
         do {
-            try await provider.send(pcm16: frame)
+            while machine.snapshot.sessionID == sessionID, providerSessionID == sessionID, !Task.isCancelled {
+                let chunk = buffer.chunk(at: sentByteCount)
+                if chunk.isEmpty { break }
+                let operation = Task {
+                    try await provider.send(pcm16: chunk)
+                    return ""
+                }
+                _ = try await Self.reasoningWithTimeout(operation, timeout: .seconds(5))
+                guard machine.snapshot.sessionID == sessionID, !Task.isCancelled else { return }
+                sentByteCount += chunk.count
+            }
         } catch {
+            guard !Task.isCancelled else { return }
             await degradeOrFailAfterRealtimeError(
                 error,
                 sessionID: sessionID,
@@ -640,13 +691,20 @@ actor DictationCoordinator {
         guard machine.snapshot.sessionID == sessionID else { return }
         switch machine.snapshot.phase {
         case .preparing, .recording:
-            await fail(AudioCaptureError.inputDeviceChanged, sessionID: sessionID)
+            captureInterrupted = true
+            if capture.count > 0 {
+                await stop()
+            } else {
+                await fail(AudioCaptureError.inputDeviceChanged, sessionID: sessionID)
+            }
         default:
             break
         }
     }
 
     private func reportDroppedFrames(_ droppedFrames: Int, sessionID: UUID) async {
+        guard machine.snapshot.sessionID == sessionID else { return }
+        if droppedFrames > 0 { captureInterrupted = true }
         await logger.write(
             .warning,
             "Audio frames were dropped during capture",
@@ -668,6 +726,9 @@ actor DictationCoordinator {
     // diverging again and gives the send path the same hasPartial/winding-down
     // guard the event path already had.
     private func degradeOrFailAfterRealtimeError(_ error: Error, sessionID: UUID, context: String) async {
+        guard machine.snapshot.sessionID == sessionID, machine.snapshot.phase.isActive,
+              cancellingSessionID != sessionID else { return }
+        realtimeFailure = error
         let phase = machine.snapshot.phase
         let hasPartial = !machine.snapshot.partialText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isWindingDown = phase == .stopping || phase == .finalizing || phase == .processing || phase == .inserting
@@ -695,7 +756,7 @@ actor DictationCoordinator {
             return
         }
 
-        guard hasPartial || isWindingDown else {
+        guard hasPartial || isWindingDown || activeSettings.allowLocalFallback || capture.count > 0 else {
             // No text yet and still early in the session: nothing to salvage,
             // so surface the failure immediately.
             await logger.write(
@@ -710,7 +771,7 @@ actor DictationCoordinator {
 
         await logger.write(
             .warning,
-            "\(context); degrading to the partial transcript fallback",
+            "\(context); retaining audio for recovery at stop",
             metadata: ["error": error.localizedDescription, "phase": phase.rawValue],
             sessionID: sessionID
         )
@@ -766,6 +827,7 @@ actor DictationCoordinator {
             configuration.authorizationHeader = "x-api-key"
             configuration.authorizationPrefix = ""
         }
+        try Task.checkCancellation()
         return try await batchClient.transcribe(
             wavData: WAVEncoder.pcm16Mono(pcm16),
             configuration: configuration
@@ -791,7 +853,8 @@ actor DictationCoordinator {
                     metadata: ["error": error.localizedDescription],
                     sessionID: sessionID
                 )
-                guard settings.allowCloudFallback else { throw error }
+                try Task.checkCancellation()
+                guard settings.allowCloudFallback, !sensitivity.blocksCloudTranscription else { throw error }
                 return try await batchTranscribe(pcm16: pcm16, settings: settings)
             }
         }
@@ -799,6 +862,7 @@ actor DictationCoordinator {
         do {
             return try await batchTranscribe(pcm16: pcm16, settings: settings)
         } catch {
+            try Task.checkCancellation()
             guard settings.allowLocalFallback else { throw error }
             await logger.write(
                 .warning,
@@ -839,15 +903,15 @@ actor DictationCoordinator {
         let selected: (provider: any RealtimeTranscriptionProvider, account: CredentialAccount, defaultModel: String)?
         switch settings.cloudTranscriptionProvider {
         case "bailian":
-            selected = (bailianProvider, .bailian, BailianRealtimeProvider.defaultModel)
+            selected = (BailianRealtimeProvider(), .bailian, BailianRealtimeProvider.defaultModel)
         case "volcengine":
-            selected = (volcengineProvider, .volcengine, VolcengineRealtimeProvider.model)
+            selected = (VolcengineRealtimeProvider(), .volcengine, VolcengineRealtimeProvider.model)
         case "deepgram" where settings.deepgramStreamingEnabled:
-            selected = (deepgramProvider, .deepgram, "nova-3")
+            selected = (DeepgramRealtimeProvider(), .deepgram, "nova-3")
         case "soniox" where settings.sonioxRealtimeEnabled:
-            selected = (sonioxProvider, .soniox, "stt-rt-v5")
+            selected = (SonioxRealtimeProvider(), .soniox, "stt-rt-v5")
         case "assemblyai" where settings.assemblyAIStreaming:
-            selected = (assemblyAIProvider, .assemblyAI, "universal-3-6-pro")
+            selected = (AssemblyAIRealtimeProvider(), .assemblyAI, "universal-3-6-pro")
         default:
             selected = nil
         }
@@ -918,37 +982,57 @@ actor DictationCoordinator {
 
     private func fail(_ error: Error, sessionID: UUID) async {
         guard machine.snapshot.sessionID == sessionID, machine.snapshot.phase.isActive else { return }
-        await Self.logFailEntry(error, logger: logger, sessionID: sessionID)
         maximumDurationTask?.cancel()
         maximumDurationTask = nil
         preparingWatchdogTask?.cancel()
         preparingWatchdogTask = nil
         reasoningTask?.cancel()
         reasoningTask = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        insertionTask?.cancel()
+        insertionTask = nil
+        stopWatchdogTask?.cancel()
+        stopWatchdogTask = nil
         // Lock the state machine first: the awaits below allow other queued
         // actor calls (stop, max-duration) to interleave, and once audio/media
         // were already torn down there is no way to hand the session back.
         do {
-            try machine.fail(error.localizedDescription, sessionID: sessionID)
+            let message = AppLocalization.error(error, language: activeSettings.uiLanguage)
+            guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID else { return }
+            try machine.fail(message, sessionID: sessionID)
         } catch {
             return
         }
-        await audio.stop()
+        if (error as? DictationSessionError) == .finalizeTimedOut, let recoverableText {
+            _ = try? await persistIfAllowed(text: recoverableText, rawText: recoverableText, completion: "partial")
+        }
+        await onFailure?(error)
+        guard machine.snapshot.sessionID == sessionID else { return }
+        await publish()
+        guard machine.snapshot.sessionID == sessionID else { return }
+        await stopAudioCapture()
+        guard machine.snapshot.sessionID == sessionID else { return }
         await resumePausedMedia()
+        guard machine.snapshot.sessionID == sessionID else { return }
         if providerSessionID == sessionID { await provider?.cancel() }
+        await Self.logFailEntry(error, logger: logger, sessionID: sessionID)
         await logger.write(
             .error,
             "Dictation session failed",
             metadata: ["error": error.localizedDescription],
             sessionID: sessionID
         )
-        await publish()
         try? await Task.sleep(for: .seconds(2.4))
         await resetIfCurrent(sessionID)
     }
 
     private func resetIfCurrent(_ sessionID: UUID) async {
         guard machine.snapshot.sessionID == sessionID else { return }
+        stopWatchdogTask?.cancel()
+        stopWatchdogTask = nil
+        insertionTask?.cancel()
+        insertionTask = nil
         maximumDurationTask?.cancel()
         maximumDurationTask = nil
         preparingWatchdogTask?.cancel()
@@ -966,7 +1050,9 @@ actor DictationCoordinator {
         providerSessionID = nil
         target = nil
         sensitivity = .inactive
-        pcm.removeAll(keepingCapacity: false)
+        capture.discard()
+        recoverableText = nil
+        persistenceTask = nil
         machine.reset()
         await publish()
         // A new session may already be on screen (error-display overlap);
@@ -976,6 +1062,16 @@ actor DictationCoordinator {
 
     private func isCurrent(_ sessionID: UUID, phase: DictationPhase) -> Bool {
         machine.snapshot.sessionID == sessionID && machine.snapshot.phase == phase
+            && cancellingSessionID != sessionID && !Task.isCancelled
+    }
+
+    private func stopAudioCapture() async {
+        let audio = audio
+        let capture = capture
+        let stop = Task { await audio.stop() }
+        if !(await Self.awaitDrainWithTimeout(frame: stop, event: nil, timeout: .seconds(2))) {
+            capture.markIncomplete()
+        }
     }
 
     private func armMaximumDuration(for sessionID: UUID) {
@@ -1022,24 +1118,8 @@ actor DictationCoordinator {
         _ provider: any RealtimeTranscriptionProvider,
         timeout: Duration = .seconds(8)
     ) async throws -> String {
-        let gate = ClaimGate()
-        return try await withCheckedThrowingContinuation { continuation in
-            let finishTask = Task {
-                do {
-                    let text = try await provider.finish()
-                    if gate.claim() { continuation.resume(returning: text) }
-                } catch {
-                    if gate.claim() { continuation.resume(throwing: error) }
-                }
-            }
-            Task {
-                try? await Task.sleep(for: timeout)
-                if gate.claim() {
-                    finishTask.cancel()
-                    continuation.resume(throwing: DictationSessionError.finalizeTimedOut)
-                }
-            }
-        }
+        let operation = Task { try await provider.finish() }
+        return try await reasoningWithTimeout(operation, timeout: timeout)
     }
 
     private func stopForMaximumDuration(_ sessionID: UUID) async {
@@ -1099,14 +1179,20 @@ private extension DictationCoordinator {
             throw realtimeError ?? DictationSessionError.noSpeech
         }
         guard isCurrent(sessionID, phase: .finalizing) else { return nil }
-        return try await transcribeRecordedAudio(pcm16: pcm16, settings: settings, sessionID: sessionID)
+        let operation = Task { try await self.transcribeRecordedAudio(pcm16: pcm16, settings: settings, sessionID: sessionID) }
+        let bounded = Task { try await Self.reasoningWithTimeout(operation, timeout: .seconds(90)) }
+        transcriptionTask = bounded
+        defer { if machine.snapshot.sessionID == sessionID { transcriptionTask = nil } }
+        return try await bounded.value
     }
 
     // Picks the surviving route for the retained audio: the provider's own
     // batch endpoint where it has one (unchanged behavior), otherwise the local
     // model when the user enabled local fallback and it is actually installed.
     func fallbackTranscriptionSettings(sessionID: UUID) async -> AppSettings? {
-        if providerHasBatchEndpoint(activeSettings.cloudTranscriptionProvider) { return activeSettings }
+        if activeSettings.useLocalTranscription || providerHasBatchEndpoint(activeSettings.cloudTranscriptionProvider) {
+            return activeSettings
+        }
         guard activeSettings.allowLocalFallback else { return nil }
         let model = activeSettings.fallbackWhisperModel
         let status = await localRuntime.status(provider: .whisper, model: model)
@@ -1141,7 +1227,8 @@ private extension DictationCoordinator {
             try? await Task.sleep(for: delay)
         }
         #endif
-        guard machine.snapshot.sessionID == sessionID else { return }
+        guard machine.snapshot.sessionID == sessionID, !Task.isCancelled,
+              cancellingSessionID != sessionID else { return }
         switch event {
         case .partial(let stable, let active):
             try? machine.updatePartial(stable + active, sessionID: sessionID)
@@ -1216,6 +1303,8 @@ private extension DictationCoordinator {
             event: pendingEventTask
         )
         if !drainedCleanly {
+            guard machine.snapshot.sessionID == sessionID else { return }
+            realtimeFailure = DictationSessionError.finalizeTimedOut
             await logger.write(
                 .warning,
                 "Stop drain watchdog fired; finalizing with the retained PCM and partial",
@@ -1268,6 +1357,8 @@ private extension DictationCoordinator {
 
 #if DEBUG
 extension DictationCoordinator {
+    func setTestStopTimeout(_ timeout: Duration) { stopTimeout = timeout }
+
     // Test seam for DictationCoordinatorTests.testProviderEventsProcessInOrder.
     // Kept in a non-private extension so `@testable import` can reach it while
     // `testEventHandleDelay` itself stays `private` on the actor body.
