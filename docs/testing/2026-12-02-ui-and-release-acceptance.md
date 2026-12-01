@@ -2,7 +2,7 @@
 
 本文记录 2.2.3 候选代码的界面与发布脚本验收证据，关联[完整审计](../audits/2026-12-01-comprehensive-audit.md)和[实施台账](../plans/2026-12-01-comprehensive-repair.md)。它不改变台账中的“待复核／条件项”，也不代表候选版本已发布或远端 CI 已通过。
 
-本轮结果：UI/AppEnvironment 的直接 XCTest 执行 **51 项，通过 51 项，失败 0 项，跳过 0 项**；生成 **27 张原生离屏截图**；发布脚本的四类本地 mock 场景全部通过。真实辅助功能交互、真实模型调用和签名安装包验收仍按下文边界分别记录。
+本轮结果：UI/AppEnvironment/Capsule 的直接 XCTest 执行 **54 项，通过 54 项，失败 0 项，跳过 0 项**；生成 **27 张原生离屏截图**；发布脚本的四类本地 mock 场景全部通过。真实辅助功能交互、真实模型调用和签名安装包验收仍按下文边界分别记录。
 
 ## 环境与隔离
 
@@ -16,11 +16,12 @@
 
 ## 自动化测试结果
 
-最新 UI 日志的开始时间为 **2026-12-02 00:51:58（本机时间）**，结尾为 `Executed 51, failures 0`。
+最新 UI 日志的开始时间为 **2026-12-02 01:30:35（本机时间）**，结尾为 `Executed 54, failures 0`。使用 01:30:14 生成的完整生产模块，包含下述图标异步读取修复。
 
 | 测试集 | 数量 | 验证内容 |
 | --- | ---: | --- |
 | `UISettingsRegressionTests` | 9 | 本地模型综合就绪；ASR 服务商模型与自定义地址往返保留；草稿所属服务商判断；排除应用标识校验；旧模型提示；界面语言与日期；错误脱敏和长度；非法地址不替换已保存设置；当前提示词草稿预览与取消不覆盖设置 |
+| `UICapsuleIconTests` | 3 | 目标名称立即更新；旧目标与已清空目标拒绝迟到图标；过期图标丢弃；图标 resolver 在后台执行且最多两个实际并发，无积压等待队列 |
 | `AppEnvironmentTests` | 42 | 原有环境／控件支持逻辑，以及更新状态镜像、错误通道、日期筛选、无过期 AX 回退、不确定写入只尝试一次、安全输入不写剪贴板等回归 |
 
 交叉检查还修正了本地模型可用性回调：权重、运行组件和平台支持必须同时满足；观察其综合就绪状态，因此运行组件或平台状态变化也会更新回调。`testLocalModelAvailabilityRequiresRuntimeAndSupportedPlatform` 在新生产模块上通过，覆盖旧权重但缺运行组件、平台不支持、缺权重及完整就绪四种状态。当前生产调用点未传入该回调，本次修复和验证的是共享控件契约，不将“引导误放行”描述成已发生的真机复现。
@@ -33,6 +34,22 @@
 - SwiftFormat 检查 15 个本轮已有文件，`0/15 files require formatting`。
 - SwiftLint 使用 CLT 的 SourceKit 路径后退出码为 0。仍有允许的 warning，包括显式错误类型分派的复杂度；不声称零 warning。
 - `git diff --check` 通过。
+
+## Intel CI 暴露的图标阻塞问题
+
+上一轮 Intel CI 的取消用例耗时约 832 秒，期间出现 `com.apple.iconservices` 连接 4097 和测试宿主图标读取失败的日志。交叉检查发现，`CapsuleViewModel.setTarget` 在 MainActor 上同步读取 `NSRunningApplication.icon`，系统图标服务阻塞会同时拖住目标更新及录音／取消的主线程工作。日志中的长耗时不被解释为单纯需要放宽测试超时。
+
+已实施的边界是：
+
+- `setTarget` 立即更新目标名称并清除旧图标，显示既有默认图标，不等待系统查询。
+- 图标 resolver 在后台执行；共享的独立限制器最多容纳两个实际调用，满额直接保留默认图标，不创建待执行队列。
+- 系统同步调用不能由 Swift Task 真正撤销，槽位须等底层返回才释放。500 ms 是结果有效期，而不是“已取消系统调用”的承诺；永久挂起最多占据这两个后台调用槽位，不会因反复超时不断增加线程。
+- 后台返回只读 `NSImage` box，未再修改图像；回到 MainActor 后同时检查目标 generation 和结果期限。旧目标、清空目标和超期结果均不可覆盖当前图标。
+- 协调器测试通过 `CapsuleController(iconResolver: { _ in nil })` 注入替身，不再因测试宿主图标而访问真实 IconServices。
+
+新增三项测试调用实际生产模型／限制器，并注入受控延迟：20 个请求仅两个进入阻塞 resolver，主线程仍能更新另一目标，释放后槽位可复用；另检查乱序完成、清目标和过期拒绝。三项均通过，取消契约没有通过增加超时规避。
+
+**这份本机故障注入结果不能证明远端 Intel CI 已恢复。** 同一候选提交还需重新运行 Intel 取消用例及完整矩阵；本轮也没有主动调用真实 IconServices 来制造长阻塞。27 张既有页面截图不作为该并发修复的验证依据。
 
 ## 界面实现与证据对应
 
@@ -104,7 +121,7 @@ env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash \
 
 | 本地证据 | 内容 |
 | --- | --- |
-| `ui-regressions.log` | 51 项直接 XCTest 的逐项结果与总计 |
+| `ui-regressions.log` | 54 项直接 XCTest 的逐项结果与总计 |
 | `ui-render.log` | 27 张渲染完成记录 |
 | `ui-fixture-data/renders/` | 三语原生截图；同名 AX JSON 仅有根 group，不作无障碍通过证明 |
 | `ui-fixture-data/renders/zh-Hans-window-860.png` | 最小宽度控制面板 |
@@ -116,7 +133,7 @@ env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash \
 | `release-empty-assets.log` | 缺少必需资产的前置拒绝 |
 | `release-publication-fixtures.log` | 首次公开、相同重跑、差异拒绝三项 mock 结果 |
 
-可随仓库保留的测试入口为 [UISettingsRegressionTests.swift](../../Native/Tests/UISettingsRegressionTests.swift)、[AppEnvironmentTests.swift](../../Native/Tests/AppEnvironmentTests.swift)和带编译开关的 [UIRenderingFixtures.swift](../../Native/Tests/UIRenderingFixtures.swift)。渲染入口仅在显式设置 `MOUTHPIECE_UI_RENDER_FIXTURE` 时参与编译，不是生产 App 入口。
+可随仓库保留的测试入口为 [UISettingsRegressionTests.swift](../../Native/Tests/UISettingsRegressionTests.swift)、[UICapsuleIconTests.swift](../../Native/Tests/UICapsuleIconTests.swift)、[AppEnvironmentTests.swift](../../Native/Tests/AppEnvironmentTests.swift)和带编译开关的 [UIRenderingFixtures.swift](../../Native/Tests/UIRenderingFixtures.swift)。渲染入口仅在显式设置 `MOUTHPIECE_UI_RENDER_FIXTURE` 时参与编译，不是生产 App 入口。
 
 ## 仍需独立验收
 

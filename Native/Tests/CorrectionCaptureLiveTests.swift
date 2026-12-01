@@ -24,10 +24,14 @@ final class CorrectionCaptureLiveTests: XCTestCase {
         let inserted = await TextInsertionService.insertViaAccessibility(original, on: before.element)
         if case .inserted = inserted {} else { XCTFail("Fixture insertion failed"); return }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let repository = try HistoryRepository(databaseURL: directory.appendingPathComponent("history.db"))
+        addTeardownBlock {
+            try await repository.close()
+            try FileManager.default.removeItem(at: directory)
+        }
         let record = try await repository.save(text: original, rawText: nil)
         let controller = CorrectionLearningController()
+        addTeardownBlock { await controller.shutdown() }
         controller.settings.correctionLearningEnabled = true
         try await controller.configure(history: repository) { _, _, _ in
             XCTFail("One edit must not call the model before the batch threshold")

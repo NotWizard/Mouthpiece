@@ -321,11 +321,21 @@ final class AudioTests: XCTestCase {
     func testSpeechGateProcessesTenMinutesOfFramesWithinBudget() {
         var gate = SpeechActivityGate()
         let frame = pcmFrame(amplitude: 2_000, milliseconds: 20)
+        // The converter supplies RMS in production. Measure that actual gate
+        // path; signed PCM decoding has its own correctness coverage below.
+        let rms = 2_000.0 / 32_768
         let start = ContinuousClock.now
-        for _ in 0..<30_000 { _ = gate.consume(frame) }
+        for _ in 0..<30_000 { _ = gate.consume(frame, rms: rms) }
         let elapsed = start.duration(to: .now)
 
         XCTAssertLessThan(elapsed, .seconds(2))
+    }
+
+    func testPCM16RMSDecodesSignedLittleEndianSamplesAndIgnoresOddTail() {
+        var gate = SpeechActivityGate()
+        let bytes = Data([0x7F, 0x00, 0x40, 0x00, 0xC0, 0xFF])
+        let signal = Data(bytes.dropFirst())
+        XCTAssertEqual(gate.consume(signal).rms, 0.5, accuracy: 0.000_001)
     }
 
     func testObjCExceptionGuardCatchesRaisedException() {

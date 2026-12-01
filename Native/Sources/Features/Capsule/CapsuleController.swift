@@ -2,6 +2,41 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+// The resolver finishes creating its image before handing it to the UI. Neither
+// the producer nor consumers mutate it after crossing the queue boundary.
+struct CapsuleApplicationIcon: @unchecked Sendable {
+    let image: NSImage
+}
+
+@MainActor
+class CapsuleIconLoader {
+    typealias Resolver = @Sendable (pid_t) -> CapsuleApplicationIcon?
+    static let shared = CapsuleIconLoader()
+    private let slots: DispatchSemaphore
+
+    init(maxConcurrent: Int = 2) {
+        slots = DispatchSemaphore(value: max(1, maxConcurrent))
+    }
+
+    // No pending queue: an unresponsive IconServices request keeps its slot
+    // until it actually returns, so timed-out requests cannot accumulate threads.
+    func load(_ processIdentifier: pid_t, resolver: @escaping Resolver,
+              completion: @escaping @MainActor @Sendable (CapsuleApplicationIcon?) -> Void) {
+        guard slots.wait(timeout: .now()) == .success else { return }
+        let slots = slots
+        DispatchQueue.global(qos: .utility).async {
+            let icon = autoreleasepool { resolver(processIdentifier) }
+            slots.signal()
+            Task { @MainActor in completion(icon) }
+        }
+    }
+
+    nonisolated static func systemIcon(_ processIdentifier: pid_t) -> CapsuleApplicationIcon? {
+        guard let image = NSRunningApplication(processIdentifier: processIdentifier)?.icon?.copy() as? NSImage else { return nil }
+        return CapsuleApplicationIcon(image: image)
+    }
+}
+
 @MainActor
 final class CapsuleWaveformModel: ObservableObject {
     @Published private(set) var levels = CapsuleLevelHistory().samples
@@ -37,6 +72,17 @@ final class CapsuleViewModel: ObservableObject {
 
     let waveform = CapsuleWaveformModel()
     private var transientStatusTask: Task<Void, Never>?
+    private let iconResolver: CapsuleIconLoader.Resolver
+    private let iconLoader: CapsuleIconLoader
+    private let iconTimeout: Duration
+    private var iconGeneration = 0
+
+    init(iconResolver: @escaping CapsuleIconLoader.Resolver = CapsuleIconLoader.systemIcon,
+         iconLoader: CapsuleIconLoader = .shared, iconTimeout: Duration = .milliseconds(500)) {
+        self.iconResolver = iconResolver
+        self.iconLoader = iconLoader
+        self.iconTimeout = iconTimeout
+    }
 
     func apply(_ snapshot: DictationSnapshot) {
         if snapshot.sessionID != self.snapshot.sessionID {
@@ -71,13 +117,19 @@ final class CapsuleViewModel: ObservableObject {
     }
 
     func setTarget(processIdentifier: pid_t?, applicationName: String?) {
+        iconGeneration &+= 1
         targetApplicationName = applicationName ?? AppLocalization.string(
             "capsule.currentApplication",
             language: language
         )
-        targetApplicationIcon = processIdentifier
-            .flatMap(NSRunningApplication.init(processIdentifier:))?
-            .icon
+        targetApplicationIcon = nil
+        guard let processIdentifier else { return }
+        let generation = iconGeneration
+        let deadline = ContinuousClock.now.advanced(by: iconTimeout)
+        iconLoader.load(processIdentifier, resolver: iconResolver) { [weak self] icon in
+            guard let self, generation == self.iconGeneration, ContinuousClock.now < deadline else { return }
+            self.targetApplicationIcon = icon?.image
+        }
     }
 
 }
@@ -128,13 +180,14 @@ enum CapsuleContentKind: Equatable {
 
 @MainActor
 final class CapsuleController {
-    let model = CapsuleViewModel()
+    let model: CapsuleViewModel
     private let panel: NSPanel
     private nonisolated(unsafe) var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var targetProcessIdentifier: pid_t?
     private var lastAnnouncedKey: String?
 
-    init() {
+    init(iconResolver: @escaping CapsuleIconLoader.Resolver = CapsuleIconLoader.systemIcon) {
+        model = CapsuleViewModel(iconResolver: iconResolver)
         panel = NSPanel(
             contentRect: NSRect(
                 x: 0,

@@ -392,10 +392,13 @@ final class PersistenceTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("MouthpieceTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("transcriptions.db")
 
         let repository = try HistoryRepository(databaseURL: url)
+        addTeardownBlock {
+            try await repository.close()
+            try FileManager.default.removeItem(at: directory)
+        }
         let saved = try await repository.save(text: "clean", rawText: "raw")
         XCTAssertEqual(saved.text, "clean")
         XCTAssertEqual(saved.rawText, "raw")
@@ -585,7 +588,7 @@ final class PersistenceTests: XCTestCase {
     // wildcards, and ASCII matching stays case-insensitive.
     func testHistorySearchMatchesWildcardsLiterallyAndCaseInsensitively() async throws {
         let (repository, cleanup) = try makeHistoryRepository()
-        defer { cleanup() }
+        addTeardownBlock(cleanup)
         _ = try await repository.save(text: "Progress 100% done", rawText: nil)
         _ = try await repository.save(text: "100 percent plain", rawText: nil)
         _ = try await repository.save(text: "alpha_beta underscore", rawText: nil)
@@ -618,7 +621,7 @@ final class PersistenceTests: XCTestCase {
     // duplicates/gaps, keyed on the timestamp DESC, id DESC ordering.
     func testHistoryRecentAndSearchPaginateStablyWithOffset() async throws {
         let (repository, cleanup) = try makeHistoryRepository()
-        defer { cleanup() }
+        addTeardownBlock(cleanup)
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         for index in 1...5 {
             try await repository.restore(TranscriptionRecord(
@@ -643,7 +646,7 @@ final class PersistenceTests: XCTestCase {
     // F1: rows older than the retention window are pruned; newer rows stay.
     func testPruneRemovesRowsOlderThanRetentionWindow() async throws {
         let (repository, cleanup) = try makeHistoryRepository()
-        defer { cleanup() }
+        addTeardownBlock(cleanup)
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let day: TimeInterval = 86_400
         try await repository.restore(TranscriptionRecord(id: 1, text: "expired", rawText: nil, timestamp: base))
@@ -667,7 +670,7 @@ final class PersistenceTests: XCTestCase {
     // the connection.
     func testPruneEnforcesRowCapDeletingOldestAndSurvivesVacuum() async throws {
         let (repository, cleanup) = try makeHistoryRepository()
-        defer { cleanup() }
+        addTeardownBlock(cleanup)
         let rowCount = HistoryRepository.retentionMaxRows + 201
         let now = Date()
         // Timestamps stay inside the retention window so only the row cap fires.
@@ -708,7 +711,7 @@ final class PersistenceTests: XCTestCase {
     // （截断 -wal）+ VACUUM（重写整库覆盖历史 freelist）三步同时生效。
     func testClearHistoryLeavesNoPlaintextInDatabaseOrWAL() async throws {
         let (repository, cleanup, url) = try makeHistoryRepositoryWithURL()
-        defer { cleanup() }
+        addTeardownBlock(cleanup)
         let needle = "MP-P17-NEEDLE-\(UUID().uuidString)"
         _ = try await repository.save(text: needle, rawText: needle)
 
@@ -738,7 +741,7 @@ final class PersistenceTests: XCTestCase {
         let (repository, cleanup) = try makeHistoryRepository { message in
             recorder.append(message)
         }
-        defer { cleanup() }
+        addTeardownBlock(cleanup)
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let day: TimeInterval = 86_400
         for index in 1...3 {
@@ -784,7 +787,7 @@ final class PersistenceTests: XCTestCase {
         let (repository, cleanup) = try makeHistoryRepository(pruneObserver: {
             counter.increment()
         })
-        defer { cleanup() }
+        addTeardownBlock(cleanup)
 
         // 模拟 AppEnvironment.initialize() 的启动 prune 调用。
         _ = try await repository.prune()
@@ -807,40 +810,49 @@ final class PersistenceTests: XCTestCase {
         )
     }
 
-    private func makeHistoryRepository() throws -> (HistoryRepository, () -> Void) {
+    private func makeHistoryRepository() throws -> (HistoryRepository, @Sendable () async throws -> Void) {
         let (repository, cleanup, _) = try makeHistoryRepositoryWithURL()
         return (repository, cleanup)
     }
 
     private func makeHistoryRepository(
         pruneLogger: @escaping @Sendable (String) -> Void
-    ) throws -> (HistoryRepository, () -> Void) {
+    ) throws -> (HistoryRepository, @Sendable () async throws -> Void) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("Mouthpiece-HistoryTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("history.sqlite3")
         let repository = try HistoryRepository(databaseURL: url, pruneLogger: pruneLogger)
-        return (repository, { try? FileManager.default.removeItem(at: directory) })
+        return (repository, {
+            try await repository.close()
+            try FileManager.default.removeItem(at: directory)
+        })
     }
 
     private func makeHistoryRepository(
         pruneObserver: @escaping @Sendable () -> Void
-    ) throws -> (HistoryRepository, () -> Void) {
+    ) throws -> (HistoryRepository, @Sendable () async throws -> Void) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("Mouthpiece-HistoryTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("history.sqlite3")
         let repository = try HistoryRepository(databaseURL: url, pruneObserver: pruneObserver)
-        return (repository, { try? FileManager.default.removeItem(at: directory) })
+        return (repository, {
+            try await repository.close()
+            try FileManager.default.removeItem(at: directory)
+        })
     }
 
-    private func makeHistoryRepositoryWithURL() throws -> (HistoryRepository, () -> Void, URL) {
+    private func makeHistoryRepositoryWithURL() throws -> (HistoryRepository, @Sendable () async throws -> Void, URL) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("Mouthpiece-HistoryTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("history.sqlite3")
         let repository = try HistoryRepository(databaseURL: url)
-        return (repository, { try? FileManager.default.removeItem(at: directory) }, url)
+        return (repository, {
+            try await repository.close()
+            try FileManager.default.removeItem(at: directory)
+        }, url)
     }
 }
 

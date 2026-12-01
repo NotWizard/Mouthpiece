@@ -10,7 +10,12 @@ final class LearningStorageRegressionTests: XCTestCase {
 
     private func database() throws -> (HistoryRepository, URL) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("history.db")
-        return (try HistoryRepository(databaseURL: url), url)
+        let repository = try HistoryRepository(databaseURL: url)
+        addTeardownBlock {
+            try await repository.close()
+            try FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        }
+        return (repository, url)
     }
 
     private func sql(_ command: String, at url: URL) throws {
@@ -67,7 +72,6 @@ final class LearningStorageRegressionTests: XCTestCase {
 
     func testSplitCohortDrainsAfterRestartBelowCountThreshold() async throws {
         let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let original = String(repeating: "甲", count: 700)
         let corrected = String(repeating: "乙", count: 700)
         for _ in 0..<50 {
@@ -83,6 +87,7 @@ final class LearningStorageRegressionTests: XCTestCase {
         let committed = try await repository.finishCorrectionBatch(chunk, terms: [])
         XCTAssertTrue(committed)
         let reopened = try HistoryRepository(databaseURL: url)
+        addTeardownBlock { try await reopened.close() }
         var analyzed = chunk.count
         while true {
             let remaining = try await reopened.correctionBatch(settings: AppSettings(), manual: false)
@@ -102,7 +107,6 @@ final class LearningStorageRegressionTests: XCTestCase {
 
     func testOversizeAndCorruptRowsDoNotPoisonOtherSamples() async throws {
         let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let huge = String(repeating: "甲", count: 3_000)
         let first = try await repository.save(text: huge, rawText: nil)
         let oversized = sample(first.id, original: huge, corrected: String(repeating: "乙", count: 3_000))
@@ -129,7 +133,6 @@ final class LearningStorageRegressionTests: XCTestCase {
 
     func testDictionaryApprovalRollsBackOnWriteFailureAndCanBeDisabled() async throws {
         let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let term = LearnedTerm(term: "Mouthpiece", category: "product", evidence: [])
         try await repository.saveLearnedTerm(term)
         _ = try await repository.migrateDictionaryIfNeeded(preferredTerms: ["Existing"])
@@ -156,8 +159,7 @@ final class LearningStorageRegressionTests: XCTestCase {
     }
 
     func testRecoverInterruptedCaptureAndRejectDeletedOrPartialHistory() async throws {
-        let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let (repository, _) = try database()
         let saved = try await repository.save(text: "打开 Mouth peace", rawText: nil)
         var pending = sample(saved.id)
         pending.ready = false
@@ -186,8 +188,7 @@ final class LearningStorageRegressionTests: XCTestCase {
     }
 
     func testDisablingAnApprovalKeepsAnIndependentManualWord() async throws {
-        let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let (repository, _) = try database()
         let term = LearnedTerm(term: "Mouthpiece", category: "product", evidence: [])
         try await repository.saveLearnedTerm(term)
         try await repository.replaceDictionary(["Mouthpiece"])
@@ -199,8 +200,7 @@ final class LearningStorageRegressionTests: XCTestCase {
     }
 
     func testRenamingAcceptedTermMergesEvidenceAndRetainsManualOwnership() async throws {
-        let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let (repository, _) = try database()
         let first = LearnedTerm(term: "Mouthpiece", category: "product", evidence: [.init(sampleID: 1, before: "mouth peace", after: "Mouthpiece")])
         let target = LearnedTerm(term: "MouthPiece", category: "product", evidence: [.init(sampleID: 2, before: "mouth peace", after: "MouthPiece")])
         try await repository.saveLearnedTerm(first)
@@ -220,11 +220,11 @@ final class LearningStorageRegressionTests: XCTestCase {
 
     func testBackupIncludesCommittedWALAndRefusesOverwrite() async throws {
         let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         _ = try await repository.save(text: "WAL fixture", rawText: nil)
         let output = url.deletingLastPathComponent().appendingPathComponent("export.sqlite")
         try await repository.exportBackup(to: output)
         let copy = try HistoryRepository(databaseURL: output)
+        addTeardownBlock { try await copy.close() }
         let records = try await copy.recent()
         XCTAssertEqual(records.map(\.text), ["WAL fixture"])
         let bytes = try Data(contentsOf: output)
@@ -240,7 +240,6 @@ final class LearningStorageRegressionTests: XCTestCase {
     func testLegacyMigrationPreservesReadinessAndIsRestartSafe() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("legacy.db")
         var unfinished = sample(1)
         unfinished.ready = false
@@ -254,9 +253,14 @@ final class LearningStorageRegressionTests: XCTestCase {
             INSERT INTO learned_terms VALUES ('broken', 'not json');
             """, at: url)
         let migrated = try HistoryRepository(databaseURL: url)
+        addTeardownBlock {
+            try await migrated.close()
+            try FileManager.default.removeItem(at: directory)
+        }
         let sampleAfterMigration = try await migrated.correctionSample(id: 1)
         XCTAssertEqual(sampleAfterMigration?.ready, false)
         let reopened = try HistoryRepository(databaseURL: url)
+        addTeardownBlock { try await reopened.close() }
         let summary = try await reopened.correctionSummary()
         XCTAssertEqual(summary.readyCount, 0)
         XCTAssertEqual(summary.quarantinedCount, 1)
@@ -266,7 +270,6 @@ final class LearningStorageRegressionTests: XCTestCase {
 
     func testTermPaginationAndCorruptionIsolation() async throws {
         let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         for index in 0..<12 {
             try await repository.saveLearnedTerm(LearnedTerm(term: String(format: "Term%02d", index), category: "product", evidence: []))
         }
@@ -280,8 +283,7 @@ final class LearningStorageRegressionTests: XCTestCase {
     }
 
     func testClearRejectsLateCaptureWritesFromPreviousEpoch() async throws {
-        let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let (repository, _) = try database()
         let record = try await repository.save(text: "打开 Mouth peace", rawText: nil)
         let epoch = await repository.correctionEpoch()
         try await repository.clearCorrectionLearning()
@@ -298,8 +300,7 @@ final class LearningStorageRegressionTests: XCTestCase {
     }
 
     func testDailySelectionFiltersBeforeApplyingTheSQLLimit() async throws {
-        let (repository, url) = try database()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let (repository, _) = try database()
         for _ in 0..<101 {
             let record = try await repository.save(text: "打开 Mouth peace", rawText: nil)
             try await repository.saveCorrectionSample(sample(record.id))
@@ -313,5 +314,30 @@ final class LearningStorageRegressionTests: XCTestCase {
         settings.correctionLearningSchedule = "daily"
         let selected = try await repository.correctionBatch(settings: settings, manual: false)
         XCTAssertEqual(selected.map(\.id), [old.id])
+    }
+
+    func testCloseIsIdempotentAndRejectsFurtherDatabaseUse() async throws {
+        let (repository, url) = try database()
+        _ = try await repository.save(text: "committed before close", rawText: nil)
+        try await repository.close()
+        try await repository.close()
+        do {
+            _ = try await repository.recent()
+            XCTFail("A closed connection must reject reads explicitly")
+        } catch HistoryRepositoryError.closed { }
+        do {
+            _ = try await repository.save(text: "late write", rawText: nil)
+            XCTFail("A closed connection must reject writes explicitly")
+        } catch HistoryRepositoryError.closed { }
+        let destination = url.deletingLastPathComponent().appendingPathComponent("closed-export.sqlite")
+        do {
+            try await repository.exportBackup(to: destination)
+            XCTFail("A closed connection must reject export before creating a file")
+        } catch HistoryRepositoryError.closed { }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        let reopened = try HistoryRepository(databaseURL: url)
+        addTeardownBlock { try await reopened.close() }
+        let rows = try await reopened.recent()
+        XCTAssertEqual(rows.map(\.text), ["committed before close"])
     }
 }

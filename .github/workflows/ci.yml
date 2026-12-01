@@ -74,6 +74,8 @@ jobs:
             -clonedSourcePackagesDirPath .build/spm-packages \
             -resultBundlePath .build/test-results/Mouthpiece.xcresult \
             -skip-testing:MouthpieceTests/CorrectionCaptureLiveTests \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 120 \
             -enableCodeCoverage YES test \
             CODE_SIGNING_ALLOWED=NO
 
@@ -91,7 +93,7 @@ jobs:
           set -euo pipefail
           BUNDLE=.build/test-results/Mouthpiece.xcresult
           SUMMARY=.build/test-results/summary.json
-          FLOOR=220
+          FLOOR=249
           xcrun xcresulttool get test-results summary --path "$BUNDLE" > "$SUMMARY"
           python3 scripts/verify-test-results.py "$SUMMARY" "$FLOOR"
 
@@ -149,23 +151,28 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Test and compile Intel target
+      - name: Run Intel tests
         run: |
           xcodebuild -project Mouthpiece.xcodeproj -scheme Mouthpiece \
             -configuration Debug -derivedDataPath .build/xcode-intel \
             -resultBundlePath .build/test-results/Intel.xcresult \
             -skip-testing:MouthpieceTests/CorrectionCaptureLiveTests \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 120 \
             -clonedSourcePackagesDirPath .build/spm-packages test \
             ARCHS=x86_64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
-          xcodebuild -project Mouthpiece.xcodeproj -scheme Mouthpiece \
-            -configuration Release -destination 'generic/platform=macOS' \
-            -clonedSourcePackagesDirPath .build/spm-packages build \
-            ARCHS=x86_64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
 
       - name: Gate Intel test execution
         run: |
           xcrun xcresulttool get test-results summary --path .build/test-results/Intel.xcresult > .build/test-results/intel-summary.json
           python3 scripts/verify-test-results.py .build/test-results/intel-summary.json
+
+      - name: Compile Intel release target
+        run: |
+          xcodebuild -project Mouthpiece.xcodeproj -scheme Mouthpiece \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -clonedSourcePackagesDirPath .build/spm-packages build \
+            ARCHS=x86_64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()

@@ -5,6 +5,13 @@ import XCTest
 @testable import Mouthpiece
 
 final class CorrectionLearningTests: XCTestCase {
+    private func closeAfterTest(_ repository: HistoryRepository, directory: URL) {
+        addTeardownBlock {
+            try await repository.close()
+            try FileManager.default.removeItem(at: directory)
+        }
+    }
+
     private func sample(_ id: Int64, corrected: String? = nil, timestamp: Date = .now) -> CorrectionSample {
         CorrectionSample(id: id, original: "打开 Mouth peace 的设置", corrected: corrected,
                          timestamp: timestamp, application: "Test")
@@ -72,8 +79,8 @@ final class CorrectionLearningTests: XCTestCase {
 
     func testPersistenceRejectsStaleBatchesAndScrubsDeletedEvidence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let repository = try HistoryRepository(databaseURL: directory.appendingPathComponent("history.db"))
+        closeAfterTest(repository, directory: directory)
         let record = try await repository.save(text: "打开 Mouth peace 的设置", rawText: nil)
         var first = sample(record.id, corrected: "打开 Mouthpiece 的设置")
         try await repository.saveCorrectionSample(first)
@@ -105,10 +112,11 @@ final class CorrectionLearningTests: XCTestCase {
     @MainActor
     func testControllerCallsModelOnceForFiftyAndKeepsFailedBatch() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let repository = try HistoryRepository(databaseURL: directory.appendingPathComponent("history.db"))
+        closeAfterTest(repository, directory: directory)
         let recorder = ExtractionRecorder()
         let controller = CorrectionLearningController()
+        addTeardownBlock { await controller.shutdown() }
         controller.settings.correctionLearningEnabled = true
         try await controller.configure(history: repository) { samples, _, _ in try await recorder.extract(samples) }
         for _ in 1...49 {
@@ -157,7 +165,6 @@ final class CorrectionLearningTests: XCTestCase {
     @MainActor
     func testLearningScreenRendersUsingIsolatedSettings() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let suite = "MouthpieceLearningTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -166,6 +173,8 @@ final class CorrectionLearningTests: XCTestCase {
         configuration.correctionLearningEnabled = true
         environment.saveSettings(configuration)
         let repository = try HistoryRepository(databaseURL: directory.appendingPathComponent("history.db"))
+        closeAfterTest(repository, directory: directory)
+        addTeardownBlock { await environment.shutdown() }
         let record = try await repository.save(text: "打开 Mouth peace 的设置", rawText: nil)
         try await repository.saveCorrectionSample(sample(record.id, corrected: "打开 Mouthpiece 的设置"))
         try await repository.saveLearnedTerm(LearnedTerm(term: "Mouthpiece", category: "product", evidence: [
@@ -199,11 +208,12 @@ final class CorrectionLearningTests: XCTestCase {
     @MainActor
     func testClearDuringRequestCannotRecreateSuggestions() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let repository = try HistoryRepository(databaseURL: directory.appendingPathComponent("history.db"))
+        closeAfterTest(repository, directory: directory)
         let record = try await repository.save(text: "打开 Mouth peace 的设置", rawText: nil)
         try await repository.saveCorrectionSample(sample(record.id, corrected: "打开 Mouthpiece 的设置"))
         let controller = CorrectionLearningController()
+        addTeardownBlock { await controller.shutdown() }
         controller.settings.correctionLearningEnabled = true
         let entered = expectation(description: "Request started")
         let invocations = ExtractionRecorder()

@@ -20,10 +20,12 @@ struct TranscriptionRecord: Identifiable, Equatable, Sendable {
 
 enum HistoryRepositoryError: LocalizedError {
     case sqlite(message: String)
+    case closed
 
     var errorDescription: String? {
         switch self {
         case .sqlite(let message): message
+        case .closed: "The history database is closed."
         }
     }
 }
@@ -96,6 +98,16 @@ actor HistoryRepository {
     deinit {
         guard let handle = connection.pointer else { return }
         sqlite3_exec(handle, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil)
+    }
+
+    /// Call only after stopping the owners that can enqueue history writes.
+    /// Actor serialization ensures all statements from earlier operations have
+    /// been finalized before the connection is closed.
+    func close() throws {
+        guard let handle = database else { return }
+        try execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        guard sqlite3_close_v2(handle) == SQLITE_OK else { throw currentError() }
+        connection.pointer = nil
     }
 
     func save(text: String, rawText: String?, completion: String = "complete") throws -> TranscriptionRecord {
@@ -306,6 +318,7 @@ actor HistoryRepository {
     /// SQLite's backup API includes committed WAL pages in one consistent copy.
     /// The destination must be new, so an export cannot overwrite user files.
     func exportBackup(to destination: URL) throws {
+        guard let database else { throw HistoryRepositoryError.closed }
         guard !FileManager.default.fileExists(atPath: destination.path) else {
             throw HistoryRepositoryError.sqlite(message: "Choose a new backup file.")
         }
@@ -516,6 +529,7 @@ actor HistoryRepository {
     }
 
     private func prepare(_ sql: String) throws -> OpaquePointer? {
+        guard let database else { throw HistoryRepositoryError.closed }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
             throw currentError()
@@ -528,6 +542,7 @@ actor HistoryRepository {
     }
 
     private func execute(_ sql: String) throws {
+        guard let database else { throw HistoryRepositoryError.closed }
         try Self.execute(database, sql)
     }
 
@@ -865,7 +880,7 @@ extension HistoryRepository {
 }
 
 private final class SQLiteConnection: @unchecked Sendable {
-    let pointer: OpaquePointer?
+    var pointer: OpaquePointer?
 
     init(pointer: OpaquePointer?) {
         self.pointer = pointer

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Intel 候选 CI 暴露图标服务阻塞听写主线程：应用图标改为最多两个并发后台读取，超期或旧目标结果丢弃，取消测试不再查询真实系统图标。音频性能测试沿用两秒预算并对齐转换器传入 RMS 的实际路径；数据库测试先关闭连接再移除文件，消除 SQLite 文件仍占用时的删除。CI 拆分 Intel 测试与 Release 编译，增加单测执行时限和 249 项执行数量门槛。
+- Follow-up Intel CI exposed blocking icon-service calls: resolve app icons off the main thread with bounded concurrency and stale-result rejection. Keep the two-second audio gate budget on the actual precomputed-RMS path, close SQLite before test cleanup, and separate Intel test/build stages with execution deadlines and a 249-test floor.
 - 全面修复审计进入实施：记录 F01–F44 分工、独立复核与发布验收要求；新增隔离回归覆盖。
 - 自定义服务地址校验失败时保留用户输入并拒绝保存，不再静默切换到另一家服务。
 - 辅助功能写入区分已确认与不确定结果；超时后不盲目重试，限制真实在途 AX 请求，防止重复插入。

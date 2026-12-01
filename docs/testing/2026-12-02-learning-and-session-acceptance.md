@@ -30,7 +30,7 @@
 
 ## 执行方式与证据
 
-本轮完整 runner 实测 **92 项 XCTest、0 失败**，包括整体超时保留文本的新用例。本机 Xcode 的许可证未接受，因此没有将 `xcodebuild test` 宣称为已通过。验收使用已安装的 Command Line Tools 编译完整生产模块，并直接执行 XCTest 的 suite runner，保留真实 XCTest 断言与失败退出码。该方法不接受或改变 Xcode 许可证。
+修复 Intel CI 暴露的问题后，本轮完整 runner 实测 **93 项 XCTest、0 失败**，包括整体超时保留文本和数据库显式关闭的新用例；日志中 `vnode unlinked`、`disk I/O error` 与 SQLite API 违规警告均为零。本机 Xcode 的许可证未接受，因此没有将本机 `xcodebuild test` 宣称为已通过。验收使用已安装的 Command Line Tools 编译完整生产模块，并直接执行 XCTest 的 suite runner，保留真实 XCTest 断言与失败退出码。该方法不接受或改变 Xcode 许可证。
 
 ```bash
 bash artifacts/repair-2026-12-01/compile-native.sh
@@ -41,11 +41,19 @@ bash artifacts/repair-2026-12-01/run-learning-fixtures.sh
 runner 通过 `env -i` 只传显式 fixture 环境变量；数据库、偏好、日志使用隔离路径，凭据使用内存存储。已有的真实 Keychain 测试和 general clipboard 测试只在这个本地 runner 中排除，仓库 CI 测试没有删除它们；本地 AX 实机测试也未执行。筛选结果为零时 runner 会失败，不能以“零测试零失败”作为验收。
 
 - `learning-regressions.log`：完整 XCTest 输出与测试数量。
-- `learning-fixtures.log`：14 项独立生产持久化源码检查，使用 fail-fast 断言；不替代 XCTest。
+- `learning-fixtures.log`：15 项独立生产持久化源码检查，使用 fail-fast 断言；不替代 XCTest。
 - `insertion-cancellation-regression.log`：插入取消的独立运行。
 - `learning-swiftlint.log`：指定文件的 SwiftLint 结果；没有修改检查阈值。
 
 上述日志与脚本位于 `artifacts/repair-2026-12-01/`。该目录默认被 Git 忽略，归档证据时只纳入文档、脚本和脱敏日志，不应纳入构建库、fixture app 或数据库。
+
+## Intel CI 首轮问题与修复
+
+候选 `4b796c09` 的 [Intel job 142822347446](https://github.com/NotWizard/Mouthpiece/actions/runs/46697737636/job/142822347446) 实际执行 244 项测试：242 通过、2 失败、0 跳过、0 预期失败。这不是验收通过；后续测试数量门禁未执行，Release 构建也没有完成。
+
+其中，插入取消测试在到达插入等待点之前耗时 832 秒；同一时段日志记录了 IconServices 4097 错误，生产胶囊视图的同步应用图标获取位于 MainActor。图标解析现已改为后台有界操作；协调器测试注入空图标解析器，取消的 1 秒契约没有放宽。另一项失败是音频测试将十分钟帧处理耗时 2.162 秒与 2 秒预算比较；主修复让该测试遵循生产实际传入预计算 RMS 的调用方式，仍保留 2 秒预算，需后续 Intel CI 验证。
+
+同一结果包还显示多个临时 SQLite 文件在连接仍打开时被删除。新增幂等 `HistoryRepository.close()` 后，测试 teardown 先停止使用者、关闭全部连接，再删除目录；关闭后的查询、写入和导出必须明确抛错，重新打开仍能读到已提交数据。备份及多连接迁移测试保持覆盖。
 
 ## 明确边界
 

@@ -1663,7 +1663,6 @@ final class DictationCoordinatorTests: XCTestCase {
 
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("Mouthpiece-Coordinator-\(UUID().uuidString)", isDirectory: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let history = try HistoryRepository(
             databaseURL: directory.appendingPathComponent("history.sqlite3")
         )
@@ -1681,7 +1680,7 @@ final class DictationCoordinatorTests: XCTestCase {
             keychain: keychain,
             logger: DebugLogStore(enabled: logging, directory: logDirectory),
             insertion: insertion,
-            capsule: CapsuleController(),
+            capsule: CapsuleController(iconResolver: { _ in nil }),
             batchClient: batchSession.map { BatchTranscriptionClient(session: $0) }
                 ?? BatchTranscriptionClient(),
             localRuntime: localRuntime,
@@ -1690,6 +1689,11 @@ final class DictationCoordinatorTests: XCTestCase {
             onTranscriptionSaved: { record, _, _ in recorder.recordSaved(record) },
             onSnapshot: { recorder.append($0) }
         )
+        addTeardownBlock {
+            await coordinator.shutdown()
+            try await history.close()
+            try FileManager.default.removeItem(at: directory)
+        }
         return Harness(
             coordinator: coordinator,
             audio: audio,

@@ -5,7 +5,7 @@ import sys
 
 with open(sys.argv[1], encoding="utf-8") as source:
     summary = json.load(source)
-floor = int(sys.argv[2]) if len(sys.argv) > 2 else 220
+floor = int(sys.argv[2]) if len(sys.argv) > 2 else 249
 total = int(summary.get("totalTestCount", 0))
 passed = int(summary.get("passedTests", 0))
 failed = int(summary.get("failedTests", 0))
