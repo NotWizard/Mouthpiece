@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pin Sparkle and release signing tools to 2.9.6, including upstream archive-move and symlink validation fixes, with an exact source revision and download SHA-256. Dual-architecture artifact checks and signature readback remain required.
 - Validate release metadata on Ubuntu instead of consuming a macOS runner; keep the full macOS/Intel tests, signing, minimum-system checks and artifact readback mandatory.
 
+### Documentation
+
+- 补充 F04 失败录音恢复与 F26 纠错效果观测的待实施规格；基线证据链接固定到原提交，记录三平台各 307 项完整 CI 通过及仍未完成的实机/发布边界。
+- Specify the remaining recovery and learning-effect measurement work, pin baseline evidence links to their original commit, and record the successful 307-test platform matrix with outstanding device and release verification.
+
 ## [2.2.3] - 2026-12-02
 
 ### Changed

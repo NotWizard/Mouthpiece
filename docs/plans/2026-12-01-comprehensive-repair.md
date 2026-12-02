@@ -61,7 +61,7 @@
 | F38 | 当前草稿测试 | frontend + root | 源码已验 | 提示词预览使用当前 draft，取消不覆盖已保存设置；回归通过。 |
 | F39 | 可行动持久反馈 | frontend + root | 源码已验 | AX确认与仅发送粘贴分别显示，完整转写状态不混用；胶囊/无障碍通告/持久提示及输出结果回归通过。 |
 | F40 | provider 草稿归属 | frontend + root | 源码已验 | provider 所属草稿/model 记忆、异步加载和切换回归通过。 |
-| F41 | CI/测试隔离/硬件入口 | root | 追补待远端 | 当前308个声明用例，完整CI门槛307；首个候选macOS15/Intel各302通过，macOS26一个容量相关测试失败，追补后provider80本地通过，完整远端待复验。 |
+| F41 | CI/测试隔离/硬件入口 | root | 源码已验 | 32b93d29完整CI三平台各307/307，0失败/跳过/预期失败；Intel Release编译与lint通过。硬件入口仍独立，不以源码CI替代产物或真人验收。 |
 | F42 | 共同门禁/不可变发布 | root | 待发布 | 草稿/回读/公开资产不可变 mock 通过；v2.2.3 运行取消且没有公开产物，下一 patch 走完整门禁。 |
 | F43 | 前进式回退/签名验包 | root | 部分验证 | 归档公钥真实 Ed25519 验证与篡改回归通过；A→B→更高 build 回退链待实包演练。 |
 | F44 | 签名/依赖/平台矩阵 | root + providers | 待产物 | 稳定自签名方案保持，未声称 Apple 公证；签名双架构、最低系统和安装/更新矩阵待验。 |
@@ -130,3 +130,9 @@
 该用例没有进入下载fixture，同期Foundation容量服务记录INVALID VOLUME；旧测试丢弃install.result，不能据此确认具体安装早退错误。追补把容量边界注入测试，下载由entered/release门闩控制，明确断言重叠操作拒绝、坏测试包以invalidDownload结束和锁释放。生产保留正值容量判断；重要用途容量不可得或为零时查询文件系统后备，真实不足和零值仍阻止下载，没有移除空间门禁。[Apple容量说明](https://developer.apple.com/documentation/foundation/checking-volume-storage-capacity)、[systemFreeSize](https://developer.apple.com/documentation/foundation/fileattributekey/systemfreesize)。
 
 追补完整模块编译、80项provider/运行时XCTest及独立6项容量/串行化XCTest通过；其它未变化代码沿用上述72/126/30本地证据，合计305项不同隔离用例，另有1项真实native AX。当前完整CI门槛307。发布下载另限定为Mouthpiece-*包artifact，避免测试摘要/coverage进入公开Release；仍保留签名与最低系统等全部门禁。新提交须重新通过远端矩阵；没有新tag、发布或本机替换。
+
+## 完整源码CI通过与后续范围
+
+代码提交`32b93d2984b5833cf38cb1d5f68b59dee4511723`的[CI 46940036329](https://github.com/NotWizard/Mouthpiece/actions/runs/46940036329)已completed/success：macOS26、macOS15、Intel各307/307，failed/skipped/expected均为0；Intel独立Release编译和lint成功。日志已回读保存于`artifacts/repair-2026-12-03/ci-*-46940036329.log`。计划任务专用upstream-smoke在此次push跳过，不冒充执行过的验证。
+
+F04与F26的最小数据结构、生命周期、指标分母、隐私边界和分阶段验收已补充到[完整审计的待实施规格](../audits/2026-12-01-comprehensive-audit.md)。两项仍未实施；其余实机/产物条件也按台账保留，因此整体目标继续进行，不宣布全部完成。下一批先实现失败录音的受控恢复及可追溯效果观测，再完成签名双架构产物、最低系统、安装/更新与真实输入场景验证。v2.2.3标签保持不变，v2.2.4仍是候选版本，正式App仍为2.2.2。
