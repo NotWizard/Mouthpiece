@@ -193,26 +193,16 @@ final class DictationAndProviderTests: XCTestCase {
 
     func testLocalModelOperationsAreSerialized() async {
         let probe = DownloadProbe()
-        let service = LocalModelInstallationService(download: { remote in
-            await probe.markStarted()
-            try await Task.sleep(for: .milliseconds(200))
-            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try Data([0]).write(to: temporary)
-            return (
-                temporary,
-                HTTPURLResponse(url: remote, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            )
+        let entered = expectation(description: "The synthetic download reached its barrier")
+        let service = LocalModelInstallationService(availableCapacity: { _ in Int64.max }, download: { remote in
+            await probe.suspend { entered.fulfill() }
+            return try Self.invalidLocalModelDownload(remote)
         })
         let install = Task {
             try await service.install(provider: .whisper, model: "tiny") { _ in }
         }
 
-        for _ in 0..<100 {
-            if await probe.hasStarted() { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        let didStart = await probe.hasStarted()
-        XCTAssertTrue(didStart)
+        await fulfillment(of: [entered], timeout: 1)
 
         do {
             try await service.remove(provider: .whisper, model: "tiny")
@@ -222,7 +212,14 @@ final class DictationAndProviderTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
 
-        _ = await install.result
+        await probe.release()
+        do {
+            try await install.value
+            XCTFail("The synthetic one-byte package must fail validation")
+        } catch ModelInstallationError.invalidDownload {
+        } catch {
+            XCTFail("Installation exited before the intended invalidDownload result: \(error)")
+        }
 
         do {
             try await service.remove(provider: .whisper, model: "missing")
@@ -231,6 +228,71 @@ final class DictationAndProviderTests: XCTestCase {
         } catch {
             XCTFail("The operation guard was not released: \(error)")
         }
+    }
+
+    func testLocalModelCapacityFallsBackWhenImportantUsageIsUnavailableOrZero() {
+        let url = URL(fileURLWithPath: "/synthetic-capacity-fixture")
+        for primary: Int64? in [nil, 0] {
+            XCTAssertEqual(LocalModelInstallationService.availableCapacity(at: url,
+                importantUsage: { _ in primary }, fileSystemFree: { _ in 1_000 }), 1_000)
+        }
+        XCTAssertEqual(LocalModelInstallationService.availableCapacity(at: url,
+            importantUsage: { _ in throw CocoaError(.fileReadUnknown) }, fileSystemFree: { _ in 1_000 }), 1_000)
+    }
+
+    func testLocalModelCapacityPreservesConfirmedLowValues() {
+        let url = URL(fileURLWithPath: "/synthetic-capacity-fixture")
+        XCTAssertEqual(LocalModelInstallationService.availableCapacity(at: url, importantUsage: { _ in 1 }, fileSystemFree: { _ in
+            XCTFail("A positive ImportantUsage value must not be replaced by a larger fallback")
+            return 1_000
+        }), 1)
+        XCTAssertEqual(LocalModelInstallationService.availableCapacity(at: url,
+            importantUsage: { _ in nil }, fileSystemFree: { _ in 0 }), 0)
+        XCTAssertEqual(LocalModelInstallationService.availableCapacity(at: url,
+            importantUsage: { _ in 0 }, fileSystemFree: { _ in nil }), 0)
+    }
+
+    func testLocalModelCapacityRemainsUnknownWhenBothQueriesAreUnavailable() {
+        let url = URL(fileURLWithPath: "/synthetic-capacity-fixture")
+        XCTAssertNil(LocalModelInstallationService.availableCapacity(at: url,
+            importantUsage: { _ in nil }, fileSystemFree: { _ in nil }))
+        XCTAssertNil(LocalModelInstallationService.availableCapacity(at: url,
+            importantUsage: { _ in throw CocoaError(.fileReadUnknown) }, fileSystemFree: { _ in throw CocoaError(.fileReadUnknown) }))
+    }
+
+    func testLocalModelInstallRejectsInsufficientCapacityBeforeDownloading() async throws {
+        let required = try XCTUnwrap(LocalModelCatalog.descriptor(provider: .whisper, id: "tiny")).expectedSizeBytes * 2
+        for capacity in [Int64(0), required - 1] {
+            let service = LocalModelInstallationService(availableCapacity: { _ in capacity }, download: { _ in
+                XCTFail("Insufficient capacity must reject installation before downloading")
+                throw ModelInstallationError.invalidDownload
+            })
+            do {
+                try await service.install(provider: .whisper, model: "tiny") { _ in }
+                XCTFail("Confirmed insufficient capacity must reject installation")
+            } catch ModelInstallationError.commandFailed(let message) {
+                XCTAssertTrue(message.contains("Not enough disk space"))
+            }
+        }
+    }
+
+    func testLocalModelInstallAtCapacityThresholdOrUnknownCapacityValidatesDownload() async throws {
+        let required = try XCTUnwrap(LocalModelCatalog.descriptor(provider: .whisper, id: "tiny")).expectedSizeBytes * 2
+        for capacity: Int64? in [required, nil] {
+            let service = LocalModelInstallationService(availableCapacity: { _ in capacity }, download: { remote in
+                try Self.invalidLocalModelDownload(remote)
+            })
+            do {
+                try await service.install(provider: .whisper, model: "tiny") { _ in }
+                XCTFail("The synthetic one-byte package must fail validation")
+            } catch ModelInstallationError.invalidDownload {}
+        }
+    }
+
+    private static func invalidLocalModelDownload(_ remote: URL) throws -> (URL, URLResponse) {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([0]).write(to: temporary)
+        return (temporary, HTTPURLResponse(url: remote, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 
     func testCapsuleLevelHistoryUsesFullWidthSampleCountByDefault() {
@@ -1435,10 +1497,21 @@ final class DictationAndProviderTests: XCTestCase {
 }
 
 private actor DownloadProbe {
-    private var started = false
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
 
-    func markStarted() { started = true }
-    func hasStarted() -> Bool { started }
+    func suspend(onEntered: @Sendable () -> Void) async {
+        await withCheckedContinuation { continuation in
+            if released { continuation.resume() } else { self.continuation = continuation }
+            onEntered()
+        }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
 }
 
 private struct HangingFinishProvider: RealtimeTranscriptionProvider {

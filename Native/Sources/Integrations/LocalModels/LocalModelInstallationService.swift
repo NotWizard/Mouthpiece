@@ -34,10 +34,13 @@ enum ModelInstallationError: LocalizedError {
 actor LocalModelInstallationService {
     private let fileManager: FileManager
     private let download: @Sendable (URL, @escaping @Sendable (Double?) -> Void) async throws -> (URL, URLResponse)
+    private let availableCapacity: @Sendable (URL) -> Int64?
     private var operationInProgress = false
 
-    init(fileManager: FileManager = .default, session: URLSession? = nil) {
+    init(fileManager: FileManager = .default, session: URLSession? = nil,
+         availableCapacity: @escaping @Sendable (URL) -> Int64? = { LocalModelInstallationService.availableCapacity(at: $0) }) {
         self.fileManager = fileManager
+        self.availableCapacity = availableCapacity
         let session = session ?? {
             let configuration = URLSessionConfiguration.default
             // URLSession.shared allows 7 days per resource; a stalled 3 GB
@@ -52,15 +55,35 @@ actor LocalModelInstallationService {
 
     init(
         fileManager: FileManager = .default,
+        availableCapacity: @escaping @Sendable (URL) -> Int64? = { LocalModelInstallationService.availableCapacity(at: $0) },
         download: @escaping @Sendable (URL) async throws -> (URL, URLResponse)
     ) {
         self.fileManager = fileManager
+        self.availableCapacity = availableCapacity
         self.download = { url, progress in
             progress(nil)
             let result = try await download(url)
             progress(1)
             return result
         }
+    }
+
+    nonisolated static func availableCapacity(
+        at url: URL,
+        importantUsage: (URL) throws -> Int64? = {
+            try $0.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        },
+        fileSystemFree: (URL) throws -> Int64? = {
+            let attributes = try FileManager.default.attributesOfFileSystem(forPath: $0.path)
+            return (attributes[.systemFreeSize] as? NSNumber)?.int64Value
+        }
+    ) -> Int64? {
+        let important = try? importantUsage(url)
+        if let important, important > 0 { return important }
+        // ImportantUsage can fail to resolve a volume. Consult statfs-backed
+        // free space before treating an unavailable or zero result as full.
+        if let free = try? fileSystemFree(url), free >= 0 { return free }
+        return important == 0 ? 0 : nil
     }
 
     func runtimeAvailable(provider: LocalTranscriptionProvider) -> Bool {
@@ -216,7 +239,7 @@ actor LocalModelInstallationService {
             throw ModelInstallationError.unknownModel
         }
         try fileManager.createDirectory(at: AppPaths.cacheDirectory, withIntermediateDirectories: true)
-        if let available = try? AppPaths.cacheDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+        if let available = availableCapacity(AppPaths.cacheDirectory),
            available < descriptor.expectedSizeBytes * 2 {
             throw ModelInstallationError.commandFailed("Not enough disk space to download and validate this model.")
         }

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 本地模型容量预检在重要用途容量不可得或为零时查询文件系统空闲空间，确认的不足仍拒绝下载；并发安装测试改用显式下载屏障，验证真实重叠与最终错误，避免依赖机器容量服务及固定 sleep。新增 5 项容量回归，完整 CI 门槛为 307 项。
+- Fall back to filesystem free space when important-usage capacity is unavailable or zero while retaining confirmed insufficient-space rejection. Use an explicit download barrier and terminal-error assertion in the concurrency test; add five capacity regressions and raise the full CI floor to 307.
+- 发布阶段只下载双架构安装包 artifact，避免共同 CI 上传的测试摘要或覆盖率文件混入公开 Release。
+- Download only the two architecture package artifacts during publication so shared-CI test summaries and coverage files cannot enter the public release.
 - 录音期间的前台应用、输入框及安全输入状态纳入会话许可，检测到目标变化后停止后续发送并禁止恢复路径继续上传；运行中关闭历史会撤销尚未提交的保存许可。系统通知与查询仍有检测延迟，已经发送的音频无法撤回。
 - 学习排除规则同时限制待分析样本；新记录保留应用来源，来源不明确的旧记录在有排除规则时留在本地，须在当前规则下人工复核。收紧规则会取消观察和在途归纳，已批准词库不因此删除。
 - 学习队列来源索引与“可分析数量”使用同一规范化规则，SQL 汇总不创建批次；数据库版本升至 3，一次性事务迁移保留历史、纠正和词库，旧客户端明确拒绝新库。手动降级需要升级前备份。
@@ -18,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 学习错误保留类型或本地化 key，切换应用语言时重新渲染，已清空的错误不会重新出现。
 - 区分辅助功能已确认写入与仅发送粘贴事件，在胶囊、无障碍通告和控制面板保留准确状态；转写完整性与编辑器写入结果分开记录。
 - 修复英文小窗口中权限说明撑高整个侧栏、导致顶部导航和页头被裁切的问题；明确侧栏内容最小宽度，在真实 860×640 窗口验证完整显示与滚动可达。
-- 普通停止观察只结束对应的已存稳定纠正记录，修复取消保护使“已就绪”标记无法完成的问题；清空、隐私撤销和新观察不会被旧收尾改写。完整 CI 门槛同步至 302 项，独立原生 AX fixture 继续单独执行。
+- 普通停止观察只结束对应的已存稳定纠正记录，修复取消保护使“已就绪”标记无法完成的问题；清空、隐私撤销和新观察不会被旧收尾改写。独立原生 AX fixture 继续单独执行。
 - 续审更新组件：Sparkle 与发布签名工具统一固定至 2.9.6，包含上游安装器移动归档及符号链接校验修复；保留对应源码 revision 和下载 SHA-256。更新包仍须通过双架构验包和签名回读。
 - 发布元数据校验改用 Ubuntu runner，减少不需要 macOS 的排队；完整 macOS/Intel 测试、签名、最低系统和产物回读门禁保持必需。
 - Revoke session permission when the input context changes, stopping subsequent sends and fallback uploads. Turning history off during dictation revokes saves that have not committed; asynchronous detection cannot retract audio already sent.
@@ -30,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve typed learning failures or localization keys so existing errors follow the app language and cleared failures stay cleared.
 - Distinguish verified Accessibility insertion from a dispatched paste event in capsule, accessibility announcements and persistent panel feedback; keep transcription completeness separate from delivery outcome.
 - Constrain sidebar content width so English permission text no longer enlarges the split view and clips navigation or page headings in a real 860×640 window; keep content reachable by scrolling.
-- Finalize only the stored stable correction for the ending observer, fixing a cancellation check that left it unready without overwriting clearing, privacy changes or a new capture. Raise the full CI floor to 302 tests while retaining the separate native AX fixture.
+- Finalize only the stored stable correction for the ending observer, fixing a cancellation check that left it unready without overwriting clearing, privacy changes or a new capture. Retain the separate native AX fixture.
 - Pin Sparkle and release signing tools to 2.9.6, including upstream archive-move and symlink validation fixes, with an exact source revision and download SHA-256. Dual-architecture artifact checks and signature readback remain required.
 - Validate release metadata on Ubuntu instead of consuming a macOS runner; keep the full macOS/Intel tests, signing, minimum-system checks and artifact readback mandatory.
 

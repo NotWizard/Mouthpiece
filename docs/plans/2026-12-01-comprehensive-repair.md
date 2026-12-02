@@ -61,7 +61,7 @@
 | F38 | 当前草稿测试 | frontend + root | 源码已验 | 提示词预览使用当前 draft，取消不覆盖已保存设置；回归通过。 |
 | F39 | 可行动持久反馈 | frontend + root | 源码已验 | AX确认与仅发送粘贴分别显示，完整转写状态不混用；胶囊/无障碍通告/持久提示及输出结果回归通过。 |
 | F40 | provider 草稿归属 | frontend + root | 源码已验 | provider 所属草稿/model 记忆、异步加载和切换回归通过。 |
-| F41 | CI/测试隔离/硬件入口 | root | 待远端 | 当前303个声明用例，完整CI排除独立live入口后门槛302；300项不同本地隔离用例及1项真实native AX通过，最终提交仍需远端矩阵。 |
+| F41 | CI/测试隔离/硬件入口 | root | 追补待远端 | 当前308个声明用例，完整CI门槛307；首个候选macOS15/Intel各302通过，macOS26一个容量相关测试失败，追补后provider80本地通过，完整远端待复验。 |
 | F42 | 共同门禁/不可变发布 | root | 待发布 | 草稿/回读/公开资产不可变 mock 通过；v2.2.3 运行取消且没有公开产物，下一 patch 走完整门禁。 |
 | F43 | 前进式回退/签名验包 | root | 部分验证 | 归档公钥真实 Ed25519 验证与篡改回归通过；A→B→更高 build 回退链待实包演练。 |
 | F44 | 签名/依赖/平台矩阵 | root + providers | 待产物 | 稳定自签名方案保持，未声称 Apple 公证；签名双架构、最低系统和安装/更新矩阵待验。 |
@@ -111,7 +111,7 @@
 
 若遇确实需要用户输入的凭据、硬件或证书事项，记录已有证据与具体缺口，继续完成独立工作；不把缺口隐藏为已通过。
 
-## 2026-12-03 候选追补验证
+## 2026-12-03 首个候选追补验证
 
 - 远端重新 fetch 后基线仍为 `fcd039f0`，ahead/behind 为 0/0。未发布的 v2.2.3 标签不移动；其发布运行第5次 attempt 已 completed/cancelled，没有公开新产物。当前代码准备 2.2.4 / 20204，本机正式 App 仍为 2.2.2 / 20202。
 - 本机 macOS 27.2.1 / arm64、CLT Swift 6.4.2 完整生产模块编译通过。UI/输入72、学习/存储/协调器126、provider/运行时75、音频/输入30项通过；其中输入安全3项在两组重复，合计300项不同隔离用例。两个真实系统Keychain/通用剪贴板用例保留在完整CI，不在本地隔离runner执行。
@@ -122,3 +122,11 @@
 - 本轮继续按45项审计和6项精简跟踪，不称“完美”或“整体完成”。F04的无兜底录音重试入口、F26的版本化效果衡量仍有实现工作；F23/F34/F36与正式签名/最低系统/安装更新存在实机或产物验收。当前提交不能凭源测试直接宣布发布成功。
 
 日志位于 `artifacts/repair-2026-12-03/`：`compile-release-candidate.log`、`ui-input-release-candidate.log`、`learning-final-frozen.log`、`provider-final-v3.log`、`audio-safety.log`、`live-correction-final-frozen.log`、`sparkle-signature-check.log`、`swiftlint-final.json`。二进制、模型、fixture数据库和测试生成密钥不纳入Git；一次性签名私钥已删除。
+
+## 2026-12-03 远端候选反馈与容量追补
+
+`2f78e882` 的 [CI 46935601069](https://github.com/NotWizard/Mouthpiece/actions/runs/46935601069) 中，macOS15与Intel各302/302通过、0跳过，Intel独立Release编译与lint也成功；macOS26执行302项，一个模型操作串行化用例的两个断言失败，整体不能标绿。
+
+该用例没有进入下载fixture，同期Foundation容量服务记录INVALID VOLUME；旧测试丢弃install.result，不能据此确认具体安装早退错误。追补把容量边界注入测试，下载由entered/release门闩控制，明确断言重叠操作拒绝、坏测试包以invalidDownload结束和锁释放。生产保留正值容量判断；重要用途容量不可得或为零时查询文件系统后备，真实不足和零值仍阻止下载，没有移除空间门禁。[Apple容量说明](https://developer.apple.com/documentation/foundation/checking-volume-storage-capacity)、[systemFreeSize](https://developer.apple.com/documentation/foundation/fileattributekey/systemfreesize)。
+
+追补完整模块编译、80项provider/运行时XCTest及独立6项容量/串行化XCTest通过；其它未变化代码沿用上述72/126/30本地证据，合计305项不同隔离用例，另有1项真实native AX。当前完整CI门槛307。发布下载另限定为Mouthpiece-*包artifact，避免测试摘要/coverage进入公开Release；仍保留签名与最低系统等全部门禁。新提交须重新通过远端矩阵；没有新tag、发布或本机替换。
