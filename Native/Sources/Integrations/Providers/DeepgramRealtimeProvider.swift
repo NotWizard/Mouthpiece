@@ -2,6 +2,7 @@ import Foundation
 
 actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
     private let session: URLSession
+    private var requestAuthorization: RequestAuthorization?
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var eventHandler: (@Sendable (RealtimeTranscriptionEvent) -> Void)?
@@ -20,6 +21,8 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void
     ) async throws {
+        requestAuthorization = configuration.requestAuthorization
+        try requestAuthorization?.check()
         await cancel()
         guard !configuration.apiKey.isEmpty else {
             throw RealtimeProviderError.missingAPIKey(provider: "Deepgram")
@@ -57,6 +60,7 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
         request.setValue("Token \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
         let socket = session.webSocketTask(with: request)
         self.socket = socket
+        try requestAuthorization?.check()
         socket.resume()
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(socket, generation: generation)
@@ -94,11 +98,12 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
     }
 
     func send(pcm16: Data) async throws {
+        try requestAuthorization?.check()
         guard let socket, socket.state == .running else {
             pendingAudio.append(pcm16)
             return
         }
-        try await socket.send(.data(pcm16))
+        try await socket.send(.data(pcm16), authorization: requestAuthorization)
     }
 
     func finish() async throws -> String {
@@ -110,12 +115,12 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
         }
         guard let socket else { throw RealtimeIncompleteError(partialText: joinedTranscript(), reason: "Connection closed before finalization") }
         let generation = self.generation
-        try await socket.send(.string(#"{"type":"Finalize"}"#))
+        try await socket.send(.string(#"{"type":"Finalize"}"#), authorization: requestAuthorization)
         try ensureCurrent(socket: socket, generation: generation)
         // Audit C1: after CloseStream the server closing the socket is the
         // expected way for this session to end, not an error.
         closeRequested = true
-        try await socket.send(.string(#"{"type":"CloseStream"}"#))
+        try await socket.send(.string(#"{"type":"CloseStream"}"#), authorization: requestAuthorization)
         try ensureCurrent(socket: socket, generation: generation)
         // Audit P2-4: shared finalize budget — falls through to best-partial
         // if the server never closes after CloseStream.
@@ -216,7 +221,7 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
     private func flush(socket: URLSessionWebSocketTask, generation: Int) async throws {
         for frame in pendingAudio.detachAll() {
             try ensureCurrent(socket: socket, generation: generation)
-            try await socket.send(.data(frame))
+            try await socket.send(.data(frame), authorization: requestAuthorization)
         }
     }
 

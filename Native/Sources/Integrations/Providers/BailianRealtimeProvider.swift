@@ -49,6 +49,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
     static let defaultModel = BailianASRModel.defaultModel.rawValue
 
     private let session: URLSession
+    private var requestAuthorization: RequestAuthorization?
     private let vocabularyService: BailianVocabularyService
     private var socket: URLSessionWebSocketTask?
     private var configuration: RealtimeTranscriptionConfiguration?
@@ -81,6 +82,8 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void
     ) async throws {
+        requestAuthorization = configuration.requestAuthorization
+        try requestAuthorization?.check()
         guard !configuration.apiKey.isEmpty else { throw BailianRealtimeError.missingAPIKey }
         resetTranscript()
         eventHandler = onEvent
@@ -92,6 +95,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
     }
 
     func send(pcm16: Data) async throws {
+        try requestAuthorization?.check()
         guard !pcm16.isEmpty else { return }
         guard taskStarted, let socket, socket.state == .running else {
             pendingAudio.append(pcm16)
@@ -119,7 +123,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         while offset < outgoing.count {
             let chunk = outgoing.subdata(in: offset..<(offset + networkChunkBytes))
             do {
-                try await socket.send(.data(chunk))
+                try await socket.send(.data(chunk), authorization: requestAuthorization)
             } catch {
                 pendingAudio = outgoing.subdata(in: offset..<outgoing.count) + pendingAudio
                 throw error
@@ -151,7 +155,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         }
         let expectedGeneration = generation
         if !pendingAudio.isEmpty {
-            try await socket.send(.data(pendingAudio))
+            try await socket.send(.data(pendingAudio), authorization: requestAuthorization)
             pendingAudio.removeAll(keepingCapacity: true)
         }
         try await sendJSON(finishTask(), over: socket)
@@ -207,6 +211,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         taskStarted = false
         taskFinished = false
         taskFailedMessage = nil
+        try requestAuthorization?.check()
         socket.resume()
 
         do {
@@ -383,7 +388,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         guard let text = String(data: data, encoding: .utf8) else {
             throw BailianRealtimeError.protocolError("Unable to encode Bailian request")
         }
-        try await socket.send(.string(text))
+        try await socket.send(.string(text), authorization: requestAuthorization)
     }
 
     private func closeSocket() async {

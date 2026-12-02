@@ -38,6 +38,7 @@ final class AppEnvironment: ObservableObject {
     // hide an operation failure by occupying the only slot.
     @Published private(set) var startupError: String?
     @Published private(set) var operationError: String?
+    @Published private(set) var lastInsertionOutcome: TextInsertionOutcome?
     private var operationFailure: Error?
     // P2-14: `initialize()` used to set `isReady = true` on BOTH its
     // success and its failure tail, so an init that never built the
@@ -99,6 +100,7 @@ final class AppEnvironment: ObservableObject {
     private var isShuttingDown = false
     private var localModelStatusRequest = 0
     private var dictionarySaveRevision = 0
+    private var privacyRevision = 0
     private var dictionarySaveTask: Task<Void, Never>?
     private var dictionaryCacheRevision = 0
     private var initializationTask: Task<Void, Never>?
@@ -160,6 +162,12 @@ final class AppEnvironment: ObservableObject {
             let previous = settings
             settings = try settingsRepository.update { $0 = next }
             learning.settings = settings
+            privacyRevision += 1
+            let privacySettings = settings
+            let revision = privacyRevision
+            Task { [weak self] in
+                await self?.coordinator?.updatePrivacyPolicy(privacySettings, revision: revision)
+            }
             if let operationFailure { operationError = AppLocalization.error(operationFailure, language: settings.uiLanguage) }
             if Self.isTestHost { return }
             updateCorrectionHotkey()
@@ -492,6 +500,16 @@ final class AppEnvironment: ObservableObject {
 
     func dismissStartupError() { startupError = nil }
     func dismissOperationError() { operationFailure = nil; operationError = nil }
+
+    func updateInsertionNotice(from snapshot: DictationSnapshot) {
+        switch snapshot.phase {
+        case .completed: lastInsertionOutcome = snapshot.insertionOutcome
+        case .preparing, .failed, .cancelled: lastInsertionOutcome = nil
+        default: break // Retain the result after the transient capsule returns to idle.
+        }
+    }
+
+    func dismissInsertionNotice() { lastInsertionOutcome = nil }
     func checkForUpdates() { updates.checkForUpdates() }
 
     func suspendHotkeysForCapture() {
@@ -615,7 +633,8 @@ final class AppEnvironment: ObservableObject {
         if settings.audioCuesEnabled { audioCues.playStart(preset: settings.soundPreset) }
         var sessionSettings = settings
         sessionSettings.translationEnabled = translation
-        Task { await coordinator.start(settings: sessionSettings) }
+        let revision = privacyRevision
+        Task { await coordinator.start(settings: sessionSettings, privacyRevision: revision) }
     }
 
     func stopDictation() {
@@ -731,6 +750,7 @@ final class AppEnvironment: ObservableObject {
                 // real phase/session transitions.
                 let phaseChanged = self?.session.phase != snapshot.phase
                 self?.session.apply(snapshot)
+                if phaseChanged { self?.updateInsertionNotice(from: snapshot) }
                 if phaseChanged, snapshot.phase == .completed || snapshot.phase == .failed {
                     self?.refreshHistory()
                 }
@@ -939,12 +959,13 @@ final class AppEnvironment: ObservableObject {
         if settings.audioCuesEnabled { audioCues.playStart(preset: settings.soundPreset) }
         var sessionSettings = settings
         sessionSettings.translationEnabled = true
+        let revision = privacyRevision
         Task { [weak self] in
             // The coordinator decides cancel-vs-start against its real state;
             // the @Published snapshot read here lags the actor, and racing the
             // main hotkey used to skip the cancel and leave the activation
             // owner pointing at a session that never switched.
-            let started = await coordinator.restartForTranslation(settings: sessionSettings)
+            let started = await coordinator.restartForTranslation(settings: sessionSettings, privacyRevision: revision)
             guard let self, !started else { return }
             // The translation session did not take effect (start failed);
             // hand the activation back so push-to-talk release still stops

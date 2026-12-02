@@ -2,6 +2,110 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+struct ClipboardSnapshot: Sendable {
+    let items: [[NSPasteboard.PasteboardType: Data]]
+    let changeCount: Int
+}
+
+enum TextInsertionOutcome: Equatable, Sendable {
+    case confirmedAccessibility
+    case pasteEventSent
+
+    var statusKey: String {
+        self == .confirmedAccessibility ? "delivery.confirmed.short" : "delivery.pasteSent.short"
+    }
+
+    var detailKey: String {
+        self == .confirmedAccessibility ? "delivery.confirmed.detail" : "delivery.pasteSent.detail"
+    }
+}
+
+// Pasteboard providers may synchronously supply even plain text. A timed-out
+// read keeps its slot until it really returns; no queued work or late writes.
+final class ClipboardSnapshotReader: @unchecked Sendable {
+    typealias Read = @Sendable (String) -> ClipboardSnapshot?
+    static let shared = ClipboardSnapshotReader()
+    private let slots: DispatchSemaphore
+    private let timeout: DispatchTimeInterval
+    private let read: Read
+
+    init(maxConcurrent: Int = 2, timeout: DispatchTimeInterval = .milliseconds(500),
+         read: @escaping Read = ClipboardSnapshotReader.systemRead) {
+        slots = DispatchSemaphore(value: max(1, maxConcurrent))
+        self.timeout = timeout
+        self.read = read
+    }
+
+    func snapshot(named name: String) async throws -> ClipboardSnapshot {
+        try Task.checkCancellation()
+        guard tryAcquireSlot() else { throw TextInsertionError.clipboardUnavailable }
+        let request = Request()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard request.install(continuation) else { slots.signal(); return }
+                DispatchQueue.global(qos: .userInitiated).async { [self] in
+                    defer { slots.signal() }
+                    guard !request.isFinished else { return }
+                    let value = autoreleasepool { read(name) }
+                    if let value { request.finish(.success(value)) }
+                    else { request.finish(.failure(TextInsertionError.clipboardUnavailable)) }
+                }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                    request.finish(.failure(TextInsertionError.clipboardUnavailable))
+                }
+            }
+        } onCancel: {
+            request.finish(.failure(CancellationError()))
+        }
+    }
+
+    private func tryAcquireSlot() -> Bool {
+        slots.wait(timeout: .now()) == .success
+    }
+
+    static func systemRead(_ name: String) -> ClipboardSnapshot? {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name(name))
+        let count = pasteboard.changeCount
+        guard let items = TextInsertionService.boundedSnapshot(of: pasteboard),
+              count == pasteboard.changeCount else { return nil }
+        return ClipboardSnapshot(items: items, changeCount: count)
+    }
+
+    private final class Request: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<ClipboardSnapshot, Error>?
+        private var continuation: CheckedContinuation<ClipboardSnapshot, Error>?
+
+        var isFinished: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return result != nil
+        }
+
+        func install(_ continuation: CheckedContinuation<ClipboardSnapshot, Error>) -> Bool {
+            lock.lock()
+            if let result {
+                lock.unlock()
+                continuation.resume(with: result)
+                return false
+            }
+            self.continuation = continuation
+            lock.unlock()
+            return true
+        }
+
+        func finish(_ result: Result<ClipboardSnapshot, Error>) {
+            lock.lock()
+            guard self.result == nil else { lock.unlock(); return }
+            self.result = result
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(with: result)
+        }
+    }
+}
+
 extension NSPasteboard {
     // http://nspasteboard.org/ — clipboard managers (Alfred, Paste, Raycast,
     // Maccy, …) treat any of these marker types as "do not retain in history"
@@ -131,6 +235,8 @@ struct SensitivityGate: Sendable {
 
 @MainActor
 final class TextInsertionService {
+    private let clipboardReader: ClipboardSnapshotReader
+    private var clipboardReadGeneration = 0
     private var lastExternalApplication: NSRunningApplication?
     private nonisolated(unsafe) var activationObserver: NSObjectProtocol?
     // Test seam: the only public way to detect Secure Input (Apple TN2150) is
@@ -149,9 +255,11 @@ final class TextInsertionService {
     // in tests. When set, insert() delegates here and returns; DEBUG-only, so
     // release builds always run the real AX/paste implementation below.
     var insertOverride: ((String, TextInsertionTarget, AppSettings) async throws -> Void)?
+    var insertOverrideOutcome = TextInsertionOutcome.confirmedAccessibility
     #endif
 
-    init() {
+    init(clipboardReader: ClipboardSnapshotReader = .shared) {
+        self.clipboardReader = clipboardReader
         rememberExternalApplication(NSWorkspace.shared.frontmostApplication)
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -261,18 +369,19 @@ final class TextInsertionService {
         return bundleIdentifier != currentBundleIdentifier
     }
 
+    @discardableResult
     func insert(
         _ text: String,
         into target: TextInsertionTarget,
         settings: AppSettings
-    ) async throws {
+    ) async throws -> TextInsertionOutcome {
         if SensitivityGate(target: target, settings: settings).blocksInsertion {
             throw TextInsertionError.blockedSensitiveApplication(target.applicationName)
         }
         #if DEBUG
         if let insertOverride {
             try await insertOverride(text, target, settings)
-            return
+            return insertOverrideOutcome
         }
         #endif
         guard let application = NSRunningApplication(processIdentifier: target.processIdentifier) else {
@@ -292,10 +401,10 @@ final class TextInsertionService {
         // assertion; paste is delivered through the main event loop instead.
         if target.processIdentifier == ProcessInfo.processInfo.processIdentifier {
             try await paste(text, into: target)
-            return
+            return .pasteEventSent
         }
 
-        if try await insertViaAccessibilityPreferringLiveFocus(text, into: target) { return }
+        if try await insertViaAccessibilityPreferringLiveFocus(text, into: target) { return .confirmedAccessibility }
 
         try Task.checkCancellation()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
@@ -303,6 +412,7 @@ final class TextInsertionService {
         }
 
         try await paste(text, into: target)
+        return .pasteEventSent
     }
 
     // The captured `target.focusedElement` is a snapshot taken when dictation
@@ -538,11 +648,7 @@ final class TextInsertionService {
     }
 
     private func postPasteEvents(to target: TextInsertionTarget) throws {
-        try Task.checkCancellation()
-        guard !secureInputActive() else { throw TextInsertionError.secureInputActive }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
-            throw TextInsertionError.targetBusy(target.applicationName)
-        }
+        try validatePasteTarget(target)
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else {
@@ -554,10 +660,19 @@ final class TextInsertionService {
         up.postToPid(target.processIdentifier)
     }
 
+    private func validatePasteTarget(_ target: TextInsertionTarget) throws {
+        try Task.checkCancellation()
+        guard !secureInputActive() else { throw TextInsertionError.secureInputActive }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
+            throw TextInsertionError.targetBusy(target.applicationName)
+        }
+    }
+
     private struct PendingRestore {
         let items: [[NSPasteboard.PasteboardType: Data]]
         let changeCount: Int
         let text: String
+        let pasteboardName: NSPasteboard.Name
         let task: Task<Void, Never>
     }
 
@@ -576,6 +691,7 @@ final class TextInsertionService {
     // termination, and `restore(_:ifUnchanged:expectedText:pasteboard:)`
     // still refuses to touch a clipboard the user has overwritten since.
     func flushPendingRestore() {
+        clipboardReadGeneration &+= 1
         guard let pending = pendingRestore else { return }
         pending.task.cancel()
         pendingRestore = nil
@@ -583,7 +699,7 @@ final class TextInsertionService {
             pending.items,
             ifUnchanged: pending.changeCount,
             expectedText: pending.text,
-            pasteboard: .general
+            pasteboard: NSPasteboard(name: pending.pasteboardName)
         )
     }
 
@@ -599,32 +715,19 @@ final class TextInsertionService {
     }
 
     private func paste(_ text: String, into target: TextInsertionTarget) async throws {
-        let pasteboard = NSPasteboard.general
-        try retainTranscriptIfSecureInputActive(text, pasteboard: pasteboard)
-        let oldItems: [[NSPasteboard.PasteboardType: Data]]
-        if let pending = pendingRestore {
-            // A second dictation within the restore delay would otherwise
-            // snapshot our own previous transcript and later "restore" it over
-            // the user's real clipboard. Take over the original snapshot the
-            // cancelled restore was still holding.
-            pending.task.cancel()
-            pendingRestore = nil
-            guard let snapshot = Self.snapshotForNewPaste(
-                pendingItems: pending.items,
-                pendingChangeCount: pending.changeCount,
-                pendingText: pending.text,
-                pasteboard: pasteboard
-            ) else { throw TextInsertionError.clipboardUnavailable }
-            oldItems = snapshot
-        } else {
-            guard let snapshot = Self.boundedSnapshot(of: pasteboard) else { throw TextInsertionError.clipboardUnavailable }
-            oldItems = snapshot
-        }
-        pasteboard.writeTranscriptText(text, transient: true)
-        let insertedChangeCount = pasteboard.changeCount
+        try await paste(text, into: target, pasteboard: .general,
+                        validate: { try self.validatePasteTarget(target) },
+                        postEvents: { try self.postPasteEvents(to: target) })
+    }
+
+    func paste(_ text: String, into target: TextInsertionTarget, pasteboard: NSPasteboard,
+               validate: () throws -> Void, postEvents: () throws -> Void) async throws {
+        let prepared = try await prepareClipboardForPaste(text, pasteboard: pasteboard, validate: validate)
+        let oldItems = prepared.items
+        let insertedChangeCount = prepared.changeCount
 
         do {
-            try postPasteEvents(to: target)
+            try postEvents()
         } catch {
             Self.restore(oldItems, ifUnchanged: insertedChangeCount, expectedText: text, pasteboard: pasteboard)
             throw error
@@ -653,22 +756,44 @@ final class TextInsertionService {
             items: oldItems,
             changeCount: insertedChangeCount,
             text: text,
+            pasteboardName: pasteboard.name,
             task: task
         )
         try await Task.sleep(for: delay)
     }
 
-    static func snapshot(of pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
-        pasteboard.pasteboardItems?.compactMap { item -> [NSPasteboard.PasteboardType: Data]? in
-            var values: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types {
-                if let data = item.data(forType: type) { values[type] = data }
+    // Shared with named-pasteboard fault tests; posting events remains private.
+    func prepareClipboardForPaste(
+        _ text: String, pasteboard: NSPasteboard, validate: () throws -> Void = {}
+    ) async throws -> ClipboardSnapshot {
+        let attempt = AXWriteAttempt()
+        return try await withTaskCancellationHandler {
+            try retainTranscriptIfSecureInputActive(text, pasteboard: pasteboard)
+            clipboardReadGeneration &+= 1
+            let generation = clipboardReadGeneration
+            let snapshot = try await clipboardReader.snapshot(named: pasteboard.name.rawValue)
+            try Task.checkCancellation()
+            guard generation == clipboardReadGeneration else { throw CancellationError() }
+            try retainTranscriptIfSecureInputActive(text, pasteboard: pasteboard)
+            try validate()
+            guard pasteboard.changeCount == snapshot.changeCount else { throw TextInsertionError.clipboardUnavailable }
+            var oldItems = snapshot.items
+            if let pending = pendingRestore, pending.changeCount == snapshot.changeCount,
+               snapshot.items.first?[.string].flatMap({ String(data: $0, encoding: .utf8) }) == pending.text {
+                oldItems = pending.items
             }
-            return values.isEmpty ? nil : values
-        } ?? []
+            guard attempt.beginWrite() else { throw CancellationError() }
+            // Keep the previous restore alive while awaiting a new read.
+            pendingRestore?.task.cancel()
+            pendingRestore = nil
+            pasteboard.writeTranscriptText(text, transient: true)
+            return ClipboardSnapshot(items: oldItems, changeCount: pasteboard.changeCount)
+        } onCancel: {
+            _ = attempt.expire()
+        }
     }
 
-    static func boundedSnapshot(of pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]]? {
+    nonisolated static func boundedSnapshot(of pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]]? {
         let items = pasteboard.pasteboardItems ?? []
         guard items.count <= 16 else { return nil }
         // Do not resolve file promises or image providers simply to paste text.
@@ -689,22 +814,6 @@ final class TextInsertionService {
             result.append(values)
         }
         return result
-    }
-
-    // If the pasteboard still holds our previous dictation text, the user's
-    // real clipboard is the snapshot the cancelled restore was holding; if the
-    // user copied something new since, snapshot the live pasteboard instead.
-    static func snapshotForNewPaste(
-        pendingItems: [[NSPasteboard.PasteboardType: Data]],
-        pendingChangeCount: Int,
-        pendingText: String,
-        pasteboard: NSPasteboard
-    ) -> [[NSPasteboard.PasteboardType: Data]]? {
-        if pasteboard.changeCount == pendingChangeCount,
-           pasteboard.string(forType: .string) == pendingText {
-            return pendingItems
-        }
-        return boundedSnapshot(of: pasteboard)
     }
 
     static func restore(

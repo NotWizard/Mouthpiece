@@ -45,7 +45,7 @@ struct HistoryView: View {
                                 onCopyProcessed: { copy(item.text) },
                                 onCopyOriginal: { rawText in copy(rawText) },
                                 onDelete: { delete(item) },
-                                onCorrect: environment.settings.correctionLearningEnabled && item.completion == "complete"
+                                onCorrect: environment.settings.correctionLearningEnabled && environment.settings.historyEnabled && item.completion == "complete"
                                     ? { environment.learning.editCorrection(item) } : nil
                             )
                         }

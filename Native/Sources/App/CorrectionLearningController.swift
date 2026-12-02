@@ -7,6 +7,13 @@ final class CorrectionLearningController: ObservableObject {
     @Published private(set) var terms: [LearnedTerm] = []
     @Published private(set) var isAnalyzing = false
     @Published private(set) var errorMessage: String?
+    private enum Failure {
+        case error(Error)
+        case key(String)
+    }
+    private var failure: Failure? {
+        didSet { refreshErrorMessage() }
+    }
     @Published private(set) var captureStatus = "learning.capture.idle"
     @Published private(set) var lastAnalysis: Date?
     @Published private(set) var summary = CorrectionLearningSummary()
@@ -21,28 +28,38 @@ final class CorrectionLearningController: ObservableObject {
     }
     var settings = AppSettings() {
         didSet {
+            if oldValue.uiLanguage != settings.uiLanguage { refreshErrorMessage() }
+            let exclusions = CorrectionSample.normalizedExcludedApplications(settings.correctionExcludedApplications)
+            let previousExclusions = CorrectionSample.normalizedExcludedApplications(oldValue.correctionExcludedApplications)
+            let addedExclusions = !Set(exclusions).subtracting(previousExclusions).isEmpty
+            if exclusions != previousExclusions { refreshRevision += 1 }
             if (oldValue.correctionLearningEnabled && !settings.correctionLearningEnabled)
-                || (oldValue.historyEnabled && !settings.historyEnabled) {
+                || (oldValue.historyEnabled && !settings.historyEnabled) || addedExclusions {
                 generation += 1
                 trackingTask?.cancel()
                 analysisTask?.cancel()
-                captureStatus = "learning.capture.idle"
+                captureStatus = addedExclusions ? "learning.capture.privacyChanged" : "learning.capture.idle"
+                if addedExclusions { lastRecord = nil; lastTarget = nil }
                 let previous = trackingTask
                 Task { [weak self] in
                     await previous?.value
-                    try? await self?.history?.recoverCorrectionSessions()
                     await self?.refresh()
                 }
+            } else if exclusions != previousExclusions {
+                Task { [weak self] in await self?.refresh() }
             }
         }
     }
 
     typealias Extract = @Sendable ([CorrectionSample], [String], AppSettings) async throws -> [LearnedTerm]
+    typealias SnapshotReader = @Sendable (TextInsertionTarget, Bool) async -> CorrectionTextSnapshot?
+    private let snapshotReader: SnapshotReader
     private var history: HistoryRepository?
     private var extract: Extract?
     private var timerTask: Task<Void, Never>?
     private var trackingTask: Task<Void, Never>?
     private var trackingRecordID: Int64?
+    private var captureFinalizationTask: Task<Void, Error>?
     private var analysisTask: Task<Void, Never>?
     private var generation = 0
     private var lastAttempt: Date?
@@ -55,7 +72,22 @@ final class CorrectionLearningController: ObservableObject {
 
     #if DEBUG
     func waitForAnalysis() async { await analysisTask?.value }
+    func waitForTracking() async { await trackingTask?.value }
     #endif
+
+    init(snapshotReader: @escaping SnapshotReader = { target, selectedOnly in
+        await TextInsertionService.correctionSnapshot(for: target, selectedOnly: selectedOnly)
+    }) {
+        self.snapshotReader = snapshotReader
+    }
+
+    private func refreshErrorMessage() {
+        switch failure {
+        case .error(let error): errorMessage = AppLocalization.error(error, language: settings.uiLanguage)
+        case .key(let key): errorMessage = AppLocalization.string(key, language: settings.uiLanguage)
+        case nil: errorMessage = nil
+        }
+    }
 
     func configure(history: HistoryRepository, extract: @escaping Extract) async throws {
         isStopped = false
@@ -64,7 +96,7 @@ final class CorrectionLearningController: ObservableObject {
         do { try await history.recoverCorrectionSessions() }
         catch {
             isStopped = true
-            errorMessage = AppLocalization.error(error, language: settings.uiLanguage)
+            failure = .error(error)
             throw error
         }
         await refresh()
@@ -87,10 +119,11 @@ final class CorrectionLearningController: ObservableObject {
         let revision = refreshRevision
         let filter = termFilter
         let pageSize = termPageSize
+        let exclusions = settings.correctionExcludedApplications
         do {
             let currentSamples = try await history.correctionSamples(limit: 100)
             let page = try await history.learnedTerms(status: filter, limit: pageSize + 1)
-            let currentSummary = try await history.correctionSummary()
+            let currentSummary = try await history.correctionSummary(excludedApplications: exclusions)
             guard revision == refreshRevision else { return }
             samples = currentSamples
             terms = Array(page.prefix(pageSize))
@@ -101,7 +134,7 @@ final class CorrectionLearningController: ObservableObject {
                 nextEligibleAt = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now))
             }
         } catch {
-            if revision == refreshRevision { errorMessage = AppLocalization.error(error, language: settings.uiLanguage) }
+            if revision == refreshRevision { failure = .error(error) }
         }
     }
 
@@ -141,6 +174,7 @@ final class CorrectionLearningController: ObservableObject {
             defer { if self.trackingRecordID == record.id { self.trackingRecordID = nil } }
             var sample = CorrectionSample(id: record.id, original: record.text, timestamp: record.timestamp,
                                           application: target?.applicationName ?? "")
+            sample.applicationBundleIdentifier = target?.bundleIdentifier
             guard sample.original.utf16.count <= 16_000 else {
                 self.captureStatus = "learning.capture.unavailable"
                 return
@@ -150,10 +184,13 @@ final class CorrectionLearningController: ObservableObject {
                 sample.captureOutcome = before == nil ? "unavailable" : "tracking"
                 try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
                 await self.refresh()
+                guard epoch == self.generation, !Task.isCancelled else { throw CancellationError() }
                 if let before, let target {
                     try? await Task.sleep(for: .milliseconds(150))
-                    if !Task.isCancelled, !before.hasMarkedText,
-                       let after = await TextInsertionService.correctionSnapshot(for: target), !after.hasMarkedText,
+                    guard epoch == self.generation, !Task.isCancelled else { throw CancellationError() }
+                    let after = await self.snapshotReader(target, false)
+                    guard epoch == self.generation, !Task.isCancelled else { throw CancellationError() }
+                    if !before.hasMarkedText, let after, !after.hasMarkedText,
                        CFEqual(before.element, after.element),
                        let anchor = CorrectionAnchor(before: before.text, selection: before.selection,
                                                      inserted: record.text, after: after.text) {
@@ -167,8 +204,8 @@ final class CorrectionLearningController: ObservableObject {
                             if let observation { await observation.waitForChange() }
                             else { do { try await Task.sleep(for: .milliseconds(750)) } catch { break } }
                             guard !Task.isCancelled,
-                                  let current = await TextInsertionService.correctionSnapshot(for: target),
-                                  epoch == self.generation,
+                                  let current = await self.snapshotReader(target, false),
+                                  epoch == self.generation, !Task.isCancelled,
                                   CFEqual(before.element, current.element),
                                   let corrected = anchor.correctedText(in: current.text) else {
                                 sample.captureOutcome = "changed"
@@ -177,6 +214,8 @@ final class CorrectionLearningController: ObservableObject {
                             if current.hasMarkedText {
                                 sample.corrected = nil
                                 sample.captureOutcome = "composing"
+                                sample.revision = UUID()
+                                try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
                                 break
                             }
                             if corrected != observed {
@@ -200,34 +239,45 @@ final class CorrectionLearningController: ObservableObject {
                         if sample.captureOutcome == "tracking" {
                             sample.captureOutcome = Date() >= deadline ? "expired" : "finished"
                         }
-                        self.captureStatus = "learning.capture.\(sample.captureOutcome ?? "finished")"
+                        if epoch == self.generation, !Task.isCancelled {
+                            self.captureStatus = "learning.capture.\(sample.captureOutcome ?? "finished")"
+                        }
                     } else {
                         let outcome = before.hasMarkedText ? "composing" : "unavailable"
                         sample.captureOutcome = outcome
                         self.captureStatus = "learning.capture.\(outcome)"
                     }
                 } else { self.captureStatus = "learning.capture.unavailable" }
-                // Capture is local. Only the batch scheduler is allowed to call the model.
-                guard epoch == self.generation else { return }
-                sample.ready = true
-                sample.revision = UUID()
-                try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
-                await self.refresh()
-                self.analyze()
             } catch {
-                guard epoch == self.generation else { return }
-                self.errorMessage = AppLocalization.error(error, language: self.settings.uiLanguage)
-                // A failed observation must never leave the queue blocked. Keep
-                // only the previously settled correction; no transient text is added.
-                if epoch == self.generation {
-                    sample.ready = true
-                    sample.captureOutcome = "interrupted"
-                    sample.revision = UUID()
-                    try? await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
-                    await self.refresh()
+                if epoch == self.generation, !Task.isCancelled, !(error is CancellationError) {
+                    self.failure = .error(error)
                 }
+                sample.captureOutcome = "interrupted"
             }
+            // Cancellation must not import the observer's last, possibly unsettled
+            // text. Finish only the stable row already persisted by this capture.
+            let outcome = epoch == self.generation ? (sample.captureOutcome ?? "finished") : "interrupted"
+            await self.finishCapture(record.id, storageEpoch: storageEpoch,
+                                     outcome: outcome == "tracking" ? "finished" : outcome, history: history)
+            guard epoch == self.generation else { return }
+            await self.refresh()
+            // Stopping an observer never starts a new cloud batch.
+            if !Task.isCancelled { self.analyze() }
         }
+    }
+
+    private func finishCapture(_ recordID: Int64, storageEpoch: UUID, outcome: String,
+                               history: HistoryRepository) async {
+        // The bounded wrapper is independent of the cancelled observer. Retaining
+        // its handle lets explicit data clearing revoke a queued database update.
+        let operation = Task { try await history.finishCorrectionCapture(id: recordID,
+                                                                          expectedEpoch: storageEpoch, outcome: outcome) }
+        let finalization = Task<Void, Error> {
+            _ = try await DictationCoordinator.reasoningWithTimeout(operation, timeout: .milliseconds(500))
+        }
+        captureFinalizationTask = finalization
+        _ = try? await finalization.value
+        captureFinalizationTask = nil
     }
 
     func recordCorrection(_ record: TranscriptionRecord, corrected: String) async throws {
@@ -248,6 +298,11 @@ final class CorrectionLearningController: ObservableObject {
         guard epoch == generation, settings.historyEnabled, !isStopped else { throw CancellationError() }
         var sample = CorrectionSample(id: record.id, original: record.text, corrected: clean,
                                       timestamp: record.timestamp, application: prior?.application ?? "", source: "manual")
+        sample.applicationBundleIdentifier = prior?.applicationBundleIdentifier
+        sample.reviewedExcludedApplications = CorrectionSample.normalizedExcludedApplications(settings.correctionExcludedApplications)
+        guard sample.isEligibleForLearning(excludedApplications: settings.correctionExcludedApplications) else {
+            throw CorrectionLearningError.excludedSource
+        }
         sample.captureOutcome = "manual"
         sample.revision = UUID()
         try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
@@ -261,8 +316,10 @@ final class CorrectionLearningController: ObservableObject {
         let epoch = generation
         Task { [weak self] in
             guard let self else { return }
-            guard let snapshot = await TextInsertionService.correctionSnapshot(for: target, selectedOnly: true) else {
-                self.errorMessage = AppLocalization.string("learning.error.selection", language: self.settings.uiLanguage)
+            let snapshot = await self.snapshotReader(target, true)
+            guard epoch == self.generation, self.settings.correctionLearningEnabled else { return }
+            guard let snapshot else {
+                self.failure = .key("learning.error.selection")
                 return
             }
             guard epoch == self.generation, self.settings.correctionLearningEnabled else { return }
@@ -277,25 +334,34 @@ final class CorrectionLearningController: ObservableObject {
               !isDictating, !isAnalyzing, let history, let extract else { return }
         if !manual, let lastAttempt, Date().timeIntervalSince(lastAttempt) < 300 { return }
         isAnalyzing = true
-        errorMessage = nil
+        failure = nil
         let epoch = generation
         let configuration = settings
         analysisTask = Task { [weak self] in
             guard let self else { return }
             defer { self.isAnalyzing = false }
             do {
-                var cohort = try await history.correctionBatch(settings: configuration, manual: manual)
-                guard !cohort.isEmpty else { return }
+                let cohort = try await history.correctionBatch(settings: configuration, manual: manual)
+                guard !cohort.isEmpty else {
+                    if manual { self.failure = .error(CorrectionLearningError.insufficientContext) }
+                    return
+                }
                 let known = try await history.excludedLearningTerms()
                 try Task.checkCancellation()
                 guard epoch == self.generation, self.settings.correctionLearningEnabled else { return }
                 let excluded = configuration.terminologyProfile.preferredTerms + known
-                var batch = CorrectionBatch.fittingPrefix(cohort, excludedTerms: excluded)
-                while batch.isEmpty, let oversized = cohort.first {
+                let plan = CorrectionBatch.prepare(cohort, excludedTerms: excluded)
+                for oversized in plan.oversized {
+                    try Task.checkCancellation()
+                    guard epoch == self.generation else { return }
                     try await history.blockOversizeCorrection(oversized)
-                    cohort.removeFirst()
-                    batch = CorrectionBatch.fittingPrefix(cohort, excludedTerms: excluded)
-                    self.errorMessage = AppLocalization.error(CorrectionLearningError.tooMuchText, language: configuration.uiLanguage)
+                }
+                if !plan.oversized.isEmpty {
+                    self.failure = .error(CorrectionLearningError.tooMuchText)
+                }
+                let batch = plan.samples
+                if batch.isEmpty, plan.oversized.isEmpty, plan.waitingForContext, manual {
+                    self.failure = .error(CorrectionLearningError.insufficientContext)
                 }
                 guard !batch.isEmpty else { await self.refresh(); return }
                 let result: [LearnedTerm]
@@ -314,7 +380,7 @@ final class CorrectionLearningController: ObservableObject {
                 // Keep the batch pending for the next enabled run.
             } catch {
                 self.lastAttempt = Date()
-                self.errorMessage = AppLocalization.error(error, language: self.settings.uiLanguage)
+                self.failure = .error(error)
                 await self.refresh()
             }
         }
@@ -329,7 +395,7 @@ final class CorrectionLearningController: ObservableObject {
             guard epoch == generation else { return }
             onDictionaryChanged?(words)
             await refresh()
-        } catch { errorMessage = AppLocalization.error(error, language: settings.uiLanguage) }
+        } catch { failure = .error(error) }
     }
 
     func accept(_ term: LearnedTerm, spelling: String? = nil) async {
@@ -347,7 +413,7 @@ final class CorrectionLearningController: ObservableObject {
             guard epoch == generation else { return }
             onDictionaryChanged?(words)
             await refresh()
-        } catch { errorMessage = AppLocalization.error(error, language: settings.uiLanguage) }
+        } catch { failure = .error(error) }
     }
 
     func editCorrection(_ record: TranscriptionRecord) {
@@ -359,7 +425,7 @@ final class CorrectionLearningController: ObservableObject {
                 guard epoch == generation, settings.historyEnabled, settings.correctionLearningEnabled else { return }
                 manualText = sample?.corrected ?? record.text
                 manualRecord = record
-            } catch { errorMessage = AppLocalization.error(error, language: settings.uiLanguage) }
+            } catch { failure = .error(error) }
         }
     }
 
@@ -372,13 +438,14 @@ final class CorrectionLearningController: ObservableObject {
                 guard epoch == self.generation else { return }
                 self.evidenceSample = sample
             }
-            catch { self.errorMessage = AppLocalization.error(error, language: self.settings.uiLanguage) }
+            catch { self.failure = .error(error) }
         }
     }
 
     func clear() async {
         generation += 1
         trackingTask?.cancel()
+        captureFinalizationTask?.cancel()
         analysisTask?.cancel()
         lastRecord = nil
         lastTarget = nil
@@ -393,8 +460,8 @@ final class CorrectionLearningController: ObservableObject {
             await refresh()
             isStopped = false
             startTimer()
-            errorMessage = nil
-        } catch { errorMessage = AppLocalization.error(error, language: settings.uiLanguage) }
+            failure = nil
+        } catch { failure = .error(error) }
     }
 
     func shutdown() async {

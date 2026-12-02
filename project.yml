@@ -2,7 +2,7 @@ name: Mouthpiece
 packages:
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle.git
-    exactVersion: 2.9.4
+    exactVersion: 2.9.6
 options:
   minimumXcodeGenVersion: 2.45.0
   deploymentTarget:
@@ -15,8 +15,8 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     CLANG_ENABLE_MODULES: YES
     ENABLE_HARDENED_RUNTIME: YES
-    MARKETING_VERSION: 2.2.3
-    CURRENT_PROJECT_VERSION: 20203
+    MARKETING_VERSION: 2.2.4
+    CURRENT_PROJECT_VERSION: 20204
     SPARKLE_PUBLIC_ED_KEY: "xRChY2RKm/B9cIqShYuSXEzg9pOkg+FC2eV1StcYNsk="
 targets:
   Mouthpiece:

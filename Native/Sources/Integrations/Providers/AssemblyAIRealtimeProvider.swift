@@ -2,6 +2,7 @@ import Foundation
 
 actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
     private let session: URLSession
+    private var requestAuthorization: RequestAuthorization?
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var eventHandler: (@Sendable (RealtimeTranscriptionEvent) -> Void)?
@@ -38,6 +39,8 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void
     ) async throws {
+        requestAuthorization = configuration.requestAuthorization
+        try requestAuthorization?.check()
         await cancel()
         eventHandler = onEvent
         turns.removeAll()
@@ -65,6 +68,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
         request.setValue(configuration.apiKey, forHTTPHeaderField: "Authorization")
         let socket = session.webSocketTask(with: request)
         self.socket = socket
+        try requestAuthorization?.check()
         socket.resume()
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(socket, generation: generation)
@@ -87,11 +91,12 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
     }
 
     func send(pcm16: Data) async throws {
+        try requestAuthorization?.check()
         guard ready, let socket, socket.state == .running else {
             appendPending(pcm16)
             return
         }
-        try await socket.send(.data(pcm16))
+        try await socket.send(.data(pcm16), authorization: requestAuthorization)
     }
 
     func finish() async throws -> String {
@@ -103,7 +108,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
         }
         guard let socket else { throw RealtimeIncompleteError(partialText: joinedTranscript(), reason: "Connection closed before finalization") }
         let generation = self.generation
-        try await socket.send(.string(#"{"type":"Terminate"}"#))
+        try await socket.send(.string(#"{"type":"Terminate"}"#), authorization: requestAuthorization)
         try ensureCurrent(socket: socket, generation: generation)
         // Audit P2-4: shared finalize budget — falls through to best-partial
         // when `Termination` never arrives.
@@ -239,7 +244,7 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
     private func flushPendingAudio(_ socket: URLSessionWebSocketTask, generation: Int) async throws {
         for frame in pendingAudio.detachAll() {
             try ensureCurrent(socket: socket, generation: generation)
-            try await socket.send(.data(frame))
+            try await socket.send(.data(frame), authorization: requestAuthorization)
         }
     }
 

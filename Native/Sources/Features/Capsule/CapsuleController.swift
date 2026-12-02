@@ -169,7 +169,7 @@ enum CapsuleContentKind: Equatable {
         if snapshot.phase == .failed { return .error }
         // .processing returns before the transcript check on purpose: the
         // capsule shows "Refining…" even when a partial transcript exists.
-        if snapshot.phase == .processing { return .status }
+        if snapshot.phase == .processing || snapshot.phase == .completed { return .status }
         if !snapshot.partialText.isEmpty { return .transcript }
         switch snapshot.phase {
         case .stopping, .finalizing, .inserting, .completed: return .status
@@ -278,7 +278,9 @@ final class CapsuleController {
     }
 
     private func announcePhaseChange(_ snapshot: DictationSnapshot) {
-        let key = Self.announcementKey(for: snapshot.phase)
+        let key = snapshot.phase == .completed
+            ? snapshot.insertionOutcome?.statusKey ?? Self.announcementKey(for: snapshot.phase)
+            : Self.announcementKey(for: snapshot.phase)
         guard key != lastAnnouncedKey else { return }
         lastAnnouncedKey = key
         guard let key else { return }
@@ -533,7 +535,7 @@ private struct CapsuleView: View {
         case .stopping, .finalizing: AppLocalization.string("capsule.transcribing", language: model.language)
         case .processing: AppLocalization.string("capsule.polishing", language: model.language)
         case .inserting: AppLocalization.string("capsule.inserting", language: model.language)
-        case .completed: AppLocalization.string("capsule.success", language: model.language)
+        case .completed: AppLocalization.string(model.snapshot.insertionOutcome?.statusKey ?? "capsule.success", language: model.language)
         default: nil
         }
     }

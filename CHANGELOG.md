@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 录音期间的前台应用、输入框及安全输入状态纳入会话许可，检测到目标变化后停止后续发送并禁止恢复路径继续上传；运行中关闭历史会撤销尚未提交的保存许可。系统通知与查询仍有检测延迟，已经发送的音频无法撤回。
+- 学习排除规则同时限制待分析样本；新记录保留应用来源，来源不明确的旧记录在有排除规则时留在本地，须在当前规则下人工复核。收紧规则会取消观察和在途归纳，已批准词库不因此删除。
+- 学习队列来源索引与“可分析数量”使用同一规范化规则，SQL 汇总不创建批次；数据库版本升至 3，一次性事务迁移保留历史、纠正和词库，旧客户端明确拒绝新库。手动降级需要升级前备份。
+- 批量归纳优先对完整批次自适应压缩背景；仍超出预算才拆成多条记录的子批。提取入口拒绝单条，正常单例等待下一条，确实过大的记录单独隔离，避免静默退化为逐条提取。
+- 剪贴板快照改为后台限并发读取，超时不释放实际仍阻塞的槽位；取消、迟到结果、用户后来复制以及连续粘贴均重新校验，保留原始剪贴板恢复任务。
+- 清空、单条删除和保留期清理同时清除无法解析来源的损坏词条证据；健康词条和独立词库保留，导出不会携带已清理的合成测试标记。
+- 学习错误保留类型或本地化 key，切换应用语言时重新渲染，已清空的错误不会重新出现。
+- 区分辅助功能已确认写入与仅发送粘贴事件，在胶囊、无障碍通告和控制面板保留准确状态；转写完整性与编辑器写入结果分开记录。
+- 修复英文小窗口中权限说明撑高整个侧栏、导致顶部导航和页头被裁切的问题；明确侧栏内容最小宽度，在真实 860×640 窗口验证完整显示与滚动可达。
+- 普通停止观察只结束对应的已存稳定纠正记录，修复取消保护使“已就绪”标记无法完成的问题；清空、隐私撤销和新观察不会被旧收尾改写。完整 CI 门槛同步至 302 项，独立原生 AX fixture 继续单独执行。
+- 续审更新组件：Sparkle 与发布签名工具统一固定至 2.9.6，包含上游安装器移动归档及符号链接校验修复；保留对应源码 revision 和下载 SHA-256。更新包仍须通过双架构验包和签名回读。
+- 发布元数据校验改用 Ubuntu runner，减少不需要 macOS 的排队；完整 macOS/Intel 测试、签名、最低系统和产物回读门禁保持必需。
+- Revoke session permission when the input context changes, stopping subsequent sends and fallback uploads. Turning history off during dictation revokes saves that have not committed; asynchronous detection cannot retract audio already sent.
+- Apply learning exclusions to queued samples, retain source metadata, and require review under the current rules for legacy samples with unknown origin. Tightened rules cancel capture and in-flight analysis without removing approved vocabulary.
+- Use matching source normalization for learning eligibility and SQL counts without reserving batches. Database version 3 migrates history, corrections and vocabulary transactionally; older clients reject it, so manual downgrades require a pre-upgrade backup.
+- Compress context across the whole batch before splitting only when required by the budget. Extraction rejects single-record requests; eligible singletons wait for more context while oversized records are isolated.
+- Read clipboard snapshots off the main thread with bounded real concurrency. Timeouts, cancellation, stale results, later user copies and consecutive pastes preserve the original restore operation.
+- Purge corrupt learning evidence during history removal and retention cleanup while preserving healthy terms and the independently editable vocabulary.
+- Preserve typed learning failures or localization keys so existing errors follow the app language and cleared failures stay cleared.
+- Distinguish verified Accessibility insertion from a dispatched paste event in capsule, accessibility announcements and persistent panel feedback; keep transcription completeness separate from delivery outcome.
+- Constrain sidebar content width so English permission text no longer enlarges the split view and clips navigation or page headings in a real 860×640 window; keep content reachable by scrolling.
+- Finalize only the stored stable correction for the ending observer, fixing a cancellation check that left it unready without overwriting clearing, privacy changes or a new capture. Raise the full CI floor to 302 tests while retaining the separate native AX fixture.
+- Pin Sparkle and release signing tools to 2.9.6, including upstream archive-move and symlink validation fixes, with an exact source revision and download SHA-256. Dual-architecture artifact checks and signature readback remain required.
+- Validate release metadata on Ubuntu instead of consuming a macOS runner; keep the full macOS/Intel tests, signing, minimum-system checks and artifact readback mandatory.
+
 ## [2.2.3] - 2026-12-02
 
 ### Changed

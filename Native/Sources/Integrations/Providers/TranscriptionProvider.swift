@@ -7,6 +7,7 @@ struct RealtimeTranscriptionConfiguration: Equatable, Sendable {
     var language: String?
     var silenceDurationMilliseconds: Int
     var preferredTerms: [String]
+    var requestAuthorization: RequestAuthorization?
 
     init(
         apiKey: String,
@@ -14,7 +15,8 @@ struct RealtimeTranscriptionConfiguration: Equatable, Sendable {
         sampleRate: Int = 16_000,
         language: String? = nil,
         silenceDurationMilliseconds: Int = 400,
-        preferredTerms: [String] = []
+        preferredTerms: [String] = [],
+        requestAuthorization: RequestAuthorization? = nil
     ) {
         self.apiKey = apiKey
         self.model = model
@@ -22,6 +24,7 @@ struct RealtimeTranscriptionConfiguration: Equatable, Sendable {
         self.language = language == "auto" ? nil : language
         self.silenceDurationMilliseconds = max(200, silenceDurationMilliseconds)
         self.preferredTerms = preferredTerms
+        self.requestAuthorization = requestAuthorization
     }
 }
 
@@ -141,4 +144,5 @@ struct BatchTranscriptionConfiguration: Sendable {
     /// realtime channel, so hot words stay alive during batch fallback. Other
     /// providers keep using `prompt`.
     var preferredTerms: [String] = []
+    var requestAuthorization: RequestAuthorization?
 }

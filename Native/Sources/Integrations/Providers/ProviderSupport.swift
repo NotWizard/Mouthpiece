@@ -58,8 +58,11 @@ enum ProviderHTTP {
             || (parts.scheme?.lowercased() == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host))
     }
 
-    static func data(for request: URLRequest, session: URLSession, maximumBytes: Int = 1_048_576) async throws -> (Data, URLResponse) {
+    static func data(for request: URLRequest, session: URLSession, maximumBytes: Int = 1_048_576,
+                     isAuthorized: @Sendable () -> Bool = { true }) async throws -> (Data, URLResponse) {
         guard let url = request.url, validEndpoint(url) else { throw URLError(.badURL) }
+        try Task.checkCancellation()
+        guard isAuthorized() else { throw CancellationError() }
         let (bytes, response) = try await session.bytes(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let limit = (200..<300).contains(status) ? maximumBytes : 16_384

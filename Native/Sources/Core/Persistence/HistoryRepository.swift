@@ -110,7 +110,10 @@ actor HistoryRepository {
         connection.pointer = nil
     }
 
-    func save(text: String, rawText: String?, completion: String = "complete") throws -> TranscriptionRecord {
+    func save(text: String, rawText: String?, completion: String = "complete",
+              canSave: @Sendable () -> Bool = { true }) throws -> TranscriptionRecord {
+        try Task.checkCancellation()
+        guard canSave() else { throw CancellationError() }
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanText.isEmpty else {
             throw HistoryRepositoryError.sqlite(message: "Cannot save an empty transcription")
@@ -128,6 +131,8 @@ actor HistoryRepository {
             sqlite3_bind_null(statement, 2)
         }
         sqlite3_bind_text(statement, 3, completion, -1, Self.transient)
+        try Task.checkCancellation()
+        guard canSave() else { throw CancellationError() }
         try stepDone(statement)
         let saved = try record(id: sqlite3_last_insert_rowid(database))
         // P2-17: 攒够 pruneEveryNWrites 次写入才跑一次保留清理——避免每条 save() 都做
@@ -393,7 +398,7 @@ actor HistoryRepository {
             throw HistoryRepositoryError.sqlite(message: "The database version could not be read.")
         }
         let versionRead = sqlite3_step(version)
-        let supported = versionRead == SQLITE_ROW && sqlite3_column_int(version, 0) <= 2
+        let supported = versionRead == SQLITE_ROW && sqlite3_column_int(version, 0) <= 3
         sqlite3_finalize(version)
         guard supported else {
             throw HistoryRepositoryError.sqlite(message: "This history requires a newer Mouthpiece version.")
@@ -455,6 +460,7 @@ actor HistoryRepository {
                 ("ready", "INTEGER NOT NULL DEFAULT 1"), ("revision", "TEXT NOT NULL DEFAULT ''"),
                 ("has_correction", "INTEGER NOT NULL DEFAULT 0"), ("capture_outcome", "TEXT"),
                 ("cohort", "TEXT"), ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
+                ("source_name", "TEXT NOT NULL DEFAULT ''"), ("source_bundle", "TEXT"), ("reviewed_exclusions", "TEXT"),
             ] where !sampleColumns.contains(name) {
                 try execute(database, "ALTER TABLE correction_samples ADD COLUMN \(name) \(type)")
             }
@@ -466,9 +472,12 @@ actor HistoryRepository {
             if !sampleColumns.contains("revision") {
                 try backfillLearningColumns(database)
             }
+            if !Set(["source_name", "source_bundle", "reviewed_exclusions"]).isSubset(of: sampleColumns) {
+                try backfillLearningSources(database)
+            }
             try execute(database, "CREATE INDEX IF NOT EXISTS idx_correction_queue ON correction_samples(processed, quarantined, ready, history_id)")
             try execute(database, "CREATE INDEX IF NOT EXISTS idx_learned_status ON learned_terms(quarantined, status, term_key)")
-            try execute(database, "PRAGMA user_version=2")
+            try execute(database, "PRAGMA user_version=3")
             try execute(database, "COMMIT")
         } catch {
             try? execute(database, "ROLLBACK")
@@ -501,6 +510,53 @@ actor HistoryRepository {
                 try execute(database, "UPDATE \(table) SET \(assignments) WHERE rowid=\(id)")
             }
         }
+    }
+
+    private static func backfillLearningSources(_ database: OpaquePointer?) throws {
+        var rows: OpaquePointer?
+        var update: OpaquePointer?
+        defer { sqlite3_finalize(rows); sqlite3_finalize(update) }
+        guard sqlite3_prepare_v2(database, "SELECT history_id, payload FROM correction_samples", -1, &rows, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(database, "UPDATE correction_samples SET source_name=?, source_bundle=?, reviewed_exclusions=? WHERE history_id=?",
+                                 -1, &update, nil) == SQLITE_OK else {
+            throw HistoryRepositoryError.sqlite(message: "Could not migrate learning source metadata.")
+        }
+        while true {
+            let status = sqlite3_step(rows)
+            if status == SQLITE_DONE { return }
+            guard status == SQLITE_ROW, let payload = sqlite3_column_text(rows, 1) else {
+                throw HistoryRepositoryError.sqlite(message: "Could not read learning source metadata.")
+            }
+            let id = sqlite3_column_int64(rows, 0)
+            guard let sample = try? JSONDecoder().decode(CorrectionSample.self, from: Data(String(cString: payload).utf8)) else {
+                try execute(database, "UPDATE correction_samples SET quarantined=1 WHERE history_id=\(id)")
+                continue
+            }
+            sqlite3_reset(update)
+            try bindLearningSource(sample, to: update, startingAt: 1)
+            sqlite3_bind_int64(update, 4, id)
+            guard sqlite3_step(update) == SQLITE_DONE else {
+                throw HistoryRepositoryError.sqlite(message: "Could not save learning source metadata.")
+            }
+        }
+    }
+
+    private static func normalizedSource(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().precomposedStringWithCanonicalMapping
+    }
+
+    private static func exclusionPolicyKey(_ applications: [String]) throws -> String {
+        let normalized = CorrectionSample.normalizedExcludedApplications(applications).map { $0.precomposedStringWithCanonicalMapping }
+        return try JSONEncoder().encode(normalized).base64EncodedString()
+    }
+
+    private static func bindLearningSource(_ sample: CorrectionSample, to statement: OpaquePointer?, startingAt index: Int32) throws {
+        sqlite3_bind_text(statement, index, normalizedSource(sample.application), -1, transient)
+        let bundle = sample.applicationBundleIdentifier.map(normalizedSource) ?? ""
+        if bundle.isEmpty { sqlite3_bind_null(statement, index + 1) } else { sqlite3_bind_text(statement, index + 1, bundle, -1, transient) }
+        if let reviewed = sample.reviewedExcludedApplications {
+            sqlite3_bind_text(statement, index + 2, try exclusionPolicyKey(reviewed), -1, transient)
+        } else { sqlite3_bind_null(statement, index + 2) }
     }
 
     private static func columnNames(_ database: OpaquePointer?, table: String) throws -> Set<String> {
@@ -576,19 +632,55 @@ extension HistoryRepository {
     /// A reserved cohort survives a split or retry, so its last <50 records do
     /// not wait forever for another count threshold after the first chunk commits.
     func correctionBatch(settings: AppSettings, manual: Bool) throws -> [CorrectionSample] {
-        let reserved: [CorrectionSample] = try learningPayloads(
-            "SELECT rowid, payload FROM correction_samples WHERE quarantined=0 AND processed=0 AND ready=1 AND cohort IS NOT NULL ORDER BY history_id LIMIT 100",
-            table: "correction_samples", as: CorrectionSample.self)
-        if !reserved.isEmpty { return reserved }
+        try Task.checkCancellation()
+        let reserved = try eligibleCorrectionSamples(condition: "AND c.cohort IS NOT NULL",
+                                                    exclusions: settings.correctionExcludedApplications, limit: 100)
+        if reserved.count > 1 { return reserved }
         let daily = !manual && settings.correctionLearningSchedule == "daily"
         let beforeToday = daily ? "AND t.timestamp < '\(SQLiteDateParser.string(from: Calendar.current.startOfDay(for: .now)))'" : ""
-        let pending: [CorrectionSample] = try learningPayloads(
-            "SELECT c.rowid, c.payload FROM correction_samples c JOIN transcriptions t ON t.id=c.history_id WHERE c.quarantined=0 AND c.processed=0 AND c.ready=1 \(beforeToday) ORDER BY c.history_id LIMIT 100",
-            table: "correction_samples", as: CorrectionSample.self)
-        let selected = CorrectionBatch.select(pending, settings: settings, manual: manual)
+        let pending = try eligibleCorrectionSamples(condition: "AND c.cohort IS NULL \(beforeToday)",
+                                                   exclusions: settings.correctionExcludedApplications,
+                                                   limit: max(1, min(100, settings.correctionLearningBatchSize) - reserved.count))
+        if pending.isEmpty, !reserved.isEmpty { return reserved }
+        let selected = reserved.isEmpty ? CorrectionBatch.select(pending, settings: settings, manual: manual)
+            : (reserved + pending).sorted { $0.id < $1.id }
         guard !selected.isEmpty else { return [] }
         let ids = selected.map { String($0.id) }.joined(separator: ",")
+        try Task.checkCancellation()
         try execute("UPDATE correction_samples SET cohort='\(UUID().uuidString)' WHERE history_id IN (\(ids))")
+        return selected
+    }
+
+    private func eligibleCorrectionSamples(condition: String, exclusions: [String], limit: Int) throws -> [CorrectionSample] {
+        let statement = try prepare("""
+            SELECT c.history_id, c.payload FROM correction_samples c JOIN transcriptions t ON t.id=c.history_id
+            WHERE c.quarantined=0 AND c.processed=0 AND c.ready=1 AND c.history_id > ? \(condition)
+            ORDER BY c.history_id LIMIT 100
+            """)
+        defer { sqlite3_finalize(statement) }
+        var cursor = Int64.min
+        var selected: [CorrectionSample] = []
+        while selected.count < limit {
+            try Task.checkCancellation()
+            sqlite3_bind_int64(statement, 1, cursor)
+            var scanned = 0
+            var corruptIDs: [Int64] = []
+            while selected.count < limit {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW, let text = sqlite3_column_text(statement, 1) else { throw currentError() }
+                cursor = sqlite3_column_int64(statement, 0)
+                scanned += 1
+                if let sample = try? JSONDecoder().decode(CorrectionSample.self, from: Data(String(cString: text).utf8)) {
+                    if sample.isEligibleForLearning(excludedApplications: exclusions) { selected.append(sample) }
+                } else { corruptIDs.append(cursor) }
+            }
+            sqlite3_reset(statement)
+            if !corruptIDs.isEmpty {
+                try execute("UPDATE correction_samples SET quarantined=1 WHERE history_id IN (\(corruptIDs.map(String.init).joined(separator: ",")))")
+            }
+            if scanned < 100 { break }
+        }
         return selected
     }
 
@@ -601,6 +693,7 @@ extension HistoryRepository {
     }
 
     func saveCorrectionSample(_ sample: CorrectionSample, expectedEpoch: UUID? = nil) throws {
+        try Task.checkCancellation()
         if let expectedEpoch, expectedEpoch != learningEpoch { throw CancellationError() }
         // Deleted history must not be resurrected by a late capture callback.
         let lookup = try prepare("SELECT text, completion FROM transcriptions WHERE id=?")
@@ -622,10 +715,12 @@ extension HistoryRepository {
             throw CorrectionLearningError.invalidCorrection
         }
         let statement = try prepare("""
-            INSERT INTO correction_samples (history_id, payload, processed, ready, revision, has_correction, capture_outcome)
-            VALUES (?, ?, 0, ?, ?, ?, ?)
+            INSERT INTO correction_samples (history_id, payload, processed, ready, revision, has_correction, capture_outcome,
+                                            source_name, source_bundle, reviewed_exclusions)
+            VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(history_id) DO UPDATE SET payload=excluded.payload, processed=0, ready=excluded.ready,
-            revision=excluded.revision, has_correction=excluded.has_correction, capture_outcome=excluded.capture_outcome, quarantined=0
+            revision=excluded.revision, has_correction=excluded.has_correction, capture_outcome=excluded.capture_outcome, quarantined=0,
+            source_name=excluded.source_name, source_bundle=excluded.source_bundle, reviewed_exclusions=excluded.reviewed_exclusions
             """)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, sample.id)
@@ -636,7 +731,39 @@ extension HistoryRepository {
         sqlite3_bind_int(statement, 5, sample.hasCorrection ? 1 : 0)
         if let outcome = sample.captureOutcome { sqlite3_bind_text(statement, 6, outcome, -1, Self.transient) }
         else { sqlite3_bind_null(statement, 6) }
+        try Self.bindLearningSource(sample, to: statement, startingAt: 7)
+        try Task.checkCancellation()
         try stepDone(statement)
+    }
+
+    /// Finish only this observer's persisted capture, without importing text
+    /// from its cancelled task or recreating a row removed by privacy cleanup.
+    @discardableResult
+    func finishCorrectionCapture(id: Int64, expectedEpoch: UUID, outcome: String = "finished") throws -> Bool {
+        try Task.checkCancellation()
+        guard expectedEpoch == learningEpoch else { return false }
+        let stored: [CorrectionSample] = try learningPayloads(
+            "SELECT rowid, payload FROM correction_samples WHERE history_id=\(id) AND processed=0 AND quarantined=0 AND ready=0",
+            table: "correction_samples", as: CorrectionSample.self)
+        guard var sample = stored.first, !sample.ready else { return false }
+        let priorRevision = sample.revision
+        sample.ready = true
+        sample.revision = UUID()
+        sample.captureOutcome = outcome
+        let statement = try prepare("""
+            UPDATE correction_samples SET payload=?, ready=1, revision=?, capture_outcome=?
+            WHERE history_id=? AND revision=? AND processed=0 AND quarantined=0 AND ready=0
+            """)
+        defer { sqlite3_finalize(statement) }
+        let payload = String(bytes: try JSONEncoder().encode(sample), encoding: .utf8)!
+        sqlite3_bind_text(statement, 1, payload, -1, Self.transient)
+        sqlite3_bind_text(statement, 2, sample.revision.uuidString, -1, Self.transient)
+        sqlite3_bind_text(statement, 3, outcome, -1, Self.transient)
+        sqlite3_bind_int64(statement, 4, id)
+        sqlite3_bind_text(statement, 5, priorRevision.uuidString, -1, Self.transient)
+        try Task.checkCancellation()
+        try stepDone(statement)
+        return sqlite3_changes(database) == 1
     }
 
     func learnedTerms(status: String? = nil, limit: Int = .max, offset: Int = 0) throws -> [LearnedTerm] {
@@ -740,6 +867,7 @@ extension HistoryRepository {
 
     /// Commit the batch cursor and candidates together; newer edits invalidate old results.
     func finishCorrectionBatch(_ samples: [CorrectionSample], terms: [LearnedTerm]) throws -> Bool {
+        try Task.checkCancellation()
         try execute("BEGIN IMMEDIATE TRANSACTION")
         do {
             let check = try prepare("SELECT revision FROM correction_samples WHERE history_id=? AND processed=0 AND quarantined=0 AND ready=1")
@@ -770,6 +898,7 @@ extension HistoryRepository {
                 sqlite3_bind_int64(statement, 1, sample.id)
                 try stepDone(statement)
             }
+            try Task.checkCancellation()
             try execute("COMMIT")
             return true
         } catch {
@@ -819,18 +948,34 @@ extension HistoryRepository {
             if term.evidence.isEmpty && term.status == "pending" { term.status = "ignored" }
             try saveLearnedTerm(term)
         }
+        // Corrupt payloads cannot be filtered by source history. Purge both
+        // previously quarantined terms and corruption found by learnedTerms().
+        try execute("DELETE FROM learned_terms WHERE quarantined!=0")
     }
 
-    func correctionSummary() throws -> CorrectionLearningSummary {
+    func correctionSummary(excludedApplications: [String] = []) throws -> CorrectionLearningSummary {
         var result = CorrectionLearningSummary()
+        let exclusions = CorrectionSample.normalizedExcludedApplications(excludedApplications).map { $0.precomposedStringWithCanonicalMapping }
+        let bindings = exclusions.indices.map { "?\($0 + 1)" }.joined(separator: ",")
+        let eligible = exclusions.isEmpty ? "1" : """
+            source_name NOT IN (\(bindings)) AND COALESCE(source_bundle, '') NOT IN (\(bindings))
+            AND (source_bundle IS NOT NULL OR reviewed_exclusions=?\(exclusions.count + 1))
+            """
         let samples = try prepare("""
             SELECT COUNT(*), COALESCE(SUM(processed=0 AND quarantined=0),0),
             COALESCE(SUM(processed=0 AND quarantined=0 AND ready=1),0),
             COALESCE(SUM(processed=0 AND quarantined=0 AND has_correction=1),0),
-            COALESCE(SUM(processed=2),0), COALESCE(SUM(processed=1),0), COALESCE(SUM(quarantined),0)
+            COALESCE(SUM(processed=2),0), COALESCE(SUM(processed=1),0), COALESCE(SUM(quarantined),0),
+            COALESCE(SUM(processed=0 AND quarantined=0 AND ready=1 AND (\(eligible))),0)
             FROM correction_samples
             """)
         defer { sqlite3_finalize(samples) }
+        for (index, exclusion) in exclusions.enumerated() {
+            sqlite3_bind_text(samples, Int32(index + 1), exclusion, -1, Self.transient)
+        }
+        if !exclusions.isEmpty {
+            sqlite3_bind_text(samples, Int32(exclusions.count + 1), try Self.exclusionPolicyKey(exclusions), -1, Self.transient)
+        }
         guard sqlite3_step(samples) == SQLITE_ROW else { throw currentError() }
         result.observedCount = Int(sqlite3_column_int64(samples, 0))
         result.pendingCount = Int(sqlite3_column_int64(samples, 1))
@@ -839,6 +984,7 @@ extension HistoryRepository {
         result.blockedCount = Int(sqlite3_column_int64(samples, 4))
         result.analyzedCount = Int(sqlite3_column_int64(samples, 5))
         result.quarantinedCount = Int(sqlite3_column_int64(samples, 6))
+        result.eligibleReadyCount = Int(sqlite3_column_int64(samples, 7))
         let terms = try prepare("SELECT status, quarantined, COUNT(*) FROM learned_terms GROUP BY status, quarantined")
         defer { sqlite3_finalize(terms) }
         while true {

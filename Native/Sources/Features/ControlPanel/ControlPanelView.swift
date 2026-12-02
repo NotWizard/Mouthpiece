@@ -68,7 +68,7 @@ struct ControlPanelView: View {
                 OnboardingView()
             } else {
                 NavigationSplitView {
-                    sidebar
+                    sidebar.frame(minWidth: 188)
                 } detail: {
                     detail(for: selectedSection)
                 }
@@ -97,7 +97,12 @@ struct ControlPanelView: View {
         // Errors remain available until dismissed, including failures the user missed in the capsule.
         .overlay(alignment: .bottom) {
             if let message = environment.operationError {
-                operationErrorToast(message)
+                feedbackToast(message, symbol: "exclamationmark.triangle.fill", color: .orange,
+                              dismiss: environment.dismissOperationError)
+            } else if let outcome = environment.lastInsertionOutcome {
+                feedbackToast(AppLocalization.string(outcome.detailKey, language: environment.settings.uiLanguage),
+                              symbol: outcome == .confirmedAccessibility ? "checkmark.circle" : "paperplane",
+                              color: .secondary, dismiss: environment.dismissInsertionNotice)
             }
         }
     }
@@ -128,17 +133,16 @@ struct ControlPanelView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func operationErrorToast(_ message: String) -> some View {
+    private func feedbackToast(_ message: String, symbol: String, color: Color, dismiss: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+            Image(systemName: symbol)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
             Text(message)
                 .font(.callout)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
-            Button {
-                environment.dismissOperationError()
-            } label: {
+            Button(action: dismiss) {
                 Image(systemName: "xmark")
                     .frame(
                         minWidth: SettingsControlMetrics.minIconHitTarget,
@@ -153,7 +157,11 @@ struct ControlPanelView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(minHeight: 40)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+        }
         .padding(.bottom, 16)
         .frame(maxWidth: 520)
     }

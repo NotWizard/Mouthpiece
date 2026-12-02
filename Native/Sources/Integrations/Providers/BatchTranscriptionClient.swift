@@ -8,12 +8,14 @@ struct BatchTranscriptionClient: Sendable {
     }
 
     func transcribe(wavData: Data, configuration: BatchTranscriptionConfiguration) async throws -> String {
+        try configuration.requestAuthorization?.check()
         _ = try AppSettings.validatedServiceURL(configuration.endpoint.absoluteString)
         try Task.checkCancellation()
         let maximum = configuration.provider == "bailian" ? Self.bailianMaximumWAVBytes : 24_000_000
         if wavData.count > maximum {
             var results: [String] = []
             for chunk in try Self.audioChunks(wavData, maximumBytes: maximum) {
+                try configuration.requestAuthorization?.check()
                 try Task.checkCancellation()
                 results.append(try await transcribe(wavData: chunk, configuration: configuration))
             }
@@ -75,7 +77,8 @@ struct BatchTranscriptionClient: Sendable {
             .file(name: "file", filename: "recording.wav", mimeType: "audio/wav", data: wavData)
             .finalize()
 
-        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session,
+                                                        isAuthorized: { configuration.requestAuthorization?.isAuthorized() != false })
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -108,7 +111,7 @@ struct BatchTranscriptionClient: Sendable {
         request.setValue("Token \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
         request.httpBody = wavData
-        let payload = try await json(request)
+        let payload = try await json(request, authorization: configuration.requestAuthorization)
         guard let results = payload["results"] as? [String: Any],
               let channels = results["channels"] as? [[String: Any]],
               let alternatives = channels.first?["alternatives"] as? [[String: Any]],
@@ -129,7 +132,7 @@ struct BatchTranscriptionClient: Sendable {
         upload.setValue(configuration.apiKey, forHTTPHeaderField: "Authorization")
         upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         upload.httpBody = wavData
-        let uploaded = try await json(upload)
+        let uploaded = try await json(upload, authorization: configuration.requestAuthorization)
         guard let audioURL = uploaded["upload_url"] as? String else {
             throw BailianRealtimeError.protocolError("AssemblyAI upload did not return an audio URL")
         }
@@ -146,7 +149,7 @@ struct BatchTranscriptionClient: Sendable {
         create.setValue(configuration.apiKey, forHTTPHeaderField: "Authorization")
         create.setValue("application/json", forHTTPHeaderField: "Content-Type")
         create.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let created = try await json(create)
+        let created = try await json(create, authorization: configuration.requestAuthorization)
         guard let id = created["id"] as? String else {
             throw BailianRealtimeError.protocolError("AssemblyAI did not return a transcript ID")
         }
@@ -160,7 +163,7 @@ struct BatchTranscriptionClient: Sendable {
         return try await poll(timeout: .seconds(180)) {
             var request = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/transcript/\(id)")!)
             request.setValue(configuration.apiKey, forHTTPHeaderField: "Authorization")
-            let payload = try await json(request)
+            let payload = try await json(request, authorization: configuration.requestAuthorization)
             switch payload["status"] as? String {
             case "completed": return .completed(payload["text"] as? String ?? "")
             case "error": return .failed(payload["error"] as? String ?? "AssemblyAI transcription failed")
@@ -183,7 +186,7 @@ struct BatchTranscriptionClient: Sendable {
         upload.httpBody = MultipartFormData(boundary: boundary)
             .file(name: "file", filename: "recording.wav", mimeType: "audio/wav", data: wavData)
             .finalize()
-        let uploaded = try await json(upload)
+        let uploaded = try await json(upload, authorization: configuration.requestAuthorization)
         guard let fileID = uploaded["id"] as? String else {
             throw BailianRealtimeError.protocolError("Soniox upload did not return a file ID")
         }
@@ -203,7 +206,7 @@ struct BatchTranscriptionClient: Sendable {
             create.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
             create.setValue("application/json", forHTTPHeaderField: "Content-Type")
             create.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let created = try await json(create)
+            let created = try await json(create, authorization: configuration.requestAuthorization)
             guard let id = created["id"] as? String else {
                 throw BailianRealtimeError.protocolError("Soniox did not return a transcription ID")
             }
@@ -213,12 +216,12 @@ struct BatchTranscriptionClient: Sendable {
             let result = try await poll(timeout: .seconds(180)) {
                 var request = URLRequest(url: URL(string: "https://api.soniox.com/v1/transcriptions/\(id)")!)
                 request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
-                let payload = try await json(request)
+                let payload = try await json(request, authorization: configuration.requestAuthorization)
                 switch payload["status"] as? String {
                 case "completed":
                     var transcript = URLRequest(url: URL(string: "https://api.soniox.com/v1/transcriptions/\(id)/transcript")!)
                     transcript.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
-                    let final = try await json(transcript)
+                    let final = try await json(transcript, authorization: configuration.requestAuthorization)
                     let tokens = final["tokens"] as? [[String: Any]] ?? []
                     let text = tokens.compactMap { $0["text"] as? String }.joined()
                     return .completed(text)
@@ -315,7 +318,8 @@ struct BatchTranscriptionClient: Sendable {
             wavBase64: wavData.base64EncodedString(),
             preferredTerms: configuration.preferredTerms
         ))
-        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session,
+                                                        isAuthorized: { configuration.requestAuthorization?.isAuthorized() != false })
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -361,8 +365,9 @@ struct BatchTranscriptionClient: Sendable {
         throw BailianRealtimeError.protocolError("Transcription timed out")
     }
 
-    private func json(_ request: URLRequest) async throws -> [String: Any] {
-        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
+    private func json(_ request: URLRequest, authorization: RequestAuthorization?) async throws -> [String: Any] {
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session,
+                                                        isAuthorized: { authorization?.isAuthorized() != false })
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(

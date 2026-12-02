@@ -2,6 +2,7 @@ import Foundation
 
 actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
     private let session: URLSession
+    private var requestAuthorization: RequestAuthorization?
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var eventHandler: (@Sendable (RealtimeTranscriptionEvent) -> Void)?
@@ -22,6 +23,8 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
         configuration: RealtimeTranscriptionConfiguration,
         onEvent: @escaping @Sendable (RealtimeTranscriptionEvent) -> Void
     ) async throws {
+        requestAuthorization = configuration.requestAuthorization
+        try requestAuthorization?.check()
         await cancel()
         eventHandler = onEvent
         stableTokens.removeAll()
@@ -35,6 +38,7 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
         let generation = self.generation
         let socket = session.webSocketTask(with: URL(string: "wss://stt-rt.soniox.com/transcribe-websocket")!)
         self.socket = socket
+        try requestAuthorization?.check()
         socket.resume()
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(socket, generation: generation)
@@ -103,11 +107,12 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
     }
 
     func send(pcm16: Data) async throws {
+        try requestAuthorization?.check()
         guard configured, let socket, socket.state == .running else {
             appendPending(pcm16)
             return
         }
-        try await socket.send(.data(pcm16))
+        try await socket.send(.data(pcm16), authorization: requestAuthorization)
     }
 
     func finish() async throws -> String {
@@ -123,7 +128,7 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
         try ensureCurrent(socket: socket, generation: generation)
         // Soniox ends input only on an empty TEXT frame; empty binary is
         // an audio chunk and never confirms that all audio was processed.
-        try await socket.send(.string(""))
+        try await socket.send(.string(""), authorization: requestAuthorization)
         try ensureCurrent(socket: socket, generation: generation)
         // Audit P2-4: shared finalize budget — falls through to best-partial
         // when the `<fin>` endpoint marker never arrives (P1-13 filtering
@@ -210,7 +215,7 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
 
     private func sendJSON(_ value: [String: Any], socket: URLSessionWebSocketTask) async throws {
         let data = try JSONSerialization.data(withJSONObject: value)
-        try await socket.send(.string(String(decoding: data, as: UTF8.self)))
+        try await socket.send(.string(String(decoding: data, as: UTF8.self)), authorization: requestAuthorization)
     }
 
     private func appendPending(_ data: Data) {
@@ -220,7 +225,7 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
     private func flushPendingAudio(_ socket: URLSessionWebSocketTask, generation: Int) async throws {
         for frame in pendingAudio.detachAll() {
             try ensureCurrent(socket: socket, generation: generation)
-            try await socket.send(.data(frame))
+            try await socket.send(.data(frame), authorization: requestAuthorization)
         }
     }
 

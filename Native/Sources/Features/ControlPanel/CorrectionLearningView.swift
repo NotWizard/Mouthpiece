@@ -5,6 +5,7 @@ struct CorrectionLearningSection: View {
     @ObservedObject var learning: CorrectionLearningController
     @State private var showClearConfirmation = false
     @State private var filter = "pending"
+    @AppStorage("controlPanel.selectedSection") private var panelSection = ControlPanelSection.usage.rawValue
 
     var body: some View {
         SettingsSection(title: "learning.title") {
@@ -31,12 +32,24 @@ struct CorrectionLearningSection: View {
                     Text("learning.schedule.help").font(.caption).foregroundStyle(.secondary)
                     Text(AppLocalization.format("learning.progress", language: environment.settings.uiLanguage,
                                                 learning.summary.pendingCount, learning.summary.correctedCount))
+                    Text(AppLocalization.format("learning.eligibleProgress", language: environment.settings.uiLanguage,
+                                                learning.summary.eligibleReadyCount, learning.summary.readyCount))
+                    if learning.summary.readyCount > learning.summary.eligibleReadyCount {
+                        HStack {
+                            Text(AppLocalization.format("learning.privacyHeld", language: environment.settings.uiLanguage,
+                                                        learning.summary.readyCount - learning.summary.eligibleReadyCount))
+                            Button("learning.reviewHistory") { panelSection = ControlPanelSection.history.rawValue }
+                        }
+                    }
                     Text(AppLocalization.format("learning.metrics", language: environment.settings.uiLanguage,
                                                 learning.summary.analyzedCount, learning.summary.acceptedCount,
                                                 learning.summary.ignoredCount, learning.summary.disabledCount))
                         .foregroundStyle(.secondary)
                     Text(LocalizedStringKey(learning.captureStatus)).font(.caption).foregroundStyle(.secondary)
                     Text("learning.compatibility").font(.caption).foregroundStyle(.secondary)
+                    if !environment.settings.correctionExcludedApplications.isEmpty {
+                        Text("learning.exclusions.help").font(.caption).foregroundStyle(.secondary)
+                    }
                     Text("learning.shortcut").font(.caption).foregroundStyle(.secondary)
                     Text(LocalizedStringKey(readinessKey)).foregroundStyle(.secondary)
                     if learning.summary.blockedCount > 0 {
@@ -64,7 +77,7 @@ struct CorrectionLearningSection: View {
                                 learning.analyze(manual: true)
                             }
                             .disabled(!environment.settings.useReasoningModel || !environment.settings.historyEnabled
-                                      || learning.isDictating || learning.summary.readyCount == 0)
+                                      || learning.isDictating || learning.summary.eligibleReadyCount < CorrectionBatch.minimumContextRecords)
                         }
                         Spacer()
                         Button("learning.clear", role: .destructive) { showClearConfirmation = true }
@@ -115,9 +128,12 @@ struct CorrectionLearningSection: View {
         if !environment.settings.historyEnabled { return "learning.historyRequired" }
         if !environment.settings.useReasoningModel { return "learning.enableModel" }
         if learning.isDictating { return "learning.waitDictation" }
-        if learning.summary.readyCount == 0 { return "learning.waitSamples" }
+        if learning.summary.eligibleReadyCount == 0 {
+            return learning.summary.readyCount > 0 ? "learning.waitEligible" : "learning.waitSamples"
+        }
+        if learning.summary.eligibleReadyCount < CorrectionBatch.minimumContextRecords { return "learning.error.context" }
         if environment.settings.correctionLearningSchedule == "daily" { return "learning.waitDaily" }
-        return learning.summary.readyCount < environment.settings.correctionLearningBatchSize
+        return learning.summary.eligibleReadyCount < environment.settings.correctionLearningBatchSize
             ? "learning.waitBatch" : "learning.ready"
     }
 }
@@ -209,7 +225,7 @@ private struct CorrectionEvidenceView: View {
     }
 }
 
-private struct CorrectionEditor: View {
+struct CorrectionEditor: View {
     let record: TranscriptionRecord
     @ObservedObject var learning: CorrectionLearningController
     let initialText: String
@@ -244,10 +260,10 @@ private struct CorrectionEditor: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(saving || corrected == record.text || corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                          || !learning.settings.correctionLearningEnabled)
+                          || !learning.settings.correctionLearningEnabled || !learning.settings.historyEnabled)
             }
         }
-        .padding(24).frame(width: 600, height: 460)
+        .padding(24).frame(width: 600, height: 600)
         .onAppear { corrected = initialText }
     }
 }

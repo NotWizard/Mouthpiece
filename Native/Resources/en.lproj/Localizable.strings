@@ -316,7 +316,7 @@
 "learning.ignore" = "Ignore";
 "learning.restore" = "Restore suggestion";
 "learning.correct" = "Add correction";
-"learning.editor.help" = "Compare the software output with your corrected text. Saving adds it to the local batch without rewriting history. The model runs only when the batch is due.";
+"learning.editor.help" = "Saving allows this corrected text to join batch learning; history stays unchanged. Excluded sources cannot be sent. For an unknown source, this review applies only to the current exclusions.";
 "learning.editor.original" = "Software output";
 "learning.editor.corrected" = "Your corrected text";
 "learning.editor.save" = "Save to learning batch";
@@ -379,6 +379,7 @@
 "learning.metrics" = "Analyzed: %d · Accepted: %d · Ignored: %d · Disabled: %d";
 "learning.compatibility" = "Automatic capture requires a readable standard text field. Browser editors, terminals and custom app controls may not expose edits; use History → Add correction when capture is unavailable.";
 "learning.capture.excluded" = "This application's corrections are excluded by your privacy settings.";
+"learning.capture.privacyChanged" = "Application exclusions changed. Active capture and analysis were cancelled.";
 "learning.capture.changed" = "The target field or application changed. Add a correction from History if needed.";
 "learning.capture.expired" = "The observation window ended. Later edits can be added from History.";
 "learning.historyRequired" = "Enable history in Privacy to collect corrections or analyze batches.";
@@ -387,13 +388,16 @@
 "learning.waitDaily" = "Earlier days are analyzed while the app is running. You can analyze a ready batch now.";
 "learning.waitBatch" = "Waiting for the batch size above. Analyze now to process the available records.";
 "learning.ready" = "A batch is ready for analysis.";
-"learning.blockedCount" = "%d records need attention before analysis; check the message below.";
+"learning.blockedCount" = "%d records exceed the analysis budget and remain local. Submit shorter corrections from History.";
 "learning.nextAnalysis" = "Next eligible analysis: %@";
 "learning.disabled" = "Disabled";
 "learning.disable" = "Disable term";
 "learning.disable.help" = "Stops using this learned term. A separately added manual dictionary entry is preserved.";
 "learning.reenable" = "Enable again";
 "learning.error.historyMissing" = "The original history entry is no longer available. Add a correction to an existing entry.";
+"learning.error.excludedSource" = "This record comes from an excluded application and cannot join learning. Review the application exclusions in Privacy settings.";
+"learning.error.context" = "At least two eligible records are needed for context. The current record is kept while waiting for another; review unknown sources in History if needed.";
+"learning.exclusions.help" = "Exclusions also apply to pending records. Unknown sources wait for your review in History; saving a correction approves it under the current exclusion rules.";
 "learning.error.corruptionCount" = "%d damaged learning records were isolated. Other records remain available.";
 "error.invalidEndpoint" = "Enter an HTTPS service URL, or HTTP on localhost. The address cannot contain credentials, query parameters or a fragment.";
 "error.microphonePermission" = "Allow Microphone access in Privacy settings, then try again.";
@@ -409,6 +413,7 @@
 "error.insertionFailed" = "Text could not be inserted. Check the target field and Accessibility permission.";
 "error.insertionUncertain" = "The input field did not confirm the write. Check its contents before inserting the text again.";
 "error.clipboardUnavailable" = "The current clipboard cannot be temporarily replaced safely. Clear or copy it elsewhere before trying again.";
+"error.privacyContextChanged" = "The input target or privacy state changed, so dictation stopped. Focus the intended input field and start again.";
 "error.missingAPIKey" = "Add the %@ API key in the provider settings, then retry.";
 "error.provider" = "The provider could not complete the request: %@";
 "error.incompleteResponse" = "The provider returned an empty or incomplete result. Your input was not replaced; check the model settings and retry.";
@@ -427,3 +432,11 @@
 "error.recordingLimit" = "The recording reached its duration limit. Start another dictation to continue.";
 "history.partial" = "Incomplete transcript — review before copying. It was not pasted or used for learning.";
 "history.partialText" = "Recovered partial text";
+"delivery.confirmed.short" = "Text inserted";
+"delivery.pasteSent.short" = "Paste sent";
+"delivery.confirmed.detail" = "The target field confirmed text insertion.";
+"delivery.pasteSent.detail" = "Paste was sent, but insertion is not confirmed. Check the target field before trying again.";
+"learning.eligibleProgress" = "Allowed by privacy rules: %d of %d completed records";
+"learning.privacyHeld" = "%d records are kept local by privacy rules.";
+"learning.reviewHistory" = "Review in History";
+"learning.waitEligible" = "No completed records currently meet the privacy rules for analysis.";

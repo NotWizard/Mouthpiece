@@ -5,17 +5,17 @@ import Foundation
 // without ever awaiting an uncooperative operation task. The pendingResult
 // slot covers the register-after-resolve race (an operation that finishes
 // before install, or cancellation landing before the continuation exists).
-private final class ReasoningTimeoutGate: @unchecked Sendable {
+private final class ReasoningTimeoutGate<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<String, Error>?
+    private var continuation: CheckedContinuation<Value, Error>?
     private var teardown: (() -> Void)?
-    private var pendingResult: Result<String, Error>?
+    private var pendingResult: Result<Value, Error>?
     private var resolved = false
 
     // Called once from the continuation body; if the race already resolved,
     // resumes immediately with the stored result.
     func install(
-        _ continuation: CheckedContinuation<String, Error>,
+        _ continuation: CheckedContinuation<Value, Error>,
         teardown: @escaping () -> Void
     ) {
         lock.lock()
@@ -32,7 +32,7 @@ private final class ReasoningTimeoutGate: @unchecked Sendable {
     }
 
     // First call wins: losers are cancelled via teardown and never resume.
-    func resolve(_ result: Result<String, Error>) {
+    func resolve(_ result: Result<Value, Error>) {
         lock.lock()
         if resolved { lock.unlock(); return }
         resolved = true
@@ -61,13 +61,13 @@ extension DictationCoordinator {
     // deadline / caller-cancellation claims the gate and tears the losers
     // down; the winner resumes the continuation exactly once, so the deadline
     // is real even when the underlying task never cooperates.
-    static func reasoningWithTimeout(
-        _ task: Task<String, Error>,
+    static func reasoningWithTimeout<Value: Sendable>(
+        _ task: Task<Value, Error>,
         timeout: Duration = .seconds(8)
-    ) async throws -> String {
-        let gate = ReasoningTimeoutGate()
+    ) async throws -> Value {
+        let gate = ReasoningTimeoutGate<Value>()
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, Error>) in
                 let timer = Task {
                     try? await Task.sleep(for: timeout)
                     // A cancelled sleep lands here too, but by then the gate
@@ -100,9 +100,13 @@ extension DictationCoordinator {
         service: ReasoningService,
         text: String,
         settings: AppSettings,
-        target: TextInsertionTarget?
+        target: TextInsertionTarget?,
+        isAuthorized: @escaping @Sendable () -> Bool = { true }
 ) -> Task<String, Error> {
-        let operation = Task { try await service.process(text, settings: settings, target: target) }
+        let operation = Task {
+            guard isAuthorized() else { throw CancellationError() }
+            return try await service.process(text, settings: settings, target: target, isAuthorized: isAuthorized)
+        }
         return Task { try await reasoningWithTimeout(operation) }
     }
 

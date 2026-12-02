@@ -50,6 +50,11 @@ actor DictationCoordinator {
     // captured at start() and read by every transcript sink (insertion,
     // history, debug log, cloud reasoning) so they cannot drift apart.
     private var sensitivity = SensitivityGate.inactive
+    private var privacyPermit: SessionPrivacyPermit?
+    private var privacyObservation: SessionPrivacyObservation?
+    private var newestPrivacyRevision = -1
+    private var newestPrivacyPolicy: AppSettings?
+    private var usingCloudFallback = false
     private var speechGate = SpeechActivityGate()
     private var maximumDurationTask: Task<Void, Never>?
     private var preparingWatchdogTask: Task<Void, Never>?
@@ -65,7 +70,7 @@ actor DictationCoordinator {
     private var testEventHandleDelay: (@Sendable (RealtimeTranscriptionEvent) -> Duration?)?
     private var reasoningTask: Task<String, Error>?
     private var transcriptionTask: Task<String, Error>?
-    private var insertionTask: Task<String, Error>?
+    private var insertionTask: Task<TextInsertionOutcome, Error>?
     private var stopWatchdogTask: Task<Void, Never>?
     private var stopTimeout: Duration = .seconds(120)
     private var recoverableText: String?
@@ -110,6 +115,8 @@ actor DictationCoordinator {
         defer { tearingDown = false }
         let endingSessionID = machine.snapshot.sessionID
         cancellingSessionID = endingSessionID
+        privacyPermit?.invalidate()
+        await stopPrivacyObservation()
         defer { if cancellingSessionID == endingSessionID { cancellingSessionID = nil } }
         maximumDurationTask?.cancel()
         maximumDurationTask = nil
@@ -137,24 +144,32 @@ actor DictationCoordinator {
         providerSessionID = nil
         target = nil
         sensitivity = .inactive
+        privacyPermit = nil
         capture.discard()
         machine.reset()
         await publish()
         await capsule.hide()
     }
 
-    func start(settings: AppSettings) async {
+    func start(settings: AppSettings, privacyRevision: Int = 0) async {
         guard machine.snapshot.sessionID == nil, cancellingSessionID == nil, !tearingDown else { return }
         let sessionID = UUID()
         do {
             try machine.begin(sessionID: sessionID, isTranslation: settings.translationEnabled)
             armPreparingWatchdog(for: sessionID)
             activeSettings = settings
+            if privacyRevision >= newestPrivacyRevision {
+                newestPrivacyRevision = privacyRevision
+                newestPrivacyPolicy = settings
+            } else if let newestPrivacyPolicy {
+                applyPrivacyRestrictions(newestPrivacyPolicy)
+            }
             try settings.validateEndpoints()
             audioStreamingStarted = false
             sentByteCount = 0
             realtimeFailure = nil
             captureInterrupted = false
+            usingCloudFallback = false
             recoverableText = nil
             persistenceTask = nil
             speechGate = SpeechActivityGate()
@@ -180,10 +195,22 @@ actor DictationCoordinator {
             let capturedTarget = await insertion.captureTarget()
             guard isCurrent(sessionID, phase: .preparing) else { return }
             target = capturedTarget
-            sensitivity = SensitivityGate(target: target, settings: settings)
+            sensitivity = SensitivityGate(target: target, settings: activeSettings)
             if sensitivity.isProtectedSession {
                 throw TextInsertionError.blockedSensitiveApplication(target?.applicationName ?? "")
             }
+            let sessionCapture = capture
+            let permit = SessionPrivacyPermit { [weak self] in
+                sessionCapture.discard()
+                Task { await self?.privacyWasRevoked(sessionID: sessionID) }
+            }
+            if !activeSettings.historyEnabled { permit.disableHistory() }
+            if !activeSettings.allowCloudFallback { permit.disableCloudFallback() }
+            privacyPermit = permit
+            let observation = await insertion.monitorPrivacy(for: target, permit: permit)
+            guard machine.snapshot.sessionID == sessionID else { await observation.stop(); return }
+            privacyObservation = observation
+            guard await checkPrivacy(sessionID: sessionID), isCurrent(sessionID, phase: .preparing) else { return }
             await capsule.setTarget(
                 processIdentifier: target?.processIdentifier,
                 applicationName: target?.applicationName
@@ -223,6 +250,7 @@ actor DictationCoordinator {
             try await audio.start(
                 selectedDeviceUID: settings.selectedMicrophoneUID,
                 onFrame: { frame, rms in
+                    guard permit.isValid else { return }
                     capture.append(frame, rms: rms)
                     frameContinuation.yield(())
                 },
@@ -271,6 +299,7 @@ actor DictationCoordinator {
                 let yieldEvent = armProviderEventStream(sessionID: sessionID)
                 await Self.logPreparingStep("realtimeConnect.begin", logger: logger, sessionID: sessionID)
                 do {
+                    guard await checkPrivacy(sessionID: sessionID), isCurrent(sessionID, phase: .preparing) else { return }
                     try await realtime.provider.connect(
                         configuration: configuration,
                         onEvent: yieldEvent
@@ -329,6 +358,8 @@ actor DictationCoordinator {
             await cancel()
             return
         }
+        guard await checkPrivacy(sessionID: sessionID),
+              isCurrent(sessionID, phase: .recording) || isCurrent(sessionID, phase: .preparing) else { return }
         do {
             maximumDurationTask?.cancel()
             maximumDurationTask = nil
@@ -468,7 +499,10 @@ actor DictationCoordinator {
             var reasoningError: Error?
             // F4: reasoningTask holds the bounded wrapper, so cancel() /
             // shutdown() also cancels the request and the deadline timer.
-            let task = Self.startBoundedReasoning(service: reasoning, text: normalizedRawText, settings: activeSettings, target: target)
+            guard await checkPrivacy(sessionID: sessionID) else { return }
+            let permit = privacyPermit
+            let task = Self.startBoundedReasoning(service: reasoning, text: normalizedRawText, settings: activeSettings,
+                                                 target: target, isAuthorized: { permit?.isValid != false })
             reasoningTask = task
             do {
                 // Bound cloud cleanup at 8s; a slow provider falls back to the
@@ -510,7 +544,7 @@ actor DictationCoordinator {
             // A complete recognition survives an unavailable or uncertain editor.
             // Learning starts only after a successful output, below.
             let savedRecord = try await persistIfAllowed(text: finalText, rawText: normalizedRawText)
-            guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID else { return }
+            guard await checkPrivacy(sessionID: sessionID) else { return }
 
             let completionPhase: DictationPhase
             var correctionBefore: CorrectionTextSnapshot?
@@ -525,14 +559,16 @@ actor DictationCoordinator {
                 guard isCurrent(sessionID, phase: .inserting) else { return }
                 let insertion = insertion
                 let settings = activeSettings
+                let permit = privacyPermit
                 let operation = Task {
-                    try await insertion.insert(finalText, into: target, settings: settings)
-                    return ""
+                    guard permit?.isValid != false else { throw CancellationError() }
+                    return try await insertion.insert(finalText, into: target, settings: settings)
                 }
                 let bounded = Task { try await Self.reasoningWithTimeout(operation, timeout: .seconds(6)) }
                 insertionTask = bounded
-                _ = try await bounded.value
+                let insertionOutcome = try await bounded.value
                 guard isCurrent(sessionID, phase: .inserting) else { return }
+                try machine.recordInsertionOutcome(insertionOutcome, sessionID: sessionID)
                 insertionTask = nil
                 completionPhase = .inserting
             } else {
@@ -543,6 +579,7 @@ actor DictationCoordinator {
             }
             guard isCurrent(sessionID, phase: completionPhase) else { return }
             if activeSettings.keepTranscriptionInClipboard {
+                guard await checkPrivacy(sessionID: sessionID) else { return }
                 await insertion.copyToClipboard(finalText)
                 guard isCurrent(sessionID, phase: completionPhase) else { return }
             }
@@ -570,18 +607,31 @@ actor DictationCoordinator {
     private func persistIfAllowed(
         text: String, rawText: String, completion: String = "complete"
     ) async throws -> TranscriptionRecord? {
-        guard activeSettings.historyEnabled, !sensitivity.blocksPersistence else { return nil }
+        guard activeSettings.historyEnabled, !sensitivity.blocksPersistence,
+              privacyPermit?.isValid != false else { return nil }
         if let persistenceTask { return try await persistenceTask.value }
         let history = history
-        let task = Task { try await history.save(text: text, rawText: rawText, completion: completion) }
+        let permit = privacyPermit
+        let task = Task {
+            try await history.save(text: text, rawText: rawText, completion: completion,
+                                   canSave: { permit?.canPersist != false })
+        }
         persistenceTask = task
-        return try await task.value
+        do { return try await task.value }
+        catch is CancellationError {
+            // Turning history off leaves the explicitly permitted dictation
+            // usable, but its queued save must not commit or start learning.
+            if !activeSettings.historyEnabled, privacyPermit?.isValid != false { return nil }
+            throw CancellationError()
+        }
     }
 
     func cancel() async {
         guard let sessionID = machine.snapshot.sessionID, machine.snapshot.phase.isActive,
               cancellingSessionID == nil else { return }
         cancellingSessionID = sessionID
+        privacyPermit?.invalidate()
+        await stopPrivacyObservation()
         defer { if cancellingSessionID == sessionID { cancellingSessionID = nil } }
         maximumDurationTask?.cancel()
         maximumDurationTask = nil
@@ -618,7 +668,7 @@ actor DictationCoordinator {
     // real state closes that window. Returns true when the now-active session
     // is a translation session, so the caller only claims the translation
     // activation when it actually took effect.
-    func restartForTranslation(settings: AppSettings) async -> Bool {
+    func restartForTranslation(settings: AppSettings, privacyRevision: Int = 0) async -> Bool {
         // The settle sleep suspends the actor, so a queued main-hotkey start
         // can claim the session slot before our start() runs and turn the
         // translation restart into a silent no-op. Re-cancel whatever
@@ -631,7 +681,7 @@ actor DictationCoordinator {
                 try? await Task.sleep(for: .milliseconds(80))
                 continue
             }
-            await start(settings: settings)
+            await start(settings: settings, privacyRevision: privacyRevision)
             break
         }
         let started = machine.snapshot.phase.isActive && machine.snapshot.isTranslation
@@ -648,6 +698,72 @@ actor DictationCoordinator {
 
     func snapshot() -> DictationSnapshot { machine.snapshot }
 
+    /// Privacy can tighten during a recording; provider/model routing remains
+    /// the start-time snapshot. Broader settings apply only to the next session.
+    func updatePrivacyPolicy(_ settings: AppSettings, revision: Int) {
+        guard revision > newestPrivacyRevision else { return }
+        newestPrivacyRevision = revision
+        newestPrivacyPolicy = settings
+        guard machine.snapshot.sessionID != nil, machine.snapshot.phase.isActive else { return }
+        applyPrivacyRestrictions(settings)
+        sensitivity = SensitivityGate(target: target, settings: activeSettings)
+        if sensitivity.isProtectedSession { privacyPermit?.revoke() }
+    }
+
+    private func applyPrivacyRestrictions(_ settings: AppSettings) {
+        activeSettings.historyEnabled = activeSettings.historyEnabled && settings.historyEnabled
+        if !activeSettings.historyEnabled {
+            privacyPermit?.disableHistory()
+            persistenceTask?.cancel()
+        }
+        activeSettings.correctionLearningEnabled = activeSettings.correctionLearningEnabled && settings.correctionLearningEnabled
+            && activeSettings.historyEnabled
+        activeSettings.sensitiveAppProtectionEnabled = activeSettings.sensitiveAppProtectionEnabled || settings.sensitiveAppProtectionEnabled
+        activeSettings.correctionExcludedApplications = Array(Set(activeSettings.correctionExcludedApplications + settings.correctionExcludedApplications))
+        activeSettings.allowCloudFallback = activeSettings.allowCloudFallback && settings.allowCloudFallback
+        if !activeSettings.allowCloudFallback {
+            privacyPermit?.disableCloudFallback()
+            if usingCloudFallback { privacyPermit?.revoke() }
+        }
+        activeSettings.allowSensitiveAppCloudReasoning = activeSettings.allowSensitiveAppCloudReasoning && settings.allowSensitiveAppCloudReasoning
+    }
+
+    private func checkPrivacy(sessionID: UUID) async -> Bool {
+        guard machine.snapshot.sessionID == sessionID, machine.snapshot.phase.isActive,
+              cancellingSessionID != sessionID, !Task.isCancelled, privacyPermit?.isValid != false else { return false }
+        let permit = privacyPermit
+        let currentTarget = target
+        let allowed = await insertion.streamingTargetStillMatches(currentTarget)
+        guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID,
+              privacyPermit === permit, !Task.isCancelled else { return false }
+        if !allowed { permit?.revoke() }
+        return allowed && permit?.isValid != false
+    }
+
+    private func privacyWasRevoked(sessionID: UUID) async {
+        guard machine.snapshot.sessionID == sessionID, machine.snapshot.phase.isActive,
+              cancellingSessionID != sessionID else { return }
+        let endingProvider = provider
+        provider = nil
+        providerSessionID = nil
+        frameTask?.cancel()
+        frameContinuation?.finish()
+        reasoningTask?.cancel()
+        transcriptionTask?.cancel()
+        insertionTask?.cancel()
+        persistenceTask?.cancel()
+        await endingProvider?.cancel()
+        guard machine.snapshot.sessionID == sessionID else { return }
+        await cancel()
+        if machine.snapshot.sessionID == nil { await onFailure?(SessionPrivacyError.contextChanged) }
+    }
+
+    private func stopPrivacyObservation() async {
+        let observation = privacyObservation
+        privacyObservation = nil
+        await observation?.stop()
+    }
+
     private func forwardRetainedAudio(sessionID: UUID) async {
         guard machine.snapshot.sessionID == sessionID else { return }
         switch machine.snapshot.phase {
@@ -662,9 +778,12 @@ actor DictationCoordinator {
         guard audioStreamingStarted, providerSessionID == sessionID, let provider else { return }
         do {
             while machine.snapshot.sessionID == sessionID, providerSessionID == sessionID, !Task.isCancelled {
+                guard await checkPrivacy(sessionID: sessionID), !Task.isCancelled else { return }
                 let chunk = buffer.chunk(at: sentByteCount)
                 if chunk.isEmpty { break }
+                let permit = privacyPermit
                 let operation = Task {
+                    guard permit?.isValid != false else { throw CancellationError() }
                     try await provider.send(pcm16: chunk)
                     return ""
                 }
@@ -777,7 +896,12 @@ actor DictationCoordinator {
         )
     }
 
-    private func batchTranscribe(pcm16: Data, settings: AppSettings) async throws -> String {
+    private func batchTranscribe(pcm16: Data, settings: AppSettings, sessionID: UUID,
+                                 requiresCloudFallback: Bool = false) async throws -> String {
+        guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
+        if requiresCloudFallback, !activeSettings.allowCloudFallback { throw SessionPrivacyError.contextChanged }
+        if requiresCloudFallback { usingCloudFallback = true }
+        defer { if requiresCloudFallback, machine.snapshot.sessionID == sessionID { usingCloudFallback = false } }
         guard providerHasBatchEndpoint(settings.cloudTranscriptionProvider) else {
             throw BailianRealtimeError.protocolError("The selected provider only supports realtime transcription.")
         }
@@ -823,11 +947,16 @@ actor DictationCoordinator {
         // structured context, and Mistral's context_bias. Each client picks
         // the field that carries them.
         configuration.preferredTerms = activeSettings.terminologyProfile.preferredTerms
+        let permit = privacyPermit
+        configuration.requestAuthorization = RequestAuthorization {
+            requiresCloudFallback ? permit?.canUseCloudFallback != false : permit?.isValid != false
+        }
         if settings.cloudTranscriptionProvider == "mistral" {
             configuration.authorizationHeader = "x-api-key"
             configuration.authorizationPrefix = ""
         }
         try Task.checkCancellation()
+        guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
         return try await batchClient.transcribe(
             wavData: WAVEncoder.pcm16Mono(pcm16),
             configuration: configuration
@@ -839,6 +968,7 @@ actor DictationCoordinator {
         settings: AppSettings,
         sessionID: UUID
     ) async throws -> String {
+        guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
         if settings.useLocalTranscription {
             do {
                 return try await localRuntime.transcribe(
@@ -854,15 +984,17 @@ actor DictationCoordinator {
                     sessionID: sessionID
                 )
                 try Task.checkCancellation()
-                guard settings.allowCloudFallback, !sensitivity.blocksCloudTranscription else { throw error }
-                return try await batchTranscribe(pcm16: pcm16, settings: settings)
+                guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
+                guard settings.allowCloudFallback, activeSettings.allowCloudFallback, !sensitivity.blocksCloudTranscription else { throw error }
+                return try await batchTranscribe(pcm16: pcm16, settings: settings, sessionID: sessionID, requiresCloudFallback: true)
             }
         }
 
         do {
-            return try await batchTranscribe(pcm16: pcm16, settings: settings)
+            return try await batchTranscribe(pcm16: pcm16, settings: settings, sessionID: sessionID)
         } catch {
             try Task.checkCancellation()
+            guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
             guard settings.allowLocalFallback else { throw error }
             await logger.write(
                 .warning,
@@ -927,7 +1059,8 @@ actor DictationCoordinator {
         apiKey: String,
         defaultModel: String = BailianRealtimeProvider.defaultModel
     ) -> RealtimeTranscriptionConfiguration {
-        RealtimeTranscriptionConfiguration(
+        let permit = privacyPermit
+        return RealtimeTranscriptionConfiguration(
             apiKey: apiKey,
             model: realtimeModel(
                 provider: settings.cloudTranscriptionProvider,
@@ -935,7 +1068,8 @@ actor DictationCoordinator {
                 fallback: defaultModel
             ),
             language: settings.preferredLanguage,
-            preferredTerms: settings.terminologyProfile.preferredTerms
+            preferredTerms: settings.terminologyProfile.preferredTerms,
+            requestAuthorization: RequestAuthorization { permit?.isValid != false }
         )
     }
 
@@ -1029,6 +1163,10 @@ actor DictationCoordinator {
 
     private func resetIfCurrent(_ sessionID: UUID) async {
         guard machine.snapshot.sessionID == sessionID else { return }
+        privacyPermit?.invalidate()
+        await stopPrivacyObservation()
+        guard machine.snapshot.sessionID == sessionID else { return }
+        privacyPermit = nil
         stopWatchdogTask?.cancel()
         stopWatchdogTask = nil
         insertionTask?.cancel()
@@ -1062,7 +1200,7 @@ actor DictationCoordinator {
 
     private func isCurrent(_ sessionID: UUID, phase: DictationPhase) -> Bool {
         machine.snapshot.sessionID == sessionID && machine.snapshot.phase == phase
-            && cancellingSessionID != sessionID && !Task.isCancelled
+            && cancellingSessionID != sessionID && !Task.isCancelled && privacyPermit?.isValid != false
     }
 
     private func stopAudioCapture() async {
@@ -1227,7 +1365,7 @@ private extension DictationCoordinator {
             try? await Task.sleep(for: delay)
         }
         #endif
-        guard machine.snapshot.sessionID == sessionID, !Task.isCancelled,
+        guard machine.snapshot.sessionID == sessionID, !Task.isCancelled, privacyPermit?.isValid != false,
               cancellingSessionID != sessionID else { return }
         switch event {
         case .partial(let stable, let active):
@@ -1358,6 +1496,8 @@ private extension DictationCoordinator {
 #if DEBUG
 extension DictationCoordinator {
     func setTestStopTimeout(_ timeout: Duration) { stopTimeout = timeout }
+    func hasPendingPersistenceForTesting() -> Bool { persistenceTask != nil }
+    func privacyPermitForTesting() -> SessionPrivacyPermit? { privacyPermit }
 
     // Test seam for DictationCoordinatorTests.testProviderEventsProcessInOrder.
     // Kept in a non-private extension so `@testable import` can reach it while

@@ -170,17 +170,16 @@ final class AppEnvironmentTests: XCTestCase {
         ))
     }
 
-    func testTextInsertionRestoresAnOriginallyEmptyPasteboard() {
+    func testTextInsertionRestoresAnOriginallyEmptyPasteboard() async throws {
         let pasteboard = NSPasteboard.withUniqueName()
         pasteboard.clearContents()
-        let snapshot = TextInsertionService.snapshot(of: pasteboard)
-        XCTAssertTrue(snapshot.isEmpty)
-
-        pasteboard.setString("temporary transcript", forType: .string)
-        let changeCount = pasteboard.changeCount
+        let service = TextInsertionService()
+        service.secureInputActive = { false }
+        let snapshot = try await service.prepareClipboardForPaste("temporary transcript", pasteboard: pasteboard)
+        XCTAssertTrue(snapshot.items.isEmpty)
         TextInsertionService.restore(
-            snapshot,
-            ifUnchanged: changeCount,
+            snapshot.items,
+            ifUnchanged: snapshot.changeCount,
             expectedText: "temporary transcript",
             pasteboard: pasteboard
         )
@@ -189,34 +188,23 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertTrue(pasteboard.pasteboardItems?.isEmpty ?? true)
     }
 
-    func testBackToBackPastesInheritTheOriginalClipboardSnapshot() {
+    func testBackToBackPastesInheritTheOriginalClipboardSnapshot() async throws {
         let pasteboard = NSPasteboard.withUniqueName()
         pasteboard.clearContents()
         pasteboard.setString("user clipboard", forType: .string)
-        let originalSnapshot = TextInsertionService.snapshot(of: pasteboard)
-
-        // First dictation wrote its transcript; the restore has not run yet.
-        pasteboard.clearContents()
-        pasteboard.setString("dictation one", forType: .string)
-        let inherited = TextInsertionService.snapshotForNewPaste(
-            pendingItems: originalSnapshot,
-            pendingChangeCount: pasteboard.changeCount,
-            pendingText: "dictation one",
-            pasteboard: pasteboard
-        )
-        XCTAssertEqual(inherited, originalSnapshot)
+        let service = TextInsertionService()
+        service.secureInputActive = { false }
+        let target = TextInsertionTarget(processIdentifier: 1, bundleIdentifier: "fixture.terminal", applicationName: "Fixture")
+        try await service.paste("dictation one", into: target, pasteboard: pasteboard, validate: {}, postEvents: {})
+        let inherited = try await service.prepareClipboardForPaste("dictation two", pasteboard: pasteboard)
+        XCTAssertEqual(inherited.items.first?[.string].flatMap { String(data: $0, encoding: .utf8) }, "user clipboard")
 
         // The user copied something new in between: snapshot the live board.
         pasteboard.clearContents()
         pasteboard.setString("fresh user copy", forType: .string)
-        let fresh = TextInsertionService.snapshotForNewPaste(
-            pendingItems: originalSnapshot,
-            pendingChangeCount: pasteboard.changeCount - 1,
-            pendingText: "dictation one",
-            pasteboard: pasteboard
-        )
+        let fresh = try await service.prepareClipboardForPaste("dictation three", pasteboard: pasteboard)
         XCTAssertEqual(
-            fresh?.first?[.string].flatMap { String(data: $0, encoding: .utf8) },
+            fresh.items.first?[.string].flatMap { String(data: $0, encoding: .utf8) },
             "fresh user copy"
         )
     }

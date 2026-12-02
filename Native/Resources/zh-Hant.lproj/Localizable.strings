@@ -316,7 +316,7 @@
 "learning.ignore" = "忽略";
 "learning.restore" = "恢復建議";
 "learning.correct" = "補充糾正稿";
-"learning.editor.help" = "核對軟體輸出與真正改好的文字。儲存後加入本機批次，不改寫原歷史；僅在批次滿足歸納條件時呼叫模型。";
+"learning.editor.help" = "儲存表示允許這份修正稿參加批次學習，不改寫歷史。已排除來源不會傳送；來源不明時，本次複核僅對目前排除規則有效。";
 "learning.editor.original" = "軟體輸出";
 "learning.editor.corrected" = "使用者糾正稿";
 "learning.editor.save" = "儲存至學習批次";
@@ -379,6 +379,7 @@
 "learning.metrics" = "已分析：%d · 已採納：%d · 已忽略：%d · 已停用：%d";
 "learning.compatibility" = "自動擷取需要可讀取的標準文字欄位。瀏覽器編輯器、終端機和自訂控制項可能無法提供修改內容；無法擷取時，請使用「歷史 → 補充糾正稿」。";
 "learning.capture.excluded" = "依據隱私設定，此應用程式的修正不參與收集。";
+"learning.capture.privacyChanged" = "排除應用程式設定已變更，正在進行的收集和分析已取消。";
 "learning.capture.changed" = "目標輸入欄位或應用程式已變更。如需修正，請從歷史記錄新增。";
 "learning.capture.expired" = "觀察時段已結束。之後的修改可從歷史記錄新增。";
 "learning.historyRequired" = "請在隱私設定中啟用歷史記錄，才能收集修正或分析批次。";
@@ -387,13 +388,16 @@
 "learning.waitDaily" = "應用程式執行時會分析前一天及更早的記錄。你也可以立即分析已就緒的批次。";
 "learning.waitBatch" = "正在等待達到上方設定的批次數量，也可以立即分析現有記錄。";
 "learning.ready" = "批次已就緒，可以分析。";
-"learning.blockedCount" = "有 %d 筆記錄需要先處理異常，請查看下方提示。";
+"learning.blockedCount" = "%d 筆記錄超過分析預算，仍保留在本機。可從歷史提交較短的修正稿。";
 "learning.nextAnalysis" = "下次可分析時間：%@";
 "learning.disabled" = "已停用";
 "learning.disable" = "停用此詞";
 "learning.disable.help" = "停止使用此學習詞條，另行手動加入的同名詞條會保留。";
 "learning.reenable" = "重新啟用";
 "learning.error.historyMissing" = "原始歷史記錄已不存在，請在現有記錄上新增修正。";
+"learning.error.excludedSource" = "這筆記錄來自已排除的應用程式，不能參加學習。如需調整，請前往隱私設定檢視排除應用程式。";
+"learning.error.context" = "至少需要兩筆可用記錄作為上下文。目前記錄會保留並等待下一筆；來源不明時可前往歷史複核。";
+"learning.exclusions.help" = "排除規則也適用於待分析舊記錄。來源不明的記錄會等待你在歷史中複核；儲存修正稿表示按目前排除規則允許其參加學習。";
 "learning.error.corruptionCount" = "已隔離 %d 筆損壞的學習記錄，其餘記錄仍可使用。";
 "error.invalidEndpoint" = "請輸入 HTTPS 服務位址，或本機的 HTTP 位址。位址不能包含帳號密碼、查詢參數或片段。";
 "error.microphonePermission" = "請在隱私設定中允許使用麥克風，然後重試。";
@@ -409,6 +413,7 @@
 "error.insertionFailed" = "文字無法插入，請檢查目標輸入欄位和輔助使用權限。";
 "error.insertionUncertain" = "輸入欄位未確認寫入結果，請先檢查內容，再決定是否重新插入。";
 "error.clipboardUnavailable" = "無法安全暫時替換目前的剪貼簿，請先處理剪貼簿內容後重試。";
+"error.privacyContextChanged" = "輸入目標或隱私狀態已變更，聽寫已停止。請聚焦目標輸入欄位後重新開始。";
 "error.missingAPIKey" = "請在服務商設定中加入 %@ 的 API Key，然後重試。";
 "error.provider" = "服務商無法完成請求：%@";
 "error.incompleteResponse" = "服務商傳回空白或不完整的結果，原文未被取代；請檢查模型設定後重試。";
@@ -427,3 +432,11 @@
 "error.recordingLimit" = "錄音已達到時長上限，請開始下一次聽寫以繼續。";
 "history.partial" = "未完成的轉寫：複製前請檢查。此內容未自動貼上，也不會用於學習。";
 "history.partialText" = "復原的部分文字";
+"delivery.confirmed.short" = "已確認插入";
+"delivery.pasteSent.short" = "已傳送貼上";
+"delivery.confirmed.detail" = "目標輸入欄位已確認文字寫入。";
+"delivery.pasteSent.detail" = "已傳送貼上，但尚未確認寫入。再次插入前，請先檢查目標輸入欄位。";
+"learning.eligibleProgress" = "隱私規則允許分析：%d／%d 筆已完成記錄";
+"learning.privacyHeld" = "%d 筆記錄因隱私規則留在本機。";
+"learning.reviewHistory" = "到歷史複核";
+"learning.waitEligible" = "目前沒有符合隱私規則的已完成記錄可供分析。";

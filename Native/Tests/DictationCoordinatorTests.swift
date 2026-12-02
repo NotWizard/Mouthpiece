@@ -1,3 +1,4 @@
+import ApplicationServices
 import XCTest
 @testable import Mouthpiece
 
@@ -1620,6 +1621,312 @@ final class DictationCoordinatorTests: XCTestCase {
         ReasoningStubURLProtocol.reset()
     }
 
+    func testPrivacyChangeStopsQueuedAudioAndDoesNotFallback() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "must not be saved")
+        let runtime = StubLocalRuntime(text: "must not recover")
+        let target = privacyTarget(pid: 400)
+        let state = PrivacyTargetFixture(target)
+        let harness = try await makeHarness(provider: provider, localRuntime: runtime, capturedTarget: target)
+        harness.insertion.capturedTargetOverride = { state.target }
+        var settings = makeSettings()
+        settings.allowLocalFallback = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame()
+        try await waitForSentBytes(640, provider: provider)
+        await provider.setSendDelay(.seconds(2))
+        for _ in 0..<30 { harness.audio.emitFrame() }
+        for _ in 0..<200 {
+            if await provider.sendStartedCount >= 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        state.target = privacyTarget(pid: 401)
+        try await waitForPrivacyIdle(harness.coordinator)
+        harness.audio.emitFrame()
+        await provider.emit(.final("late text"))
+        await harness.coordinator.stop()
+        let sent = await provider.sentByteCount
+        let starts = await provider.sendStartedCount
+        let localCalls = await runtime.transcribeCallCount
+        XCTAssertEqual(sent, 640)
+        XCTAssertEqual(starts, 2, "Only the already-started send may exist; no queued chunk may start after revocation")
+        XCTAssertEqual(localCalls, 0)
+        let rows = try await harness.history.recent()
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+    }
+
+    func testSecureInputAndClosedTargetRevokeBeforeAnotherSend() async throws {
+        for secureInput in [true, false] {
+            let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "discard")
+            let target = privacyTarget(pid: 400)
+            let state = PrivacyTargetFixture(target)
+            let harness = try await makeHarness(provider: provider, capturedTarget: target)
+            harness.insertion.capturedTargetOverride = { state.target }
+            harness.insertion.secureInputActive = { state.secureInput }
+            await harness.coordinator.start(settings: makeSettings())
+            harness.audio.emitFrame()
+            try await waitForSentBytes(640, provider: provider)
+            if secureInput { state.secureInput = true } else { state.target = nil }
+            harness.audio.emitFrame()
+            try await waitForPrivacyIdle(harness.coordinator)
+            let bytes = await provider.sentByteCount
+            XCTAssertEqual(bytes, 640)
+            let rows = try await harness.history.recent()
+            XCTAssertTrue(rows.isEmpty)
+        }
+    }
+
+    func testSameApplicationFocusChangeRevokesButUnknownTerminalStillWorks() async throws {
+        let first = AXUIElementCreateApplication(800)
+        let second = AXUIElementCreateApplication(801)
+        let target = privacyTarget(pid: 400, element: first)
+        let state = PrivacyTargetFixture(target)
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "discard")
+        let harness = try await makeHarness(provider: provider, capturedTarget: target)
+        harness.insertion.capturedTargetOverride = { state.target }
+        await harness.coordinator.start(settings: makeSettings())
+        state.target = privacyTarget(pid: 400, element: second)
+        try await waitForPrivacyIdle(harness.coordinator)
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+        XCTAssertFalse(TextInsertionService.privacyContextMatches(target, privacyTarget(pid: 400)))
+
+        let terminal = TextInsertionTarget(processIdentifier: 500, bundleIdentifier: "com.apple.Terminal", applicationName: "Terminal")
+        let unknownProvider = ScriptedRealtimeProvider(connect: .succeed, finishText: "terminal dictation")
+        let unknown = try await makeHarness(provider: unknownProvider, capturedTarget: terminal)
+        await unknown.coordinator.start(settings: makeSettings())
+        unknown.audio.emitFrame()
+        await unknown.coordinator.stop()
+        XCTAssertTrue(unknown.recorder.snapshots.contains { $0.phase == .completed })
+        let rows = try await unknown.history.recent()
+        XCTAssertEqual(rows.first?.text, "terminal dictation")
+    }
+
+    func testPrivacyBaselineChangePreventsCaptureAndConnection() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed)
+        let ordinary = privacyTarget(pid: 400)
+        let protected = TextInsertionTarget(processIdentifier: 400, bundleIdentifier: "com.example.fixture",
+                                             applicationName: "Fixture", isSecureInput: true)
+        let state = PrivacyTargetFixture(ordinary)
+        let harness = try await makeHarness(provider: provider, capturedTarget: ordinary)
+        harness.insertion.capturedTargetOverride = {
+            state.reads += 1
+            return state.reads == 1 ? ordinary : protected
+        }
+        await harness.coordinator.start(settings: makeSettings())
+        try await waitForPrivacyIdle(harness.coordinator)
+        XCTAssertGreaterThanOrEqual(state.reads, 2)
+        XCTAssertEqual(harness.audio.startCallCount, 0)
+        let connections = await provider.connectCallCount
+        XCTAssertEqual(connections, 0)
+    }
+
+    func testTightenedPrivacyPolicyCancelsAndDoesNotSilentlyRestart() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed)
+        let target = privacyTarget(pid: 400)
+        let harness = try await makeHarness(provider: provider, capturedTarget: target)
+        var settings = makeSettings()
+        await harness.coordinator.start(settings: settings, privacyRevision: 0)
+        settings.correctionExcludedApplications = ["com.example.fixture"]
+        await harness.coordinator.updatePrivacyPolicy(settings, revision: 1)
+        harness.audio.emitFrame()
+        try await waitForPrivacyIdle(harness.coordinator)
+        settings.correctionExcludedApplications = []
+        await harness.coordinator.updatePrivacyPolicy(settings, revision: 2)
+        let snapshot = await harness.coordinator.snapshot()
+        XCTAssertEqual(snapshot.phase, .idle)
+        let bytes = await provider.sentByteCount
+        XCTAssertEqual(bytes, 0)
+    }
+
+    func testHistoryPermissionAndOldPrivacyEventsCannotAffectNextSession() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "recognized")
+        let harness = try await makeHarness(provider: provider)
+        var settings = makeSettings()
+        settings.historyEnabled = false
+        await harness.coordinator.start(settings: settings, privacyRevision: 0)
+        let oldPermit = await harness.coordinator.privacyPermitForTesting()
+        settings.historyEnabled = true
+        await harness.coordinator.updatePrivacyPolicy(settings, revision: 1)
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        let firstRows = try await harness.history.recent()
+        XCTAssertTrue(firstRows.isEmpty, "Broadening privacy must not re-enable storage in the active session")
+        await harness.coordinator.start(settings: settings, privacyRevision: 1)
+        let nextID = await harness.coordinator.snapshot().sessionID
+        oldPermit?.revoke()
+        var stale = settings
+        stale.historyEnabled = false
+        await harness.coordinator.updatePrivacyPolicy(stale, revision: 0)
+        let current = await harness.coordinator.snapshot()
+        XCTAssertEqual(current.phase, .recording)
+        XCTAssertEqual(current.sessionID, nextID)
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        let rows = try await harness.history.recent()
+        XCTAssertEqual(rows.count, 1)
+    }
+
+    func testClosingHistoryRejectsQueuedSaveWhileKeepingAllowedOutput() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "new output")
+        let harness = try await makeHarness(provider: provider)
+        let committed = try await harness.history.save(text: "previous history", rawText: nil)
+        var settings = makeSettings()
+        settings.correctionLearningEnabled = true
+        await harness.coordinator.start(settings: settings, privacyRevision: 0)
+        harness.audio.emitFrame()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let entered = expectation(description: "History actor blocked before save")
+        let barrier = Task { await harness.history.blockForPrivacyTest(release, entered: { entered.fulfill() }) }
+        await fulfillment(of: [entered], timeout: 1)
+        let stop = Task { await harness.coordinator.stop() }
+        var queued = false
+        for _ in 0..<200 {
+            queued = await harness.coordinator.hasPendingPersistenceForTesting()
+            if queued { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(queued)
+        settings.historyEnabled = false
+        await harness.coordinator.updatePrivacyPolicy(settings, revision: 1)
+        release.signal()
+        await barrier.value
+        await stop.value
+        let rows = try await harness.history.recent()
+        XCTAssertEqual(rows, [committed])
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
+    }
+
+    func testPolicyAppliedWhileIdleAlsoProtectsAnOlderPreparingRequest() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "not stored")
+        let harness = try await makeHarness(provider: provider)
+        let original = makeSettings()
+        var latest = original
+        latest.historyEnabled = false
+        await harness.coordinator.updatePrivacyPolicy(latest, revision: 2)
+        await harness.coordinator.start(settings: original, privacyRevision: 1)
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        let rows = try await harness.history.recent()
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+    }
+
+    func testInsertionOutcomeDoesNotChangeRecognitionCompletion() async throws {
+        let cases: [(Bool, TextInsertionOutcome?)] = [(true, .confirmedAccessibility), (true, .pasteEventSent), (false, nil)]
+        for (paste, outcome) in cases {
+            let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "complete recognition")
+            let harness = try await makeHarness(provider: provider, capturedTarget: privacyTarget(pid: 400))
+            harness.insertion.insertOverride = { _, _, _ in }
+            harness.insertion.insertOverrideOutcome = outcome ?? .confirmedAccessibility
+            var settings = makeSettings()
+            settings.automaticallyPasteTranscription = paste
+            await harness.coordinator.start(settings: settings)
+            harness.audio.emitFrame()
+            await harness.coordinator.stop()
+            let completed = try XCTUnwrap(harness.recorder.snapshots.first { $0.phase == .completed })
+            XCTAssertEqual(completed.insertionOutcome, outcome)
+            let rows = try await harness.history.recent()
+            XCTAssertEqual(rows.first?.completion, "complete", "Recognition completion is distinct from editor acknowledgement")
+        }
+    }
+
+    func testRealtimeProvidersRejectRevokedAuthorizationAtTheirGateway() async throws {
+        let permit = SessionPrivacyPermit { }
+        permit.revoke()
+        let configuration = RealtimeTranscriptionConfiguration(apiKey: "unit-test-key",
+            requestAuthorization: RequestAuthorization { permit.isValid })
+        let providers: [any RealtimeTranscriptionProvider] = [BailianRealtimeProvider(), DeepgramRealtimeProvider(),
+            SonioxRealtimeProvider(), AssemblyAIRealtimeProvider(), VolcengineRealtimeProvider()]
+        for provider in providers {
+            do {
+                try await provider.connect(configuration: configuration, onEvent: { _ in })
+                XCTFail("Revoked authorization must reject before opening a websocket")
+            } catch is CancellationError { }
+            do {
+                try await provider.send(pcm16: Data(repeating: 0, count: 640))
+                XCTFail("A queued actor send must recheck permission before buffering or transmitting")
+            } catch is CancellationError { }
+            await provider.cancel()
+        }
+    }
+
+    func testRevocationPreventsTheNextBatchSegmentFromUploading() async throws {
+        BatchStubURLProtocol.reset()
+        addTeardownBlock { BatchStubURLProtocol.reset() }
+        let permit = SessionPrivacyPermit { }
+        BatchStubURLProtocol.handler = { _ in
+            permit.revoke()
+            return (200, #"{"output":{"text":"first segment"}}"#)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BatchStubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var request = BatchTranscriptionConfiguration(provider: "bailian", endpoint: URL(string: "https://fixture.invalid/asr")!,
+            apiKey: "unit-test-key", model: "fixture", language: nil, prompt: nil)
+        request.requestAuthorization = RequestAuthorization { permit.isValid }
+        let audio = WAVEncoder.pcm16Mono(Data(repeating: 0, count: 8_000_000))
+        do {
+            _ = try await BatchTranscriptionClient(session: session).transcribe(wavData: audio, configuration: request)
+            XCTFail("A revoked multi-segment upload cannot return a complete result")
+        } catch is CancellationError { }
+        XCTAssertEqual(BatchStubURLProtocol.requests.count, 1)
+    }
+
+    func testDisablingCloudFallbackDuringCredentialWaitPreventsUpload() async throws {
+        let credentials = SuspendedPrivacyCredentials()
+        let runtime = StubLocalRuntime(text: "", failure: PrivacyFixtureFailure.localUnavailable)
+        let session = makeStubbedBatchSession(text: "must not upload")
+        defer { session.invalidateAndCancel() }
+        let harness = try await makeHarness(provider: ScriptedRealtimeProvider(connect: .succeed), localRuntime: runtime,
+                                             batchSession: session, credentials: credentials)
+        var settings = makeSettings(provider: "openai")
+        settings.useLocalTranscription = true
+        settings.allowCloudFallback = true
+        await harness.coordinator.start(settings: settings, privacyRevision: 0)
+        harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
+        let stop = Task { await harness.coordinator.stop() }
+        var waiting = false
+        for _ in 0..<200 {
+            waiting = await credentials.isWaiting
+            if waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(waiting)
+        settings.allowCloudFallback = false
+        await harness.coordinator.updatePrivacyPolicy(settings, revision: 1)
+        await credentials.release()
+        await stop.value
+        try await waitForPrivacyIdle(harness.coordinator)
+        XCTAssertTrue(BatchStubURLProtocol.requests.isEmpty)
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+        let rows = try await harness.history.recent()
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    private func privacyTarget(pid: pid_t, element: AXUIElement? = nil) -> TextInsertionTarget {
+        TextInsertionTarget(processIdentifier: pid, bundleIdentifier: "com.example.fixture", applicationName: "Fixture", focusedElement: element)
+    }
+
+    private func waitForSentBytes(_ count: Int, provider: ScriptedRealtimeProvider) async throws {
+        for _ in 0..<200 {
+            if await provider.sentByteCount >= count { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Initial audio did not reach the scripted provider")
+    }
+
+    private func waitForPrivacyIdle(_ coordinator: DictationCoordinator) async throws {
+        for _ in 0..<600 {
+            if await coordinator.snapshot().phase == .idle { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Revoked session did not stop within the bounded observation window")
+    }
+
     private func makeSettings(provider: String = "volcengine") -> AppSettings {
         var settings = AppSettings()
         // Volcengine is realtime-only, so provider failures fail the session
@@ -1645,7 +1952,8 @@ final class DictationCoordinatorTests: XCTestCase {
         capturedTarget: TextInsertionTarget? = nil,
         logging: Bool = false,
         reasoningSession: URLSession = .shared,
-        batchSession: URLSession? = nil
+        batchSession: URLSession? = nil,
+        credentials: (any CredentialStore)? = nil
     ) async throws -> Harness {
         // P1-15: an in-memory CredentialStore seeded with the bailian key keeps
         // this harness off the real keychain entirely. Previously the harness
@@ -1655,7 +1963,7 @@ final class DictationCoordinatorTests: XCTestCase {
         // class silently XCTSkip'd. The coordinator is being exercised for its
         // orchestration, not its storage, so this seam is behaviourally
         // identical to a keychain hit that always returned "unit-test-key".
-        let keychain = InMemoryCredentialStore(seed: [
+        let keychain: any CredentialStore = credentials ?? InMemoryCredentialStore(seed: [
             .bailian: "unit-test-key",
             .volcengine: "unit-test-key",
             .openAI: "unit-test-reasoning-key",
@@ -1673,6 +1981,7 @@ final class DictationCoordinatorTests: XCTestCase {
         // Unit tests pin the target (including nil) rather than querying the
         // runner's frontmost application or Accessibility tree.
         insertion.capturedTargetOverride = { capturedTarget }
+        insertion.secureInputActive = { false }
         let logDirectory = directory.appendingPathComponent("logs", isDirectory: true)
         let coordinator = DictationCoordinator(
             audio: audio,
@@ -1768,6 +2077,37 @@ private final class InsertionProbe {
 }
 
 @MainActor
+private final class PrivacyTargetFixture {
+    var target: TextInsertionTarget?
+    var secureInput = false
+    var reads = 0
+    init(_ target: TextInsertionTarget?) { self.target = target }
+}
+
+private enum PrivacyFixtureFailure: Error { case localUnavailable }
+
+private actor SuspendedPrivacyCredentials: CredentialStore {
+    private var waiter: CheckedContinuation<String?, Never>?
+    var isWaiting: Bool { waiter != nil }
+    func read(_ account: CredentialAccount) async throws -> String? {
+        await withCheckedContinuation { waiter = $0 }
+    }
+    func write(_ value: String, for account: CredentialAccount) {}
+    func delete(_ account: CredentialAccount) {}
+    func release() {
+        waiter?.resume(returning: "unit-test-key")
+        waiter = nil
+    }
+}
+
+private extension HistoryRepository {
+    func blockForPrivacyTest(_ release: DispatchSemaphore, entered: @Sendable () -> Void) {
+        entered()
+        _ = release.wait(timeout: .now() + 5)
+    }
+}
+
+@MainActor
 private final class StubAudioCapture: AudioCaptureService {
     private var frameSink: (@Sendable (Data, Double) -> Void)?
     private var interruptionSink: (@Sendable () -> Void)?
@@ -1837,6 +2177,7 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
     // finish() throws; nil by default so existing scenarios are unaffected.
     private var finishError: BailianRealtimeError?
     private(set) var sentFrameCount = 0
+    private(set) var sendStartedCount = 0
     private(set) var sentByteCount = 0
     private(set) var sentPCM = Data()
     private(set) var connectCallCount = 0
@@ -1894,6 +2235,7 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
     }
 
     func send(pcm16: Data) async throws {
+        sendStartedCount += 1
         if let sendDelay { try await Task.sleep(for: sendDelay) }
         if shouldFailSend {
             throw BailianRealtimeError.connectionLost("socket closed mid-stream")
@@ -1935,13 +2277,15 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
 // LocalTranscriptionRuntime seam.
 private actor StubLocalRuntime: LocalTranscriptionRuntime {
     private let text: String
+    private let failure: Error?
     private let installedStatus: LocalModelStatus
     private(set) var transcribeCallCount = 0
     private(set) var lastSettings: AppSettings?
     private(set) var lastPCM = Data()
 
-    init(text: String, runtimeAvailable: Bool = true, modelAvailable: Bool = true) {
+    init(text: String, runtimeAvailable: Bool = true, modelAvailable: Bool = true, failure: Error? = nil) {
         self.text = text
+        self.failure = failure
         installedStatus = LocalModelStatus(
             runtimeAvailable: runtimeAvailable,
             modelAvailable: modelAvailable,
@@ -1953,10 +2297,11 @@ private actor StubLocalRuntime: LocalTranscriptionRuntime {
         installedStatus
     }
 
-    func transcribe(pcm16: Data, settings: AppSettings, prompt: String?) -> String {
+    func transcribe(pcm16: Data, settings: AppSettings, prompt: String?) throws -> String {
         transcribeCallCount += 1
         lastSettings = settings
         lastPCM = pcm16
+        if let failure { throw failure }
         return text
     }
 

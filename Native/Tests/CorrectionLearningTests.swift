@@ -212,6 +212,8 @@ final class CorrectionLearningTests: XCTestCase {
         closeAfterTest(repository, directory: directory)
         let record = try await repository.save(text: "打开 Mouth peace 的设置", rawText: nil)
         try await repository.saveCorrectionSample(sample(record.id, corrected: "打开 Mouthpiece 的设置"))
+        let background = try await repository.save(text: "打开 Mouth peace 的设置", rawText: nil)
+        try await repository.saveCorrectionSample(sample(background.id))
         let controller = CorrectionLearningController()
         addTeardownBlock { await controller.shutdown() }
         controller.settings.correctionLearningEnabled = true
@@ -233,6 +235,7 @@ final class CorrectionLearningTests: XCTestCase {
         XCTAssertTrue(terms.isEmpty)
         XCTAssertFalse(controller.isAnalyzing)
         // Clearing is a usable reset, not a permanent stop until relaunch.
+        try await repository.saveCorrectionSample(sample(background.id))
         try await controller.recordCorrection(record, corrected: "打开 Mouthpiece 的设置")
         await controller.waitForAnalysis()
         controller.analyze(manual: true)
@@ -241,8 +244,38 @@ final class CorrectionLearningTests: XCTestCase {
         XCTAssertTrue(nextBatch.isEmpty)
         XCTAssertNotNil(controller.lastAnalysis)
         let requests = await invocations.calls
-        XCTAssertEqual(requests, [1, 1])
+        XCTAssertEqual(requests, [2, 2])
         await controller.shutdown()
+    }
+
+    @MainActor
+    func testSingleReadyRecordWaitsForContextWithoutCallingTheModel() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let repository = try HistoryRepository(databaseURL: directory.appendingPathComponent("history.db"))
+        closeAfterTest(repository, directory: directory)
+        let controller = CorrectionLearningController()
+        addTeardownBlock { await controller.shutdown() }
+        controller.settings.correctionLearningEnabled = true
+        let recorder = ExtractionRecorder()
+        try await controller.configure(history: repository) { samples, _, _ in try await recorder.extract(samples) }
+        let first = try await repository.save(text: "打开 Mouth peace 的设置", rawText: nil)
+        try await repository.saveCorrectionSample(sample(first.id, corrected: "打开 Mouthpiece 的设置"))
+        controller.analyze(manual: true)
+        await controller.waitForAnalysis()
+        let initialCalls = await recorder.calls
+        XCTAssertTrue(initialCalls.isEmpty)
+        XCTAssertNotNil(controller.errorMessage)
+        let waiting = try await repository.correctionSummary()
+        XCTAssertEqual(waiting.pendingCount, 1)
+        XCTAssertEqual(waiting.blockedCount, 0)
+        let second = try await repository.save(text: "打开 Mouth peace 的设置", rawText: nil)
+        try await repository.saveCorrectionSample(sample(second.id))
+        controller.analyze(manual: true)
+        await controller.waitForAnalysis()
+        let calls = await recorder.calls
+        XCTAssertEqual(calls, [2])
+        let completed = try await repository.correctionSummary()
+        XCTAssertEqual(completed.pendingCount, 0)
     }
 }
 

@@ -27,6 +27,7 @@ struct DictationSnapshot: Equatable, Sendable {
     var audioLevel: Float
     var errorMessage: String?
     var isTranslation: Bool
+    var insertionOutcome: TextInsertionOutcome? = nil
 
     static let idle = DictationSnapshot(
         sessionID: nil,
@@ -98,6 +99,11 @@ struct DictationStateMachine: Sendable {
     mutating func updateAudioLevel(_ level: Float, sessionID: UUID) throws {
         guard snapshot.sessionID == sessionID else { throw DictationTransitionError.staleSession }
         snapshot.audioLevel = min(max(level, 0), 1)
+    }
+
+    mutating func recordInsertionOutcome(_ outcome: TextInsertionOutcome, sessionID: UUID) throws {
+        guard snapshot.sessionID == sessionID else { throw DictationTransitionError.staleSession }
+        snapshot.insertionOutcome = outcome
     }
 
     mutating func fail(_ message: String, sessionID: UUID) throws {

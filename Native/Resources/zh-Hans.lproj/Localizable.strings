@@ -316,7 +316,7 @@
 "learning.ignore" = "忽略";
 "learning.restore" = "恢复建议";
 "learning.correct" = "补充纠正稿";
-"learning.editor.help" = "核对软件输出与真正改好的文本。保存后加入本地批次，不改写原历史；仅在批次满足归纳条件时调用模型。";
+"learning.editor.help" = "保存表示允许这份纠正稿参加批量学习，不改写历史。已排除来源不会发送；来源不明时，本次复核仅对当前排除规则有效。";
 "learning.editor.original" = "软件输出";
 "learning.editor.corrected" = "用户纠正稿";
 "learning.editor.save" = "保存到学习批次";
@@ -379,6 +379,7 @@
 "learning.metrics" = "已分析：%d · 已采纳：%d · 已忽略：%d · 已停用：%d";
 "learning.compatibility" = "自动捕获需要可读取的标准文本框。浏览器编辑器、终端和自定义控件可能无法提供修改内容；无法捕获时，请用“历史 → 补充纠正稿”。";
 "learning.capture.excluded" = "根据隐私设置，此应用的纠错不参与收集。";
+"learning.capture.privacyChanged" = "排除应用设置已更改，正在进行的收集和分析已取消。";
 "learning.capture.changed" = "目标输入框或应用已变化。如需纠错，请从历史记录添加。";
 "learning.capture.expired" = "观察时段已结束。之后的修改可从历史记录添加。";
 "learning.historyRequired" = "请在隐私设置中启用历史记录，才能收集纠错或分析批次。";
@@ -387,13 +388,16 @@
 "learning.waitDaily" = "应用运行时会分析前一天及更早的记录。你也可以立即分析已就绪的批次。";
 "learning.waitBatch" = "正在等待达到上方设定的批次数量，也可以立即分析已有记录。";
 "learning.ready" = "批次已就绪，可以分析。";
-"learning.blockedCount" = "有 %d 条记录需要先处理异常，请查看下方提示。";
+"learning.blockedCount" = "%d 条记录超过分析预算，仍保留在本地。可从历史提交更短的纠正稿。";
 "learning.nextAnalysis" = "下次可分析时间：%@";
 "learning.disabled" = "已停用";
 "learning.disable" = "停用此词";
 "learning.disable.help" = "停止使用此学习词条，单独手动添加的同名词条会保留。";
 "learning.reenable" = "重新启用";
 "learning.error.historyMissing" = "原始历史记录已不存在，请在现有记录上添加纠错。";
+"learning.error.excludedSource" = "这条记录来自已排除的应用，不能参加学习。如需调整，请前往隐私设置查看排除应用。";
+"learning.error.context" = "至少需要两条可用记录作为上下文。当前记录会保留并等待下一条；来源不明时可前往历史复核。";
+"learning.exclusions.help" = "排除规则也适用于待分析旧记录。来源不明的记录会等待你在历史中复核；保存纠正稿表示按当前排除规则允许其参加学习。";
 "learning.error.corruptionCount" = "已隔离 %d 条损坏的学习记录，其余记录仍可使用。";
 "error.invalidEndpoint" = "请输入 HTTPS 服务地址，或本机的 HTTP 地址。地址不能包含账号密码、查询参数或片段。";
 "error.microphonePermission" = "请在隐私设置中允许使用麦克风，然后重试。";
@@ -409,6 +413,7 @@
 "error.insertionFailed" = "文字无法插入，请检查目标输入框和辅助功能权限。";
 "error.insertionUncertain" = "输入框未确认写入结果，请先检查内容，再决定是否重新插入。";
 "error.clipboardUnavailable" = "无法安全临时替换当前剪贴板，请先处理剪贴板内容后重试。";
+"error.privacyContextChanged" = "输入目标或隐私状态已变化，听写已停止。请聚焦目标输入框后重新开始。";
 "error.missingAPIKey" = "请在服务商设置中添加 %@ 的 API Key，然后重试。";
 "error.provider" = "服务商无法完成请求：%@";
 "error.incompleteResponse" = "服务商返回空白或不完整的结果，原文未被替换；请检查模型设置后重试。";
@@ -427,3 +432,11 @@
 "error.recordingLimit" = "录音已达到时长上限，请开始下一次听写以继续。";
 "history.partial" = "未完成的转写：复制前请检查。此内容未自动粘贴，也不会用于学习。";
 "history.partialText" = "恢复的部分文本";
+"delivery.confirmed.short" = "已确认插入";
+"delivery.pasteSent.short" = "已发送粘贴";
+"delivery.confirmed.detail" = "目标输入框已确认文字写入。";
+"delivery.pasteSent.detail" = "已发送粘贴，但尚未确认写入。再次插入前，请先检查目标输入框。";
+"learning.eligibleProgress" = "隐私规则允许分析：%d／%d 条已完成记录";
+"learning.privacyHeld" = "%d 条记录因隐私规则留在本地。";
+"learning.reviewHistory" = "去历史复核";
+"learning.waitEligible" = "当前没有符合隐私规则的已完成记录可供分析。";
