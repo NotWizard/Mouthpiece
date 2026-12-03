@@ -200,3 +200,10 @@ v2.2.5固定在 `5fdf39b420bf4c3a20fb1106899e47c8df3c8ac9`，Release `4721230298
 当前按最小补丁2.2.6修正测试：生产保留120秒和原Task.sleep；DEBUG接入可控等待，测试确认真实模拟HTTP入口与processing后触发同一watchdog，释放迟到响应后再核对原断言。保持旧标签不动，不因一次偶然重跑绿色忽略已经确认的测试前提问题。
 
 该修正完成独立交叉复核，本地最终71项协调器通过，目标另重复20次及同150ms反例转绿；69文件生产模块的DEBUG与Intel优化Release编译通过，Release无测试时钟符号。静态检查无错误，完整423项门槛不变。详细证据和取消后回调的验证边界见[追补验收](../testing/2026-12-04-learning-residuals.md)。后续继续新提交完整CI及正式签名、最低系统、资产回读，未据此宣布发布或安装成功。
+
+
+## 2.2.6 源码门禁完成
+
+`bdb44b04c46f4e31b1579c017f20f425c5651786` 的 [CI 47218441196](https://github.com/NotWizard/Mouthpiece/actions/runs/47218441196) 已 completed/success。macOS15、macOS26、Intel各423/423，failed/skipped/expected均为0；Intel Release编译、静态检查及Qwen真实冻结/依赖检查通过。原停止超时用例在Intel实际通过。日志位于 `.build/stop-deadline-fix/ci-{macos15,macos26,intel,lint}-47218441196.log`，另保留本地重复、延迟反例与交叉复核证据。发布准备只整理CHANGELOG及验收文档，Native、测试、脚本、工作流和项目配置保持该已验提交一致。
+
+按2.2.6/20206进入常规Release，旧标签保持不变。此处仅确认源码门禁，不表示正式签名、最低系统、公开资产或本机安装已完成。

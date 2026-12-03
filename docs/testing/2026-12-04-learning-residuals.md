@@ -66,3 +66,10 @@ Release `47212302989` 的Intel在423项中失败1项，断言为停止流程必�
 最终目标测试在20次重复中均通过；同一150ms前置延迟副本也通过，两种历史设置均到达processing、HTTP请求数1、failed后idle。完整69文件生产模块分别以DEBUG和x86_64优化Release编译通过，两个编译快照与当前源码逐项摘要一致；Release未定义DEBUG且不含测试时钟符号。证据在 `.build/stop-deadline-fix/` 的 `source-hashes.json`、`repeated-target.log`、`injected-delay-green.log` 及两份 `compiled-source-hashes.json`。SwiftFormat 0/99需改，SwiftLint 0错误/121警告；版本与diff检查通过。新支持文件不增加测试方法，完整CI仍要求423项。
 
 最终测试体的71项本地协调器回归全部通过（`coordinator-71.log`），仅按既有本地隔离规则排除通用剪贴板用例；该用例仍留在完整远端CI，未删除或跳过。新候选的三平台完整矩阵及正式发布尚待执行，不以局部结果代替。
+
+
+## 2.2.6 源码门禁完成
+
+`bdb44b04c46f4e31b1579c017f20f425c5651786` 的 [CI 47218441196](https://github.com/NotWizard/Mouthpiece/actions/runs/47218441196) 已 completed/success。macOS15、macOS26、Intel各423/423，failed/skipped/expected均为0；Intel Release编译、静态检查及Qwen真实冻结/依赖检查通过。原停止超时用例在Intel实际通过。日志位于 `.build/stop-deadline-fix/ci-{macos15,macos26,intel,lint}-47218441196.log`，另保留本地重复、延迟反例与交叉复核证据。发布准备只整理CHANGELOG及验收文档，Native、测试、脚本、工作流和项目配置保持该已验提交一致。
+
+按2.2.6/20206进入常规Release，旧标签保持不变。此处仅确认源码门禁，不表示正式签名、最低系统、公开资产或本机安装已完成。
