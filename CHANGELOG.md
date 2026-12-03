@@ -16,10 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 词库界面验收等待实际输入框清空、恢复可编辑及改名/还原完成，不以数据库缓存发布作为界面完成；保留原断言与两秒预算。每个非tag的macOS26源码候选都执行Qwen冻结与依赖检查，防止失败运行后的仅测试提交跳过未执行的运行时验证。
+- Wait for actual dictionary UI completion while retaining assertions and the two-second deadline. Verify Qwen packaging for every non-tag macOS26 source candidate so a later test-only push cannot skip runtime changes left unverified by an earlier failed run.
 - 手动词库增、改、删在事务内使用最新词库，避免连续输入或同期批准被旧列表覆盖；界面等待实际保存成功，失败保留草稿，有未确认拼写时阻止批量收录。
 - 学习分析具有独立提交许可；关闭智能处理会撤销在途分析而保留本地采集。每批自动尝试最多三次，按错误类型暂停或退避，预算跨重启保存；人工重试或相关配置修正可恢复。
 - 无法读取的远端待删账本保留原件并阻止新建资源，修复后可继续删除；历史删除成功后立即撤销旧学习代次，即使后续重试状态清理失败也不会恢复旧许可。
-- Qwen 构建清除仅本进程继承的 Python 配置并逐次使用隔离模式，覆盖 PyInstaller 子进程；真实上游 HTTP 边界检查不加载模型。相关运行时文件修改会在源 CI 中提前冻结及验证依赖，测试门槛提高至423项，live AX仍独立执行。
+- Qwen 构建清除仅本进程继承的 Python 配置并逐次使用隔离模式，覆盖 PyInstaller 子进程；真实上游 HTTP 边界检查不加载模型。源 CI 提前冻结及验证依赖，测试门槛提高至423项，live AX仍独立执行。
 - Apply dictionary add, rename and remove intents to the latest transactional state. Preserve failed drafts and prevent bulk acceptance from ignoring edited spellings.
 - Give batch analysis an independent live submission permit. Disabling text processing cancels analysis while retaining local collection; persist a three-attempt automatic retry budget with classified failures and explicit recovery.
 - Preserve unreadable remote-deletion ledgers and stop creating resources until recovery. Revoke the old learning epoch immediately after history deletion, even if later retry-metadata cleanup fails.

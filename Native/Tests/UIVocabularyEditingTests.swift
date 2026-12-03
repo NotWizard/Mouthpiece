@@ -32,8 +32,14 @@ final class UIVocabularyEditingTests: XCTestCase {
         XCTAssertEqual(ignored.isAccessibilityEnabled?(), false)
         let reset = try await fixture.element(role: .button, label: "Reset spelling")
         XCTAssertEqual(reset.accessibilityPerformPress?(), true)
-        try await fixture.wait { fixture.current(role: .button, label: "Accept all")?.isAccessibilityEnabled?() == true }
-        XCTAssertEqual(fixture.value(field), "Original")
+        try await fixture.wait {
+            guard let input = fixture.current(role: .textField, placeholder: "Correct spelling") else { return false }
+            return fixture.value(input) == "Original"
+                && fixture.current(role: .button, label: "Accept all")?.isAccessibilityEnabled?() == true
+                && fixture.current(role: .radioButton, label: "Ignored")?.isAccessibilityEnabled?() == true
+        }
+        let restoredField = try await fixture.element(role: .textField, placeholder: "Correct spelling")
+        XCTAssertEqual(fixture.value(restoredField), "Original")
         XCTAssertEqual(fixture.current(role: .radioButton, label: "Ignored")?.isAccessibilityEnabled?(), true)
     }
 
@@ -52,7 +58,11 @@ final class UIVocabularyEditingTests: XCTestCase {
         try fixture.enter("Gamma", placeholder: "Correct spelling")
         let retry = try await fixture.element(role: .button, label: "Done")
         XCTAssertEqual(retry.accessibilityPerformPress?(), true)
-        try await fixture.wait { fixture.environment.dictionaryWords == ["Gamma", "Beta"] }
+        try await fixture.wait {
+            fixture.environment.dictionaryWords == ["Gamma", "Beta"]
+                && !fixture.elements().contains { $0.accessibilityPlaceholderValue?() == "Correct spelling" }
+                && fixture.elements().contains { fixture.value($0) == "Gamma" || $0.accessibilityLabel?() == "Gamma" }
+        }
         XCTAssertFalse(fixture.elements().contains { $0.accessibilityPlaceholderValue?() == "Correct spelling" })
         let delete = try await fixture.element(role: .button, label: "Delete")
         XCTAssertEqual(delete.accessibilityPerformPress?(), true)
@@ -77,7 +87,11 @@ final class UIVocabularyEditingTests: XCTestCase {
         let disabledAdd = try await fixture.element(role: .button, label: "Add to Dictionary")
         XCTAssertEqual(disabledAdd.accessibilityPerformPress?(), false)
         XCTAssertEqual(sqlite3_exec(connection, "COMMIT", nil, nil, nil), SQLITE_OK)
-        try await fixture.wait { fixture.environment.dictionaryWords == ["Queued word"] }
+        try await fixture.wait {
+            guard let input = fixture.current(role: .textField) else { return false }
+            return fixture.environment.dictionaryWords == ["Queued word"]
+                && fixture.value(input) == "" && input.isAccessibilityEnabled?() == true
+        }
         let input = try await fixture.element(role: .textField)
         XCTAssertEqual(fixture.value(input), "")
         XCTAssertNil(fixture.environment.operationError)
