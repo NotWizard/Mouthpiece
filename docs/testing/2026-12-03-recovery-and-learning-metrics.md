@@ -77,3 +77,15 @@ F35 追加远端删除的有界策略：新上传前为 AssemblyAI 预留 1 项�
 最终两处收口另行留证：本地主路径即使允许云兜底也不上传 FunASR 资源，完整重编及 UI/应用集成 91/91 通过（`compile-vocabulary-routing-final.log`、`ui-vocabulary-routing-final.log`）；从阻塞同步切回已就绪账户不再重复更新远端资源，真实反例 `f25-cache-return-red.log` 先失败，最终重编与 provider 109/109 通过（`compile-vocabulary-cache-final.log`、`provider-vocabulary-cache-final.log`）。未改组件保留上述证据，最终完整矩阵仍执行全部 390 项。
 
 新增同步状态三语离屏图在 `ui-vocabulary-status-final-images/`，root 已实际查看英文与简中，状态、重试按钮及换行正常；这三张 560×380 pt 状态图不替代完整窗口或 VoiceOver 验收。三语资源各 525 键。
+
+## 候选 91a13ae8 的远端反馈
+
+[CI 47154772613](https://github.com/NotWizard/Mouthpiece/actions/runs/47154772613) 已完成且整体失败。Intel 与 macOS 26 均实际执行 390 项，失败集中在 `testRemoteVocabularyRetryButtonExistsOnlyForIdleAndFailedAndInvokesAction`：按 NSView 子树查找 `NSButton` 得到 0 个，随后 unwrap 和未等待的 expectation 继续失败。其余用例通过，包括全部词表同步和远端清理回归；不能把整个矩阵标绿，Intel 的后续 Release 编译也未执行。
+
+本机 macOS 27 的隐藏窗口曾找到具体 NSButton，但这不能证明其他系统上的 SwiftUI 使用同一底层视图。追补将使用真实 hosting view 的公开无障碍语义与动作来验证按钮，保留四种状态、是否启用及一次动作的行为要求；不跳过用例或降低 390 项门槛。
+
+macOS 15 的 `runner_name` 为空、没有步骤，结论为 cancelled。检查注释明确报告多次未取得 hosted runner，并提示 macOS arm64 容量限制；它没有执行测试，不能作为代码失败或通过的证据。lint 成功。原始日志为 `ci-intel-47154772613.log`、`ci-macos26-47154772613.log`。后续修改仍须新矩阵验证。
+
+追补只修改测试：在该真实 SwiftUI 行的 fixture 上局部设置公开的 [accessibilityEnabled](https://developer.apple.com/documentation/swiftui/environmentvalues/accessibilityenabled)，读取公开 children/role/label/enabled/press。完全未启用辅助语义的隐藏 hosting view 只能提供根组，不能以空树证明按钮不存在；现在四种状态都先等待真实状态文本出现，再检查按钮。idle/failed 分别得到正确名称的 AXButton，press 实际执行一次；syncing/ready 的状态文本存在且按钮为零。窗口始终 invisible、非 key、非 main，没有改系统设置、激活应用或创建替代 NSButton。
+
+定向用例 **1/1** 通过，日志 `artifacts/repair-2026-12-03/vocabulary-accessibility-final.log`；root 独立复跑 UI/应用集成 **91/91**，日志 `artifacts/repair-2026-12-04/ui-accessibility-regressions.log`。该文件 SwiftLint 零错误、SwiftFormat 与 diff 检查通过；生产源码未改变，CI 门槛仍为 390。此证据验证的是合成辅助语义，不替代真人 VoiceOver 或原复核 Sheet 的前台键盘验收。

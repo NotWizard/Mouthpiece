@@ -10,35 +10,67 @@ final class UIRecoveryMetricsTests: XCTestCase {
         let phases: [BailianVocabularyService.SyncStatus.Phase] = [.idle, .syncing, .ready, .failed]
         for phase in phases {
             let expectedRetry = phase == .idle || phase == .failed
-            let invoked = expectedRetry ? expectation(description: "Retry \(phase.rawValue)") : nil
+            var invoked: XCTestExpectation?
             var calls = 0
             let status = BailianVocabularyService.SyncStatus(phase: phase, revision: 1, eventRevision: 1, termCount: 12)
             let host = NSHostingView(rootView: VocabularySyncStatusRow(status: status, language: .english) {
                 calls += 1
                 invoked?.fulfill()
-            }.environment(\.locale, Locale(identifier: "en")))
+            }.environment(\.locale, Locale(identifier: "en"))
+                // Build SwiftUI's virtual AX elements without changing system settings.
+                .environment(\.accessibilityEnabled, true))
             let rect = NSRect(x: 0, y: 0, width: 560, height: 100)
             let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = host
             host.frame = rect
             defer { window.close() }
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(50))
-            host.layoutSubtreeIfNeeded()
-            func buttons(_ view: NSView) -> [NSButton] {
-                (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons)
+            func accessibilityElements() -> [AnyObject] {
+                var result: [AnyObject] = []
+                var visited = Set<ObjectIdentifier>()
+                func visit(_ element: AnyObject) {
+                    guard visited.insert(ObjectIdentifier(element)).inserted else { return }
+                    result.append(element)
+                    // Query public AX methods; virtual elements need not be NSViews.
+                    for child in element.accessibilityChildren?() ?? [] { visit(child as AnyObject) }
+                }
+                visit(host)
+                return result
             }
-            let controls = buttons(host)
+            let message = VocabularySyncStatusRow.message(status, language: .english)
+            func exposesMessage(_ elements: [AnyObject]) -> Bool {
+                elements.contains {
+                    let value: (() -> Any?)? = $0.accessibilityValue
+                    return $0.accessibilityLabel?() == message || value?() as? String == message
+                }
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+            var elements: [AnyObject] = []
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                elements = accessibilityElements()
+                if exposesMessage(elements) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            } while ContinuousClock.now < deadline
+            XCTAssertTrue(exposesMessage(elements), "Wait for the actual \(phase.rawValue) row, including states with no button")
+            let controls = elements.filter { $0.accessibilityRole?() == .button }
             XCTAssertEqual(controls.count, expectedRetry ? 1 : 0, phase.rawValue)
-            if let invoked {
+            print("Vocabulary AX phase=\(phase.rawValue) status=\(message) buttons=\(controls.count)")
+            if expectedRetry {
                 let retry = try XCTUnwrap(controls.first)
-                XCTAssertTrue(retry.isEnabled)
-                retry.performClick(nil)
-                await fulfillment(of: [invoked], timeout: 1)
+                XCTAssertEqual(retry.accessibilityLabel?(), AppLocalization.string("vocabulary.sync.retry", language: .english))
+                XCTAssertEqual(retry.isAccessibilityEnabled?(), true)
+                let completion = expectation(description: "Retry \(phase.rawValue)")
+                invoked = completion
+                let pressed = retry.accessibilityPerformPress?()
+                XCTAssertEqual(pressed, true)
+                await fulfillment(of: [completion], timeout: 1)
                 XCTAssertEqual(calls, 1)
+                print("Vocabulary AX phase=\(phase.rawValue) role=AXButton label=\(retry.accessibilityLabel?() ?? "") enabled=\(retry.isAccessibilityEnabled?() == true) pressed=\(pressed == true) calls=\(calls)")
             } else { XCTAssertEqual(calls, 0) }
             XCTAssertFalse(window.isVisible, "Status actions are tested without opening a window")
+            XCTAssertFalse(window.isKeyWindow)
+            XCTAssertFalse(window.isMainWindow)
         }
     }
 

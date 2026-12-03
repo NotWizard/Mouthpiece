@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 补充三种本地模型各20次新进程启动与内存实测及数值样本，区分文件缓存、RSS与physical footprint，不将合成运行时数据宣称为真实工作流准确率或延迟提升。
+- Record 20 fresh-process startup and memory observations for each local engine, distinguishing filesystem caching, RSS and physical footprint without presenting synthetic runtime results as accuracy or workflow latency improvements.
+- 同步按钮验收改用真实 SwiftUI 行的公开无障碍树与点击动作，等待状态文本就绪后检查按钮；测试视图局部启用辅助语义，不再依赖各系统不同的 NSButton 子视图实现，也不跳过用例或降低 CI 门槛。
+- Verify synchronization buttons through the real SwiftUI row's public accessibility tree and press action after its status text appears. Enable accessibility only for the test view, avoiding OS-specific NSButton internals without skipping tests or lowering the CI floor.
+- 升级备份说明同时覆盖历史目录和系统偏好设置，并按实际工作流说明临时签名 Keychain、完整 CI 与发布验包，不再把导入签名证书描述成向系统添加信任根。
+- Document upgrade backups for both application data and system preferences, and align the signing runbook with temporary keychains, full CI and release verification without claiming a system trust-root change.
 - 百炼远端词表同步保留最新确认词库，合并同步中的后续修改，旧听写配置不再覆盖新目标；切换模型、凭据和本地/云主路径时同步撤销或刷新，并在词库页显示同步状态与重试入口。
 - Keep the latest approved Bailian vocabulary through concurrent edits, prevent older dictation settings from replacing it, and refresh or revoke synchronization when the model, credentials or primary recognition route change. Show remote synchronization status and a retry action in the dictionary.
 - 远端删除记录在上传前预留容量，重试采用有界批次；保留未确认删除的资源、按身份去重，达到容量后明确暂停新上传，避免无限积累或通过丢记录制造删除成功。
