@@ -30,6 +30,10 @@ enum HistoryRepositoryError: LocalizedError {
     }
 }
 
+enum DictionaryMutationError: Error {
+    case invalidWord, duplicateWord, staleWord
+}
+
 actor HistoryRepository {
     // Defaults remain conservative; the privacy settings can shorten retention.
     static let retentionDays = 90
@@ -264,6 +268,7 @@ actor HistoryRepository {
     func clear() throws {
         try execute("DELETE FROM transcriptions")
         learningEpoch = UUID()
+        try execute("DELETE FROM app_metadata WHERE key='learning_retry_state'")
         try scrubLearningEvidence()
         // P1-7: DELETE 已按 secure_delete=ON 就地清零本次删除的页面，但 WAL 里的
         // 历史 INSERT 帧和早于本修复的 freelist 页仍是明文。checkpoint(TRUNCATE)
@@ -292,9 +297,48 @@ actor HistoryRepository {
     }
 
     func replaceDictionary(_ words: [String], now: Date = .now) throws {
+        try mutateDictionary(now: now) { _ in words }
+    }
+
+    func addDictionaryWord(_ word: String, now: Date = .now) throws {
+        try mutateDictionary(now: now) { words in
+            let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { throw DictionaryMutationError.invalidWord }
+            guard !words.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) else {
+                throw DictionaryMutationError.duplicateWord
+            }
+            return words + [clean]
+        }
+    }
+
+    func renameDictionaryWord(_ old: String, to new: String, now: Date = .now) throws {
+        try mutateDictionary(now: now) { words in
+            guard let index = words.firstIndex(of: old) else { throw DictionaryMutationError.staleWord }
+            let clean = new.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { throw DictionaryMutationError.invalidWord }
+            guard !words.enumerated().contains(where: { $0.offset != index && $0.element.caseInsensitiveCompare(clean) == .orderedSame }) else {
+                throw DictionaryMutationError.duplicateWord
+            }
+            var updated = words
+            updated[index] = clean
+            return updated
+        }
+    }
+
+    func removeDictionaryWord(_ word: String, now: Date = .now) throws {
+        try mutateDictionary(now: now) { words in
+            guard words.contains(word) else { throw DictionaryMutationError.staleWord }
+            return words.filter { $0 != word }
+        }
+    }
+
+    /// Read and apply one user intent within the same transaction. UI snapshots
+    /// cannot replace words added by another edit or a concurrent approval.
+    private func mutateDictionary(now: Date, _ update: ([String]) throws -> [String]) throws {
+        try Task.checkCancellation()
         try execute("BEGIN IMMEDIATE TRANSACTION")
         do {
-            try writeDictionary(words)
+            try writeDictionary(update(dictionary()))
             let canonical = Set(try dictionary().map { $0.lowercased() })
             for var term in try learnedTerms() where term.status == "accepted" && !canonical.contains(term.id) {
                 term.status = "disabled"
@@ -305,6 +349,7 @@ actor HistoryRepository {
                 }
             }
             try execute("INSERT OR REPLACE INTO app_metadata(key, value) VALUES ('dictionary_migrated', '1')")
+            try Task.checkCancellation()
             try execute("COMMIT")
         } catch {
             try? execute("ROLLBACK")
@@ -641,6 +686,57 @@ actor HistoryRepository {
 extension HistoryRepository {
     func correctionEpoch() -> UUID { learningEpoch }
 
+    func learningRetryState() throws -> LearningRetryState? {
+        let statement = try prepare("SELECT value FROM app_metadata WHERE key='learning_retry_state'")
+        defer { sqlite3_finalize(statement) }
+        switch sqlite3_step(statement) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW:
+            guard let text = sqlite3_column_text(statement, 0),
+                  let state = try? JSONDecoder().decode(LearningRetryState.self, from: Data(String(cString: text).utf8)),
+                  state.isValid else {
+                throw HistoryRepositoryError.sqlite(message: "The learning retry state could not be read.")
+            }
+            return state
+        default: throw currentError()
+        }
+    }
+
+    func saveLearningRetryState(_ state: LearningRetryState?, expectedEpoch: UUID,
+                                canSave: @Sendable () -> Bool) throws {
+        try Task.checkCancellation()
+        guard expectedEpoch == learningEpoch, canSave() else { throw CancellationError() }
+        try execute("BEGIN IMMEDIATE TRANSACTION")
+        do {
+            if let state {
+                guard state.isValid else { throw CorrectionLearningError.invalidResponse }
+                let check = try prepare("SELECT revision FROM correction_samples WHERE history_id=? AND ready=1 AND processed=0 AND quarantined=0")
+                defer { sqlite3_finalize(check) }
+                for sample in state.samples {
+                    sqlite3_reset(check)
+                    sqlite3_bind_int64(check, 1, sample.id)
+                    let result = sqlite3_step(check)
+                    guard result == SQLITE_ROW || result == SQLITE_DONE else { throw currentError() }
+                    guard result == SQLITE_ROW, let revision = sqlite3_column_text(check, 0),
+                          String(cString: revision) == sample.revision.uuidString else { throw CancellationError() }
+                }
+                let statement = try prepare("INSERT OR REPLACE INTO app_metadata(key, value) VALUES ('learning_retry_state', ?)")
+                defer { sqlite3_finalize(statement) }
+                let payload = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+                sqlite3_bind_text(statement, 1, payload, -1, Self.transient)
+                try stepDone(statement)
+            } else {
+                try execute("DELETE FROM app_metadata WHERE key='learning_retry_state'")
+            }
+            try Task.checkCancellation()
+            guard expectedEpoch == learningEpoch, canSave() else { throw CancellationError() }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
     func correctionSamples(pendingOnly: Bool = true, limit: Int = 10_000) throws -> [CorrectionSample] {
         let count = limit == .max ? -1 : max(1, min(10_000, limit))
         return try learningPayloads("SELECT rowid, payload FROM correction_samples WHERE quarantined=0 \(pendingOnly ? "AND processed=0" : "") ORDER BY history_id LIMIT \(count)",
@@ -953,6 +1049,9 @@ extension HistoryRepository {
                 sqlite3_bind_int64(statement, 1, sample.id)
                 try stepDone(statement)
             }
+            if let state = try learningRetryState(), state.samples == LearningRetryState.samples(for: samples) {
+                try execute("DELETE FROM app_metadata WHERE key='learning_retry_state'")
+            }
             try Task.checkCancellation()
             try execute("COMMIT")
             return true
@@ -980,6 +1079,7 @@ extension HistoryRepository {
             try LearningMetricsStore(database: database).clear()
             try execute("DELETE FROM correction_samples")
             try execute("DELETE FROM learned_terms")
+            try execute("DELETE FROM app_metadata WHERE key='learning_retry_state'")
             try execute("COMMIT")
             learningEpoch = UUID()
         } catch {
@@ -1007,6 +1107,13 @@ extension HistoryRepository {
         // Corrupt payloads cannot be filtered by source history. Purge both
         // previously quarantined terms and corruption found by learnedTerms().
         try execute("DELETE FROM learned_terms WHERE quarantined!=0")
+        // A retry budget cannot retain references to deleted learning samples.
+        // Unreadable metadata is also removed by an explicit history cleanup.
+        if let state = try? learningRetryState(), state.samples.allSatisfy({ surviving.contains($0.id) }) {
+            // Every referenced sample remains; preserve its retry budget.
+        } else {
+            try execute("DELETE FROM app_metadata WHERE key='learning_retry_state'")
+        }
         try LearningMetricsStore(database: database).pruneOrphans()
     }
 

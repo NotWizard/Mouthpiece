@@ -3,9 +3,15 @@ import Foundation
 
 enum RemoteResourceCleanupError: LocalizedError {
     case capacityExceeded
+    case ledgerUnavailable
 
     var errorDescription: String? {
-        "Remote deletion is still pending. No new audio was uploaded. Check the provider connection and credentials, then retry, or use local recognition."
+        switch self {
+        case .capacityExceeded:
+            "Remote deletion is still pending. No new audio was uploaded. Check the provider connection and credentials, then retry, or use local recognition."
+        case .ledgerUnavailable:
+            "Pending remote deletion records could not be read. The existing file was preserved and new remote resources are blocked. Restore the records and retry, or use local recognition."
+        }
     }
 }
 
@@ -23,14 +29,14 @@ actor RemoteResourceCleanup {
     }
     private let file: URL
     private var pending: [Pending]
+    private var needsReload = false
     private var draining = Set<String>()
     private var reservations: [UUID: Int] = [:]
 
     init(directory: URL = AppPaths.applicationSupportDirectory) {
         file = directory.appendingPathComponent("pending-remote-cleanup.json")
-        pending = (try? JSONDecoder().decode([Pending].self, from: Data(contentsOf: file))) ?? []
-        // Anything left by a terminated app can no longer have an active job.
-        for index in pending.indices { pending[index].ready = true }
+        do { pending = try Self.readPending(from: file) }
+        catch { pending = []; needsReload = true }
     }
 
     var pendingCount: Int { pending.count }
@@ -38,6 +44,7 @@ actor RemoteResourceCleanup {
     /// Reserve before the first upload so reaching the limit never drops an
     /// already-created resource. Legacy overflow remains available for cleanup.
     func reserve(_ count: Int) throws -> UUID {
+        try reloadIfNeeded()
         guard count > 0, count <= Self.capacity,
               pending.count + reservations.values.reduce(0, +) <= Self.capacity - count else {
             throw RemoteResourceCleanupError.capacityExceeded
@@ -78,6 +85,7 @@ actor RemoteResourceCleanup {
 
     @discardableResult
     func retry(provider: String, apiKey: String, session: URLSession) -> Task<Void, Never>? {
+        do { try reloadIfNeeded() } catch { return nil }
         let account = Self.fingerprint(apiKey)
         guard draining.insert(provider + account).inserted else { return nil }
         return Task {
@@ -112,10 +120,28 @@ actor RemoteResourceCleanup {
     }
 
     private func persist() throws {
+        guard !needsReload else { throw RemoteResourceCleanupError.ledgerUnavailable }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(pending).write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    private func reloadIfNeeded() throws {
+        guard needsReload else { return }
+        do {
+            pending = try Self.readPending(from: file)
+            needsReload = false
+        } catch { throw RemoteResourceCleanupError.ledgerUnavailable }
+    }
+
+    private static func readPending(from file: URL) throws -> [Pending] {
+        var records: [Pending]
+        do { records = try JSONDecoder().decode([Pending].self, from: Data(contentsOf: file)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+        // Loaded records belong to a previous process, never an active request here.
+        for index in records.indices { records[index].ready = true }
+        return records
     }
 
     private static func fingerprint(_ apiKey: String) -> String {

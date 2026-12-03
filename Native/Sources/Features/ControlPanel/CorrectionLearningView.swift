@@ -5,6 +5,9 @@ struct CorrectionLearningSection: View {
     @ObservedObject var learning: CorrectionLearningController
     @State private var showClearConfirmation = false
     @State private var filter = "pending"
+    @State private var spellingDrafts: [String: String] = [:]
+    @State private var busyTerms = Set<String>()
+    @State private var acceptingAll = false
     @AppStorage("controlPanel.selectedSection") private var panelSection = ControlPanelSection.usage.rawValue
 
     var body: some View {
@@ -68,6 +71,9 @@ struct CorrectionLearningSection: View {
                         Label(message, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.red).textSelection(.enabled)
                     }
+                    if learning.automaticRetryPaused {
+                        Text("learning.retryPaused").foregroundStyle(.secondary)
+                    }
                     HStack {
                         if learning.isAnalyzing {
                             ProgressView().controlSize(.small)
@@ -103,17 +109,34 @@ struct CorrectionLearningSection: View {
                         Text("learning.ignored").tag("ignored")
                         Text("learning.disabled").tag("disabled")
                     }.pickerStyle(.segmented).labelsHidden()
+                        .disabled(!spellingDrafts.isEmpty || !busyTerms.isEmpty || acceptingAll)
                     if filter == "pending" {
                         Button("learning.acceptAll") {
-                            Task { await learning.acceptPending() }
-                        }.disabled(learning.terms.allSatisfy { $0.status != "pending" })
+                            guard spellingDrafts.isEmpty, busyTerms.isEmpty, !acceptingAll else { return }
+                            acceptingAll = true
+                            Task {
+                                await learning.acceptPending()
+                                acceptingAll = false
+                            }
+                        }.disabled(!spellingDrafts.isEmpty || !busyTerms.isEmpty || acceptingAll
+                                   || learning.terms.allSatisfy { $0.status != "pending" })
                     }
                 }.padding(12)
+                if !spellingDrafts.isEmpty {
+                    Text("learning.unconfirmedDrafts").font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 8)
+                }
                 if learning.terms.allSatisfy({ $0.status != filter }) {
                     Text("learning.empty").foregroundStyle(.secondary).padding(16)
                 }
                 ForEach(learning.terms.filter { $0.status == filter }) { term in
-                    CorrectionTermRow(term: term, learning: learning)
+                    CorrectionTermRow(term: term, learning: learning,
+                        spelling: Binding(get: { spellingDrafts[term.id] ?? term.term }, set: { value in
+                            spellingDrafts[term.id] = value == term.term ? nil : value
+                        }), busy: Binding(get: { busyTerms.contains(term.id) }, set: { value in
+                            if value { busyTerms.insert(term.id) } else { busyTerms.remove(term.id) }
+                        }))
+                        .disabled(acceptingAll)
                 }
                 if learning.hasMoreTerms {
                     Button("history.loadMore") { Task { await learning.loadMoreTerms() } }
@@ -121,6 +144,11 @@ struct CorrectionLearningSection: View {
                 }
             }
             .task(id: filter) { await learning.setTermFilter(filter) }
+            .onChange(of: learning.terms) { _, terms in
+                let pending = Dictionary(uniqueKeysWithValues: terms.filter { $0.status == "pending" }.map { ($0.id, $0.term) })
+                spellingDrafts = spellingDrafts.filter { pending[$0.key] != nil && pending[$0.key] != $0.value }
+            }
+            .onDisappear { spellingDrafts.removeAll() }
         }
     }
 
@@ -141,7 +169,8 @@ struct CorrectionLearningSection: View {
 private struct CorrectionTermRow: View {
     let term: LearnedTerm
     @ObservedObject var learning: CorrectionLearningController
-    @State private var spelling = ""
+    @Binding var spelling: String
+    @Binding var busy: Bool
     private var categoryKey: String { "learning.category.\(term.category)" }
 
     var body: some View {
@@ -159,15 +188,19 @@ private struct CorrectionTermRow: View {
                     Button("learning.accept") { accept() }
                         .disabled(spelling.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                   || spelling.count > 60 || spelling.contains(where: \.isNewline))
-                    Button("learning.ignore") { Task { await learning.setStatus(term, status: "ignored") } }
+                    if spelling != term.term {
+                        Button("learning.resetDraft") { spelling = term.term }
+                    }
+                    Button("learning.ignore") { perform { await learning.setStatus(term, status: "ignored") } }
                 } else if term.status == "ignored" {
-                    Button("learning.restore") { Task { await learning.setStatus(term, status: "pending") } }
+                    Button("learning.restore") { perform { await learning.setStatus(term, status: "pending") } }
                 } else if term.status == "accepted" {
-                    Button("learning.disable") { Task { await learning.disable(term) } }
+                    Button("learning.disable") { perform { await learning.disable(term) } }
                         .help("learning.disable.help")
                 } else if term.status == "disabled" {
-                    Button("learning.reenable") { Task { await learning.accept(term) } }
+                    Button("learning.reenable") { perform { await learning.accept(term) } }
                 }
+                if busy { ProgressView().controlSize(.small).accessibilityLabel("common.saving") }
             }
             ForEach(term.evidence, id: \.sampleID) { evidence in
                 HStack {
@@ -178,13 +211,22 @@ private struct CorrectionTermRow: View {
                 }
             }
         }
+        .disabled(busy)
         .padding(.horizontal, 14).padding(.bottom, 12)
-        .onAppear { spelling = term.term }
     }
 
     private func accept() {
         let clean = spelling.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task { await learning.accept(term, spelling: clean) }
+        perform { await learning.accept(term, spelling: clean) }
+    }
+
+    private func perform(_ action: @escaping @MainActor () async -> Void) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            await action()
+            busy = false
+        }
     }
 }
 

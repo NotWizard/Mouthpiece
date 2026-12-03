@@ -192,6 +192,107 @@ private final class PrivacyAuthorizationURLProtocol: URLProtocol, @unchecked Sen
 
 @MainActor
 final class RemoteResourceCleanupTests: XCTestCase {
+    func testMalformedAndPartiallyCorruptLedgerCannotBeOverwrittenOrUpload() async throws {
+        let healthy = try await seededLedger()
+        var partial = try XCTUnwrap(JSONSerialization.jsonObject(with: healthy) as? [[String: Any]])
+        partial.append(["provider": "soniox", "ready": true])
+        for bytes in [Data("[broken cleanup ledger".utf8), try JSONSerialization.data(withJSONObject: partial)] {
+            let (_, directory) = try fixture()
+            let file = directory.appendingPathComponent("pending-remote-cleanup.json")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try bytes.write(to: file)
+            let cleanup = RemoteResourceCleanup(directory: directory)
+            let (session, id) = session { _ in (500, "{}") }
+            for provider in ["soniox", "assemblyai"] {
+                do {
+                    _ = try await BatchTranscriptionClient(session: session, cleanup: cleanup)
+                        .transcribe(wavData: Data([0, 1]), configuration: configuration(provider))
+                    XCTFail("A damaged cleanup ledger must block new remote resources")
+                } catch RemoteResourceCleanupError.ledgerUnavailable {}
+                XCTAssertEqual(try Data(contentsOf: file), bytes)
+            }
+            await cleanup.finish(provider: "soniox", paths: ["files/synthetic-preserved"], apiKey: "synthetic-key", session: session)
+            let retry = await cleanup.retry(provider: "soniox", apiKey: "synthetic-key", session: session)
+            await retry?.value
+            XCTAssertTrue(CleanupURLProtocol.requests(id).isEmpty)
+            XCTAssertEqual(try Data(contentsOf: file), bytes, "Finish/retry must not bypass the failed-load protection")
+        }
+    }
+
+    func testUnreadableLedgerIsPreservedAndCanRecoverAfterPermissionsRestore() async throws {
+        let healthy = try await seededLedger()
+        let (_, directory) = try fixture()
+        let file = directory.appendingPathComponent("pending-remote-cleanup.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try healthy.write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+        XCTAssertThrowsError(try Data(contentsOf: file), "The real permission fixture must reject a read")
+        let cleanup = RemoteResourceCleanup(directory: directory)
+        do {
+            _ = try await cleanup.reserve(1)
+            XCTFail("Unreadable is not equivalent to missing")
+        } catch RemoteResourceCleanupError.ledgerUnavailable {}
+        let permissions = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        XCTAssertEqual(permissions, 0o000, "A failed read must not replace the existing file")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        XCTAssertEqual(try Data(contentsOf: file), healthy)
+        let reservation = try await cleanup.reserve(255)
+        await cleanup.release(reservation)
+        let count = await cleanup.pendingCount
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(try ledger(directory).first?["path"] as? String, "files/synthetic-preserved")
+    }
+
+    func testRestoredLedgerCanReserveAgainWithoutLosingRecoveredIDs() async throws {
+        let healthy = try await seededLedger()
+        let (_, directory) = try fixture()
+        let file = directory.appendingPathComponent("pending-remote-cleanup.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("broken".utf8).write(to: file)
+        let cleanup = RemoteResourceCleanup(directory: directory)
+        do { _ = try await cleanup.reserve(1); XCTFail("Expected unreadable-ledger protection") }
+        catch RemoteResourceCleanupError.ledgerUnavailable {}
+        try healthy.write(to: file, options: .atomic)
+        let reservation = try await cleanup.reserve(255)
+        let count = await cleanup.pendingCount
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(try ledger(directory).first?["path"] as? String, "files/synthetic-preserved")
+        do { _ = try await cleanup.reserve(1); XCTFail("Recovered IDs must still consume cleanup capacity") }
+        catch RemoteResourceCleanupError.capacityExceeded {}
+        await cleanup.release(reservation)
+    }
+
+    func testRetryLoadsRestoredLedgerWithoutRestart() async throws {
+        let healthy = try await seededLedger()
+        let (_, directory) = try fixture()
+        let file = directory.appendingPathComponent("pending-remote-cleanup.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let malformed = Data("broken".utf8)
+        try malformed.write(to: file)
+        let cleanup = RemoteResourceCleanup(directory: directory)
+        let (session, id) = session { _ in (404, "{}") }
+        let failedRead = await cleanup.retry(provider: "soniox", apiKey: "synthetic-key", session: session)
+        await failedRead?.value
+        XCTAssertTrue(CleanupURLProtocol.requests(id).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file), malformed)
+        try healthy.write(to: file, options: .atomic)
+        let recovered = await cleanup.retry(provider: "soniox", apiKey: "synthetic-key", session: session)
+        await recovered?.value
+        XCTAssertEqual(CleanupURLProtocol.requests(id).map { $0.url?.path }, ["/v1/files/synthetic-preserved"])
+        XCTAssertTrue(try ledger(directory).isEmpty)
+        let reservation = try await cleanup.reserve(RemoteResourceCleanup.capacity)
+        await cleanup.release(reservation)
+    }
+
+    private func seededLedger() async throws -> Data {
+        let (cleanup, directory) = try fixture()
+        let reservation = try await cleanup.reserve(1)
+        try await cleanup.register(provider: "soniox", path: "files/synthetic-preserved", apiKey: "synthetic-key", reservation: reservation)
+        await cleanup.release(reservation)
+        return try Data(contentsOf: directory.appendingPathComponent("pending-remote-cleanup.json"))
+    }
+
     func testReservationsBoundConcurrentUploadsAndReleaseUnusedSlots() async throws {
         let (cleanup, _) = try fixture()
         let first = try await cleanup.reserve(255)

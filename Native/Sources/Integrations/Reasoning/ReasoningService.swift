@@ -4,6 +4,7 @@ enum ReasoningServiceError: LocalizedError, Equatable {
     case missingAPIKey(String)
     case invalidEndpoint
     case providerResponse(String)
+    case providerStatus(Int)
     case incompleteResponse
     case emptyResponse
 
@@ -12,6 +13,7 @@ enum ReasoningServiceError: LocalizedError, Equatable {
         case .missingAPIKey(let provider): "The \(provider) reasoning API key is missing."
         case .invalidEndpoint: "The reasoning endpoint is invalid."
         case .providerResponse(let message): "The reasoning provider returned an error: \(message)"
+        case .providerStatus(let status): "The reasoning provider returned HTTP \(status)."
         case .incompleteResponse: "The reasoning provider's response was incomplete."
         case .emptyResponse: "The reasoning provider returned no text."
         }
@@ -55,9 +57,10 @@ actor ReasoningService {
         return Self.applyReplacementRules(trimmed, rules: settings.terminologyProfile.replacementRules)
     }
 
-    func extractCorrectionTerms(samples: [CorrectionSample], excludedTerms: [String], settings: AppSettings) async throws -> [LearnedTerm] {
+    func extractCorrectionTerms(samples: [CorrectionSample], excludedTerms: [String], settings: AppSettings,
+                                isAuthorized: @escaping @Sendable () -> Bool = { true }) async throws -> [LearnedTerm] {
         let prompt = try CorrectionBatch.prompt(samples: samples, excludedTerms: excludedTerms)
-        let operation = Task { try await self.request(prompt: prompt, settings: settings) }
+        let operation = Task { try await self.request(prompt: prompt, settings: settings, isAuthorized: isAuthorized) }
         let response = try await DictationCoordinator.reasoningWithTimeout(operation, timeout: .seconds(60))
         try Task.checkCancellation()
         return try CorrectionBatch.parse(response, samples: samples, excludedTerms: excludedTerms)
@@ -348,14 +351,7 @@ actor ReasoningService {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw ReasoningServiceError.emptyResponse }
         guard (200..<300).contains(http.statusCode) else {
-            var raw = Data()
-            for try await byte in bytes {
-                if raw.count >= 16_384 { break }
-                raw.append(byte)
-            }
-            throw ReasoningServiceError.providerResponse(
-                Self.providerErrorMessage(raw, statusCode: http.statusCode)
-            )
+            throw ReasoningServiceError.providerStatus(http.statusCode)
         }
         var content = ""
         var sawNormalFinish = false
@@ -508,7 +504,7 @@ actor ReasoningService {
         let (data, response) = try await ProviderHTTP.data(for: request, session: session, isAuthorized: isAuthorized, onSubmit: onSubmit)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw ReasoningServiceError.providerResponse(Self.providerErrorMessage(data, statusCode: status))
+            throw ReasoningServiceError.providerStatus(status)
         }
         return data
     }

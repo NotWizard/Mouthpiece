@@ -21,8 +21,8 @@ enum AppLocalization {
         func detail(_ key: String, _ value: String) -> String {
             format(key, language: language, String(LogRedactor.redact(value).prefix(300)))
         }
+        if let key = dataOperationErrorKey(error) { return message(key) }
         switch error {
-        case is RemoteResourceCleanupError: return message("error.remoteCleanupBacklog")
         case let error as RecoveryError: return message(error.localizationKey)
         case is SessionPrivacyError: return message("error.privacyContextChanged")
         case is SettingsValidationError: return message("error.invalidEndpoint")
@@ -69,6 +69,7 @@ enum AppLocalization {
             case .missingAPIKey(let provider): return detail("error.missingAPIKey", provider)
             case .invalidEndpoint: return message("error.invalidEndpoint")
             case .providerResponse(let value): return detail("error.provider", value)
+            case .providerStatus(let status): return format("error.providerStatus", language: language, status)
             case .incompleteResponse, .emptyResponse: return message("error.incompleteResponse")
             }
         case let error as LocalModelRuntimeError:
@@ -97,6 +98,23 @@ enum AppLocalization {
             }
         case is CancellationError: return message("error.cancelled")
         default: return detail("error.generic", error.localizedDescription)
+        }
+    }
+
+    private static func dataOperationErrorKey(_ error: Error) -> String? {
+        switch error {
+        case let error as RemoteResourceCleanupError:
+            switch error {
+            case .capacityExceeded: "error.remoteCleanupBacklog"
+            case .ledgerUnavailable: "error.remoteCleanupLedgerUnavailable"
+            }
+        case let error as DictionaryMutationError:
+            switch error {
+            case .invalidWord: "personalization.error.invalidWord"
+            case .duplicateWord: "personalization.error.duplicateWord"
+            case .staleWord: "personalization.error.staleWord"
+            }
+        default: nil
         }
     }
 

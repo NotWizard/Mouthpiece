@@ -29,12 +29,47 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
 
       - name: Install pinned build Python
         run: |
           BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "arm64")
           dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
           echo "QWEN_BUILD_PYTHON=$BUILD_PYTHON_BIN" >> "$GITHUB_ENV"
+
+      - name: Detect Qwen packaging changes
+        if: matrix.runner == 'macos-26' && !startsWith(github.ref, 'refs/tags/')
+        id: qwen_changes
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          base = event.get('pull_request', {}).get('base', {}).get('sha') or event.get('before', '')
+          paths = ['.github/workflows/ci.yml', '.github/workflows/release.yml', 'Native/RuntimeHelpers',
+                   'scripts/download-native-binaries.sh', 'scripts/build-native-release.sh',
+                   'scripts/install-build-python.sh', 'scripts/build-qwen-runtime.sh',
+                   'scripts/verify-qwen-http.py', 'scripts/verify-runtime-dependencies.py']
+          required = True
+          if re.fullmatch(r'[0-9a-fA-F]{40}', base) and base != '0' * 40:
+              exists = subprocess.run(['git', 'cat-file', '-e', base + '^{commit}'], capture_output=True).returncode == 0
+              if not exists:
+                  exists = subprocess.run(['git', 'fetch', '--no-tags', '--depth=1', 'origin', base], capture_output=True).returncode == 0
+              if exists:
+                  diff = subprocess.run(['git', 'diff', '--name-only', base, 'HEAD', '--', *paths], capture_output=True, text=True)
+                  if diff.returncode == 0:
+                      required = bool(diff.stdout.strip())
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('required=' + str(required).lower() + '\n')
+          print('Qwen packaging verification required:', required)
+          PY
+
+      - name: Verify changed Qwen packaging before a release tag
+        if: steps.qwen_changes.outputs.required == 'true'
+        run: |
+          scripts/build-qwen-runtime.sh "$RUNNER_TEMP/qwen-candidate"
+          python3 -I scripts/verify-runtime-dependencies.py "$RUNNER_TEMP/qwen-candidate" arm64
 
       - name: Select Xcode 26.3 on macOS 15
         if: matrix.runner == 'macos-15'
@@ -99,7 +134,7 @@ jobs:
           set -euo pipefail
           BUNDLE=.build/test-results/Mouthpiece.xcresult
           SUMMARY=.build/test-results/summary.json
-          FLOOR=390
+          FLOOR=423
           xcrun xcresulttool get test-results summary --path "$BUNDLE" > "$SUMMARY"
           python3 scripts/verify-test-results.py "$SUMMARY" "$FLOOR"
 

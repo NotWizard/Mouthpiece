@@ -18,6 +18,7 @@ final class CorrectionLearningController: ObservableObject {
     @Published private(set) var lastAnalysis: Date?
     @Published private(set) var summary = CorrectionLearningSummary()
     @Published private(set) var nextEligibleAt: Date?
+    @Published private(set) var automaticRetryPaused = false
     @Published private(set) var hasMoreTerms = false
     var onDictionaryChanged: (@MainActor ([String]) -> Void)?
     @Published var manualRecord: TranscriptionRecord?
@@ -33,11 +34,11 @@ final class CorrectionLearningController: ObservableObject {
             let previousExclusions = CorrectionSample.normalizedExcludedApplications(oldValue.correctionExcludedApplications)
             let addedExclusions = !Set(exclusions).subtracting(previousExclusions).isEmpty
             if exclusions != previousExclusions { refreshRevision += 1 }
-            if (oldValue.correctionLearningEnabled && !settings.correctionLearningEnabled)
-                || (oldValue.historyEnabled && !settings.historyEnabled) || addedExclusions {
+            let privacyChanged = (oldValue.correctionLearningEnabled && !settings.correctionLearningEnabled)
+                || (oldValue.historyEnabled && !settings.historyEnabled) || addedExclusions
+            if privacyChanged {
                 generation += 1
                 trackingTask?.cancel()
-                analysisTask?.cancel()
                 captureStatus = addedExclusions ? "learning.capture.privacyChanged" : "learning.capture.idle"
                 if addedExclusions { lastRecord = nil; lastTarget = nil }
                 let previous = trackingTask
@@ -48,12 +49,19 @@ final class CorrectionLearningController: ObservableObject {
             } else if exclusions != previousExclusions {
                 Task { [weak self] in await self?.refresh() }
             }
+            if oldValue.useReasoningModel != settings.useReasoningModel
+                || LearningRetryPolicy.configurationKey(oldValue) != LearningRetryPolicy.configurationKey(settings) {
+                analysisConfigurationChanged()
+            } else if privacyChanged {
+                cancelAnalysis(restoringUnsubmitted: true)
+            }
         }
     }
 
-    typealias Extract = @Sendable ([CorrectionSample], [String], AppSettings) async throws -> [LearnedTerm]
+    typealias Extract = @Sendable ([CorrectionSample], [String], AppSettings, LearningAnalysisPermit) async throws -> [LearnedTerm]
     typealias SnapshotReader = @Sendable (TextInsertionTarget, Bool) async -> CorrectionTextSnapshot?
     private let snapshotReader: SnapshotReader
+    private let now: @Sendable () -> Date
     private var history: HistoryRepository?
     private var extract: Extract?
     private var timerTask: Task<Void, Never>?
@@ -61,8 +69,19 @@ final class CorrectionLearningController: ObservableObject {
     private var trackingRecordID: Int64?
     private var captureFinalizationTask: Task<Void, Error>?
     private var analysisTask: Task<Void, Never>?
+    private var analysisTaskID: UUID?
+    private var analysisRevision = 0
+    private var analysisPermit: LearningAnalysisPermit?
+    private var retryState: LearningRetryState?
+    private var retryResetTask: Task<Void, Never>?
+    private var retryResetPermit: LearningAnalysisPermit?
+    private struct ReservedAttempt {
+        let previous: LearningRetryState?
+        let epoch: UUID
+        let permit: LearningAnalysisPermit
+    }
+    private var reservedAttempt: ReservedAttempt?
     private var generation = 0
-    private var lastAttempt: Date?
     private var lastRecord: TranscriptionRecord?
     private var lastTarget: TextInsertionTarget?
     private var isStopped = false
@@ -71,14 +90,15 @@ final class CorrectionLearningController: ObservableObject {
     private var refreshRevision = 0
 
     #if DEBUG
-    func waitForAnalysis() async { await analysisTask?.value }
+    func waitForAnalysis() async { await analysisTask?.value; await retryResetTask?.value }
     func waitForTracking() async { await trackingTask?.value }
     #endif
 
-    init(snapshotReader: @escaping SnapshotReader = { target, selectedOnly in
+    init(now: @escaping @Sendable () -> Date = { Date() }, snapshotReader: @escaping SnapshotReader = { target, selectedOnly in
         await TextInsertionService.correctionSnapshot(for: target, selectedOnly: selectedOnly)
     }) {
         self.snapshotReader = snapshotReader
+        self.now = now
     }
 
     private func refreshErrorMessage() {
@@ -99,9 +119,23 @@ final class CorrectionLearningController: ObservableObject {
             failure = .error(error)
             throw error
         }
+        do { setRetryState(try await history.learningRetryState()) }
+        catch {
+            automaticRetryPaused = true
+            failure = .error(error)
+        }
         await refresh()
         startTimer()
     }
+
+    #if DEBUG
+    func configure(history: HistoryRepository,
+                   extract: @escaping @Sendable ([CorrectionSample], [String], AppSettings) async throws -> [LearnedTerm]) async throws {
+        try await configure(history: history) { samples, excluded, settings, _ in
+            try await extract(samples, excluded, settings)
+        }
+    }
+    #endif
 
     private func startTimer() {
         timerTask?.cancel()
@@ -129,8 +163,8 @@ final class CorrectionLearningController: ObservableObject {
             terms = Array(page.prefix(pageSize))
             hasMoreTerms = page.count > pageSize
             summary = currentSummary
-            nextEligibleAt = lastAttempt.map { $0.addingTimeInterval(300) }
-            if nextEligibleAt == nil, settings.correctionLearningSchedule == "daily" {
+            nextEligibleAt = retryState?.nextEligibleAt
+            if nextEligibleAt == nil, !automaticRetryPaused, settings.correctionLearningSchedule == "daily" {
                 nextEligibleAt = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now))
             }
         } catch is CancellationError {
@@ -351,31 +385,100 @@ final class CorrectionLearningController: ObservableObject {
         }
     }
 
+    private func setRetryState(_ state: LearningRetryState?) {
+        retryState = state
+        automaticRetryPaused = state?.isPaused ?? false
+        nextEligibleAt = state?.nextEligibleAt
+    }
+
+    private func cancelAnalysis(restoringUnsubmitted: Bool) {
+        analysisRevision += 1
+        analysisPermit?.invalidate()
+        analysisTask?.cancel()
+        retryResetPermit?.invalidate()
+        retryResetTask?.cancel()
+        if restoringUnsubmitted, let reservedAttempt, !reservedAttempt.permit.didSubmit {
+            scheduleRetryWrite(reservedAttempt.previous, expectedEpoch: reservedAttempt.epoch)
+        }
+        reservedAttempt = nil
+    }
+
+    /// Called for relevant model settings or the active provider's credential change.
+    func analysisConfigurationChanged() {
+        cancelAnalysis(restoringUnsubmitted: false)
+        failure = nil
+        scheduleRetryWrite(nil)
+    }
+
+    private func scheduleRetryWrite(_ state: LearningRetryState?, expectedEpoch: UUID? = nil) {
+        guard let history else { setRetryState(state); return }
+        retryResetPermit?.invalidate()
+        retryResetTask?.cancel()
+        let permit = LearningAnalysisPermit(), revision = analysisRevision
+        retryResetPermit = permit
+        retryResetTask = Task { [weak self] in
+            guard let self else { return }
+            defer { permit.invalidate() }
+            do {
+                let epoch = if let expectedEpoch { expectedEpoch } else { await history.correctionEpoch() }
+                guard revision == self.analysisRevision, permit.isValid else { return }
+                try await history.saveLearningRetryState(state, expectedEpoch: epoch, canSave: { permit.isValid })
+                guard revision == self.analysisRevision, permit.isValid else { return }
+                self.setRetryState(state)
+            } catch is CancellationError {
+                // A newer reset or privacy clear owns the metadata now.
+            } catch {
+                guard revision == self.analysisRevision, permit.isValid else { return }
+                self.automaticRetryPaused = true
+                self.failure = .error(error)
+            }
+        }
+    }
+
+    private func analysisIsCurrent(_ revision: Int, permit: LearningAnalysisPermit) -> Bool {
+        revision == analysisRevision && permit.isValid && !Task.isCancelled && !isStopped
+            && settings.historyEnabled && settings.correctionLearningEnabled && settings.useReasoningModel
+    }
+
     func analyze(manual: Bool = false) {
         guard !isStopped, settings.historyEnabled, settings.correctionLearningEnabled, settings.useReasoningModel,
               !isDictating, !isAnalyzing, let history, let extract else { return }
-        if !manual, let lastAttempt, Date().timeIntervalSince(lastAttempt) < 300 { return }
         isAnalyzing = true
         failure = nil
-        let epoch = generation
+        let revision = analysisRevision, id = UUID(), permit = LearningAnalysisPermit()
+        analysisTaskID = id
+        analysisPermit = permit
         let configuration = settings
+        let reset = retryResetTask
         analysisTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.isAnalyzing = false }
+            defer {
+                permit.invalidate()
+                if self.analysisTaskID == id {
+                    self.isAnalyzing = false
+                    self.analysisPermit = nil
+                    self.reservedAttempt = nil
+                }
+            }
+            await reset?.value
+            guard self.analysisIsCurrent(revision, permit: permit) else { return }
+            let storageEpoch = await history.correctionEpoch()
+            var attempt: LearningRetryState?
             do {
                 let cohort = try await history.correctionBatch(settings: configuration, manual: manual)
+                guard self.analysisIsCurrent(revision, permit: permit) else { return }
                 guard !cohort.isEmpty else {
                     if manual { self.failure = .error(CorrectionLearningError.insufficientContext) }
                     return
                 }
                 let known = try await history.excludedLearningTerms()
                 try Task.checkCancellation()
-                guard epoch == self.generation, self.settings.correctionLearningEnabled else { return }
+                guard self.analysisIsCurrent(revision, permit: permit) else { return }
                 let excluded = configuration.terminologyProfile.preferredTerms + known
                 let plan = CorrectionBatch.prepare(cohort, excludedTerms: excluded)
                 for oversized in plan.oversized {
                     try Task.checkCancellation()
-                    guard epoch == self.generation else { return }
+                    guard self.analysisIsCurrent(revision, permit: permit) else { return }
                     try await history.blockOversizeCorrection(oversized)
                 }
                 if !plan.oversized.isEmpty {
@@ -388,20 +491,62 @@ final class CorrectionLearningController: ObservableObject {
                 guard !batch.isEmpty else { await self.refresh(); return }
                 let result: [LearnedTerm]
                 if batch.contains(where: \.hasCorrection) {
-                    self.lastAttempt = Date()
-                    result = try await extract(batch, excluded, configuration)
+                    let saved: LearningRetryState?
+                    do { saved = try await history.learningRetryState() }
+                    catch {
+                        guard manual else { throw error }
+                        // Explicit retry may reset unreadable budget metadata, never the samples.
+                        try await history.saveLearningRetryState(nil, expectedEpoch: storageEpoch, canSave: { permit.isValid })
+                        saved = nil
+                    }
+                    guard self.analysisIsCurrent(revision, permit: permit) else { return }
+                    let key = LearningRetryPolicy.configurationKey(configuration)
+                    let previous = saved?.matches(batch, configuration: key) == true ? saved : nil
+                    self.setRetryState(previous)
+                    if !manual, let previous,
+                       previous.isPaused || (previous.nextEligibleAt.map { $0 > self.now() } ?? false) { return }
+                    let state = LearningRetryState.nextAttempt(batch: batch, configuration: key,
+                                                               previous: manual ? nil : previous, now: self.now())
+                    // Reserve before any external request so a crash cannot reset its cost budget.
+                    self.reservedAttempt = ReservedAttempt(previous: previous, epoch: storageEpoch, permit: permit)
+                    try await history.saveLearningRetryState(state, expectedEpoch: storageEpoch, canSave: { permit.isValid })
+                    guard self.analysisIsCurrent(revision, permit: permit) else { return }
+                    attempt = state
+                    self.setRetryState(state)
+                    result = try await extract(batch, excluded, configuration, permit)
                 } else { result = [] }
                 try Task.checkCancellation()
-                guard epoch == self.generation, self.settings.correctionLearningEnabled else { return }
+                guard self.analysisIsCurrent(revision, permit: permit) else { return }
                 if try await history.finishCorrectionBatch(batch, terms: result) {
-                    self.lastAnalysis = Date()
-                    self.lastAttempt = nil
+                    guard self.analysisIsCurrent(revision, permit: permit) else { return }
+                    self.lastAnalysis = self.now()
+                    self.setRetryState(nil)
                 }
                 await self.refresh()
             } catch is CancellationError {
                 // Keep the batch pending for the next enabled run.
+                if self.analysisIsCurrent(revision, permit: permit), let reservation = self.reservedAttempt, !permit.didSubmit {
+                    self.reservedAttempt = nil
+                    self.scheduleRetryWrite(reservation.previous, expectedEpoch: reservation.epoch)
+                    await self.retryResetTask?.value
+                }
             } catch {
-                self.lastAttempt = Date()
+                guard self.analysisIsCurrent(revision, permit: permit) else { return }
+                if var state = attempt {
+                    state.recordFailure(error, now: self.now())
+                    do {
+                        try await history.saveLearningRetryState(state, expectedEpoch: storageEpoch, canSave: { permit.isValid })
+                        guard self.analysisIsCurrent(revision, permit: permit) else { return }
+                        self.setRetryState(state)
+                    } catch is CancellationError { return }
+                    catch {
+                        guard self.analysisIsCurrent(revision, permit: permit) else { return }
+                        self.failure = .error(error)
+                        return
+                    }
+                } else {
+                    self.automaticRetryPaused = true
+                }
                 self.failure = .error(error)
                 await self.refresh()
             }
@@ -468,7 +613,7 @@ final class CorrectionLearningController: ObservableObject {
         generation += 1
         trackingTask?.cancel()
         captureFinalizationTask?.cancel()
-        analysisTask?.cancel()
+        cancelAnalysis(restoringUnsubmitted: false)
         lastRecord = nil
         lastTarget = nil
         manualRecord = nil
@@ -478,7 +623,7 @@ final class CorrectionLearningController: ObservableObject {
         do {
             try await history?.clearCorrectionLearning()
             lastAnalysis = nil
-            lastAttempt = nil
+            setRetryState(nil)
             await refresh()
             isStopped = false
             startTimer()
@@ -489,8 +634,12 @@ final class CorrectionLearningController: ObservableObject {
     func shutdown() async {
         isStopped = true
         timerTask?.cancel()
+        analysisPermit?.invalidate()
         analysisTask?.cancel()
+        await retryResetTask?.value
+        cancelAnalysis(restoringUnsubmitted: true)
         trackingTask?.cancel()
         await trackingTask?.value
+        await retryResetTask?.value
     }
 }

@@ -525,3 +525,11 @@
 "vocabulary.sync.failed" = "Remote vocabulary synchronization did not finish. Your local dictionary is retained.";
 "vocabulary.sync.retry" = "Retry remote vocabulary synchronization";
 "error.remoteCleanupBacklog" = "Pending remote deletions have reached their limit. No new remote resource was created. Check this service's network connection and API key, then retry, or use local transcription.";
+"error.remoteCleanupLedgerUnavailable" = "Remote deletion records could not be read. The original file is retained, and creating new remote resources is paused. Use local transcription until the records can be restored, then retry.";
+"personalization.error.invalidWord" = "Enter a word or phrase before saving.";
+"personalization.error.duplicateWord" = "This word is already in your dictionary. Your draft is retained; choose a different spelling.";
+"personalization.error.staleWord" = "This word has changed or was removed. Your draft is retained; check the current dictionary before retrying.";
+"error.providerStatus" = "The intelligent processing service returned HTTP %d. Check its configuration and account status, then retry.";
+"learning.retryPaused" = "Automatic retries are paused. Pending records are retained. Correct the model settings or retry manually to continue.";
+"learning.unconfirmedDrafts" = "Accept or reset the edited spellings before accepting all words or switching categories.";
+"learning.resetDraft" = "Reset spelling";

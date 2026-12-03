@@ -4,65 +4,57 @@ import SwiftUI
 struct VocabularyRulesView: View {
     @EnvironmentObject private var environment: AppEnvironment
 
-    @State private var newEntry = ""
-
     var body: some View {
         SettingsPage(title: "personalization.title", subtitle: "personalization.subtitle") {
             CorrectionLearningSection(learning: environment.learning)
             LearningMetricsSection(learning: environment.learning)
-            SettingsSection(title: "personalization.dictionary") {
-                TermInputRow(
-                    placeholder: "personalization.newTerm",
-                    value: $newEntry,
-                    actionLabel: "personalization.addTerm",
-                    onAdd: addEntry
-                )
-                if let status = environment.vocabularySyncStatus {
-                    VocabularySyncStatusRow(status: status, language: environment.settings.uiLanguage,
-                                            retry: environment.retryVocabularySynchronization)
-                }
-                if environment.dictionaryWords.isEmpty {
-                    EmptySettingsRow(text: "personalization.preferredEmpty", icon: "text.book.closed")
-                } else {
-                    ForEach(Array(environment.dictionaryWords.enumerated()), id: \.element) { index, entry in
-                        EditableTermRow(
-                            icon: "textformat",
-                            term: entry,
-                            showsDivider: index < environment.dictionaryWords.count - 1,
-                            onSave: { saveEntry(entry, as: $0) },
-                            onDelete: { deleteEntry(entry) }
-                        )
-                    }
+            DictionaryEntriesSection()
+        }
+    }
+}
+
+struct DictionaryEntriesSection: View {
+    @EnvironmentObject private var environment: AppEnvironment
+    @State private var newEntry = ""
+    @State private var adding = false
+
+    var body: some View {
+        SettingsSection(title: "personalization.dictionary") {
+            TermInputRow(
+                placeholder: "personalization.newTerm",
+                value: $newEntry,
+                actionLabel: "personalization.addTerm",
+                isBusy: adding,
+                onAdd: addEntry
+            )
+            if let status = environment.vocabularySyncStatus {
+                VocabularySyncStatusRow(status: status, language: environment.settings.uiLanguage,
+                                        retry: environment.retryVocabularySynchronization)
+            }
+            if environment.dictionaryWords.isEmpty {
+                EmptySettingsRow(text: "personalization.preferredEmpty", icon: "text.book.closed")
+            } else {
+                ForEach(Array(environment.dictionaryWords.enumerated()), id: \.element) { index, entry in
+                    EditableTermRow(
+                        icon: "textformat",
+                        term: entry,
+                        showsDivider: index < environment.dictionaryWords.count - 1,
+                        onSave: { await environment.renameDictionaryWord(entry, to: $0) },
+                        onDelete: { await environment.removeDictionaryWord(entry) }
+                    )
                 }
             }
         }
     }
 
     private func addEntry() {
+        guard !adding else { return }
         let clean = newEntry.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isUnique(clean, in: environment.dictionaryWords) else {
-            NSSound.beep()
-            return
-        }
-        environment.saveDictionary(environment.dictionaryWords + [clean])
-        newEntry = ""
-    }
-
-    private func saveEntry(_ old: String, as new: String) -> Bool {
-        let clean = new.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isUnique(clean, in: environment.dictionaryWords, excluding: old) else { return false }
-        environment.saveDictionary(environment.dictionaryWords.map { $0 == old ? clean : $0 })
-        return true
-    }
-
-    private func deleteEntry(_ entry: String) {
-        environment.saveDictionary(environment.dictionaryWords.filter { $0 != entry })
-    }
-
-    private func isUnique(_ value: String, in values: [String], excluding: String? = nil) -> Bool {
-        guard !value.isEmpty else { return false }
-        return !values.contains {
-            $0 != excluding && $0.caseInsensitiveCompare(value) == .orderedSame
+        guard !clean.isEmpty else { return }
+        adding = true
+        Task {
+            if await environment.addDictionaryWord(clean) { newEntry = "" }
+            adding = false
         }
     }
 }
@@ -119,18 +111,21 @@ private struct TermInputRow: View {
     let placeholder: LocalizedStringKey
     @Binding var value: String
     let actionLabel: LocalizedStringKey
+    let isBusy: Bool
     let onAdd: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
             TextField(placeholder, text: $value)
                 .onSubmit(onAdd)
+                .disabled(isBusy)
+            if isBusy { ProgressView().controlSize(.small).accessibilityLabel("common.saving") }
             Button(action: onAdd) {
                 Image(systemName: "plus")
             }
             .help(actionLabel)
             .accessibilityLabel(actionLabel)
-            .disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(isBusy || value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(12)
         .overlay(alignment: .bottom) {
@@ -162,18 +157,19 @@ private struct EditableTermRow: View {
     let icon: String
     let term: String
     let showsDivider: Bool
-    let onSave: (String) -> Bool
-    let onDelete: () -> Void
+    let onSave: (String) async -> Bool
+    let onDelete: () async -> Bool
 
     @State private var draft: String
     @State private var isEditing = false
+    @State private var busy = false
 
     init(
         icon: String,
         term: String,
         showsDivider: Bool,
-        onSave: @escaping (String) -> Bool,
-        onDelete: @escaping () -> Void
+        onSave: @escaping (String) async -> Bool,
+        onDelete: @escaping () async -> Bool
     ) {
         self.icon = icon
         self.term = term
@@ -195,6 +191,7 @@ private struct EditableTermRow: View {
                 Text(verbatim: term)
                     .textSelection(.enabled)
             }
+            if busy { ProgressView().controlSize(.small).accessibilityLabel("common.saving") }
             Spacer()
             Button {
                 if isEditing { commit() } else { isEditing = true }
@@ -209,7 +206,7 @@ private struct EditableTermRow: View {
             .buttonStyle(.plain)
             .help(isEditing ? "common.done" : "common.edit")
             .accessibilityLabel(isEditing ? "common.done" : "common.edit")
-            Button(action: onDelete) {
+            Button(action: delete) {
                 Image(systemName: "trash")
                     .frame(
                         minWidth: SettingsControlMetrics.minIconHitTarget,
@@ -221,6 +218,7 @@ private struct EditableTermRow: View {
             .help("common.delete")
             .accessibilityLabel("common.delete")
         }
+        .disabled(busy)
         .padding(.horizontal, 13)
         .frame(minHeight: 44)
         .overlay(alignment: .bottom) {
@@ -230,10 +228,20 @@ private struct EditableTermRow: View {
     }
 
     private func commit() {
-        if onSave(draft) {
-            isEditing = false
-        } else {
-            NSSound.beep()
+        guard !busy else { return }
+        busy = true
+        Task {
+            if await onSave(draft) { isEditing = false }
+            busy = false
+        }
+    }
+
+    private func delete() {
+        guard !busy else { return }
+        busy = true
+        Task {
+            _ = await onDelete()
+            busy = false
         }
     }
 }

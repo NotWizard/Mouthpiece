@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 手动词库增、改、删在事务内使用最新词库，避免连续输入或同期批准被旧列表覆盖；界面等待实际保存成功，失败保留草稿，有未确认拼写时阻止批量收录。
+- 学习分析具有独立提交许可；关闭智能处理会撤销在途分析而保留本地采集。每批自动尝试最多三次，按错误类型暂停或退避，预算跨重启保存；人工重试或相关配置修正可恢复。
+- 无法读取的远端待删账本保留原件并阻止新建资源，修复后可继续删除；历史删除成功后立即撤销旧学习代次，即使后续重试状态清理失败也不会恢复旧许可。
+- Qwen 构建清除仅本进程继承的 Python 配置并逐次使用隔离模式，覆盖 PyInstaller 子进程；真实上游 HTTP 边界检查不加载模型。相关运行时文件修改会在源 CI 中提前冻结及验证依赖，测试门槛提高至423项，live AX仍独立执行。
+- Apply dictionary add, rename and remove intents to the latest transactional state. Preserve failed drafts and prevent bulk acceptance from ignoring edited spellings.
+- Give batch analysis an independent live submission permit. Disabling text processing cancels analysis while retaining local collection; persist a three-attempt automatic retry budget with classified failures and explicit recovery.
+- Preserve unreadable remote-deletion ledgers and stop creating resources until recovery. Revoke the old learning epoch immediately after history deletion, even if later retry-metadata cleanup fails.
+- Isolate every Qwen build interpreter and its inherited Python environment, including PyInstaller children. Verify real upstream HTTP boundaries without loading a model, check changed runtime packaging before tagging, and raise the shared XCTest floor to 423 while keeping live AX separate.
 - 架构、证书用途和 entitlement 检查先完整取得命令输出再匹配，消除 pipefail 与 grep 提前退出的竞态；原有失败门禁保持不变，未生成或更换证书。
 - Capture complete command output before checking architecture, certificate usage and entitlements, removing early-grep pipefail races while retaining failure gates. No certificate is generated or replaced.
 - 按固定 Qwen 模型 revision 的文件清单校正 0.6B/1.7B 的显示大小及空间预检基数为约 1.9/4.7 GB，避免沿用低估的 1.2/3.4 GB；保留原有两倍空间预留规则。
@@ -69,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- 补齐当前45项审计的方案总览与竞品一手依据，记录词库异步操作、批量拼写草稿、学习许可、远端清理账本、打包环境及重试预算的残余规格和独立验收要求；同步重新打开相关执行项，未将方案视为已修复。
+- Refresh the 45-item audit with current design decisions and primary competitor sources. Specify residual dictionary operations, bulk spelling drafts, learning authorization, cleanup-ledger recovery, build isolation and retry budgets, and reopen their acceptance items without claiming implementation.
 - 补充 F04 失败录音恢复与 F26 纠错效果观测的待实施规格；基线证据链接固定到原提交，记录三平台各 307 项完整 CI 通过及仍未完成的实机/发布边界。
 - Specify the remaining recovery and learning-effect measurement work, pin baseline evidence links to their original commit, and record the successful 307-test platform matrix with outstanding device and release verification.
 

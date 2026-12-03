@@ -122,7 +122,7 @@ final class AppEnvironment: ObservableObject {
     private var localModelStatusRequest = 0
     private var dictionarySaveRevision = 0
     private var privacyRevision = 0
-    private var dictionarySaveTask: Task<Void, Never>?
+    private var dictionarySaveTask: Task<Bool, Never>?
     private var dictionaryCacheRevision = 0
     private var initializationTask: Task<Void, Never>?
     // P2-14: guards `startInitialization()` so a second Retry click (or a
@@ -136,7 +136,8 @@ final class AppEnvironment: ObservableObject {
     private var historyLoadRevision = 0
 
     init(bootstrap: Bool = true, autoMarkReady: Bool = true, settingsRepository: SettingsRepository? = nil,
-         credentialStore: (any CredentialStore)? = nil, vocabularyService: BailianVocabularyService? = nil) {
+         credentialStore: (any CredentialStore)? = nil, vocabularyService: BailianVocabularyService? = nil,
+         historyRepository: HistoryRepository? = nil) {
         self.settingsRepository = settingsRepository ?? SettingsRepository()
         keychain = credentialStore ?? KeychainStore()
         self.vocabularyService = vocabularyService ?? .shared
@@ -146,6 +147,7 @@ final class AppEnvironment: ObservableObject {
             self.updateVersion = self.updates.availableVersion
         }
         if Self.isTestHost && !bootstrap {
+            history = historyRepository
             settings = self.settingsRepository.load()
             learning.settings = settings
             dictionaryWords = settings.terminologyProfile.preferredTerms
@@ -325,35 +327,46 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    func saveDictionary(_ words: [String]) {
-        var next = settings
-        next.terminologyProfile.preferredTerms = words
-        next.normalize()
-        let normalizedWords = next.terminologyProfile.preferredTerms
+    func addDictionaryWord(_ word: String) async -> Bool {
+        await mutateDictionary { try await $0.addDictionaryWord(word) }
+    }
+
+    func renameDictionaryWord(_ old: String, to new: String) async -> Bool {
+        await mutateDictionary { try await $0.renameDictionaryWord(old, to: new) }
+    }
+
+    func removeDictionaryWord(_ word: String) async -> Bool {
+        await mutateDictionary { try await $0.removeDictionaryWord(word) }
+    }
+
+    private func mutateDictionary(_ update: @escaping @Sendable (HistoryRepository) async throws -> Void) async -> Bool {
+        guard !isShuttingDown else { return false }
         dictionarySaveRevision += 1
         let revision = dictionarySaveRevision
         let previousSave = dictionarySaveTask
-        dictionarySaveTask = Task { [weak self] in
-            await previousSave?.value
-            guard let self else { return }
+        let task = Task { [weak self] in
+            _ = await previousSave?.value
+            guard let self else { return false }
             defer {
                 if revision == self.dictionarySaveRevision {
                     self.dictionarySaveTask = nil
                 }
             }
             guard let history = self.history else {
-                if Self.isTestHost { self.applyDictionaryCache(normalizedWords) }
-                return
+                self.report(HistoryRepositoryError.closed)
+                return false
             }
             do {
-                try await history.replaceDictionary(normalizedWords)
-                guard revision == self.dictionarySaveRevision else { return }
+                try await update(history)
                 await self.refreshDictionaryCache()
+                return true
             } catch {
-                guard revision == self.dictionarySaveRevision else { return }
                 self.report(error)
+                return false
             }
         }
+        dictionarySaveTask = task
+        return await task.value
     }
 
     private func applyDictionaryCache(_ words: [String]) {
@@ -443,6 +456,16 @@ final class AppEnvironment: ObservableObject {
             try await keychain.write(clean, for: account)
         }
         if account == .bailian { synchronizeVocabularyIfNeeded() }
+        let reasoningAccount: CredentialAccount = switch settings.reasoningProvider {
+        case "bailian": .bailian
+        case "deepseek": .deepSeek
+        case "groq": .groq
+        case "custom": .customReasoning
+        case "anthropic": .anthropic
+        case "gemini": .gemini
+        default: .openAI
+        }
+        if account == reasoningAccount { learning.analysisConfigurationChanged() }
     }
 
     func requestMicrophonePermission() {
@@ -525,7 +548,8 @@ final class AppEnvironment: ObservableObject {
         initializationTask = nil
         await localModelOperationTask?.value
         localModelOperationTask = nil
-        await dictionarySaveTask?.value
+        _ = await dictionarySaveTask?.value
+        settingsRepository.flush()
         await coordinator?.shutdown()
         await logger?.write(.info, "Application shutdown completed")
     }
@@ -785,8 +809,9 @@ final class AppEnvironment: ObservableObject {
             await history.configureRetention(days: settings.historyRetentionDays, maximumRecords: settings.historyMaximumRecords)
             let learningReasoning = ReasoningService(keychain: keychain)
             do {
-                try await learning.configure(history: history) { samples, excluded, settings in
-                    try await learningReasoning.extractCorrectionTerms(samples: samples, excludedTerms: excluded, settings: settings)
+                try await learning.configure(history: history) { samples, excluded, settings, permit in
+                    try await learningReasoning.extractCorrectionTerms(samples: samples, excludedTerms: excluded, settings: settings,
+                                                                       isAuthorized: { permit.authorizeSubmission() })
                 }
             } catch { report(error) }
             let logger = DebugLogStore(enabled: settings.debugLoggingEnabled)

@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+# PyInstaller starts Python children without inheriting the parent's -I flag.
+for BUILD_PYTHON_ENV in "${!PYTHON@}"; do unset "$BUILD_PYTHON_ENV"; done
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUTPUT=${1:-"$ROOT/Native/Binaries/qwen"}
 PYTHON=${QWEN_BUILD_PYTHON:-python3.12}
@@ -8,13 +10,14 @@ trap 'rm -rf "$WORK"' EXIT
 "$PYTHON" -I -c 'import platform,sys; from pathlib import Path; assert sys.version_info[:3] == (3,12,16) and platform.machine() == "arm64", "Qwen packaging requires arm64 Python 3.12.16"; assert (Path(sys.base_prefix) / "licenses/python-build-standalone/SOURCE.txt").is_file(), "Install the pinned interpreter with scripts/install-build-python.sh"'
 "$PYTHON" -I -m venv "$WORK/venv"
 "$WORK/venv/bin/python" -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --require-hashes -r "$ROOT/Native/RuntimeHelpers/qwen-requirements.lock"
+"$WORK/venv/bin/python" -I "$ROOT/scripts/verify-qwen-http.py"
 export PYINSTALLER_CONFIG_DIR="$WORK/pyinstaller-cache"
-"$WORK/venv/bin/python" -m PyInstaller --noconfirm --clean --onedir \
+"$WORK/venv/bin/python" -I -m PyInstaller --noconfirm --clean --onedir \
   --name mlx-qwen3-asr --distpath "$WORK/dist" --workpath "$WORK/build" --specpath "$WORK" \
   --collect-all mlx --collect-all mlx_qwen3_asr --collect-all uvicorn \
   --collect-all huggingface_hub --collect-all numpy --copy-metadata mlx-qwen3-asr \
   "$ROOT/Native/RuntimeHelpers/qwen-launcher.py"
-"$WORK/venv/bin/python" - "$WORK/dist/mlx-qwen3-asr" <<'PY'
+"$WORK/venv/bin/python" -I - "$WORK/dist/mlx-qwen3-asr" <<'PY'
 import importlib.metadata as metadata
 from pathlib import Path
 import shutil, sys, sysconfig

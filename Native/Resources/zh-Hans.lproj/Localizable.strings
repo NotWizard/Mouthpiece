@@ -525,3 +525,11 @@
 "vocabulary.sync.failed" = "远端词表同步未完成，本地词库已保留。";
 "vocabulary.sync.retry" = "重试远端词表同步";
 "error.remoteCleanupBacklog" = "远端删除待处理已满，未创建新的远端资源。检查该服务的网络和 API 密钥后重试，或使用本地识别。";
+"error.remoteCleanupLedgerUnavailable" = "远端删除记录无法读取，已保留原文件并暂停创建新的远端资源。请先使用本地识别，恢复记录后再重试。";
+"personalization.error.invalidWord" = "请输入词语或短语后再保存。";
+"personalization.error.duplicateWord" = "词库中已存在该词。草稿已保留，请修改拼写后重试。";
+"personalization.error.staleWord" = "该词已变更或被移除。草稿已保留，请核对当前词库后重试。";
+"error.providerStatus" = "智能处理服务返回 HTTP %d。请检查服务配置和账户状态后重试。";
+"learning.retryPaused" = "自动重试已暂停，待处理记录已保留。修正模型设置或手动重试可继续。";
+"learning.unconfirmedDrafts" = "请先加入词库或还原修改后的拼写，再全部收录或切换分类。";
+"learning.resetDraft" = "还原拼写";
