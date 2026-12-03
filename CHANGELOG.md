@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.5] - 2026-12-04
+
 ### Added
 
 - 失败录音提供单槽、五分钟内存恢复入口：显示具体本地模型或云端目的地，由用户显式重试；结果先预览，复制与保存分开操作。到期、取消、新录音、退出及隐私收紧会清除恢复槽，设备中断仍标为部分结果。

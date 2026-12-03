@@ -48,3 +48,7 @@ CI `47205469845` 的macOS15和Intel均423/423，原界面失败已转绿，Intel
 独立Agent从 `git archive 8135ddd3` 导出运行时源码和必要脚本，保留0644权限；旧CI原文入口再次Permission denied，新CI原文两行通过，耗时52.015秒、峰值树RSS375.14MiB。实际执行无模型HTTP、冻结、CLI help与27个Mach-O检查，源码摘要及权限未变，没有模型下载、推理或遗留自有进程。完整证据在 `artifacts/repair-2026-12-04/ci-qwen-entrypoint/`。这证明调用方式修复，不替代下一提交的hosted完整矩阵。
 
 发布上传任务选择Intel的依据另见 `artifacts/repair-2026-12-04/publish-runner-evidence.json`。本机Rosetta执行三个固定Sparkle工具的Intel切片成功，生产验包脚本交叉编译Intel后通过有效/篡改签名验证；新临时签名私钥仅在内存，没有更换发布身份。ARM构建/测试/最低系统和发布依赖保持原样，最终仍须实际hosted流水线与公开资产回读。
+
+## 当前候选完整CI通过
+
+`7730601e050686960d3444abc93a59b55a7a3292` 的 [47210471231](https://github.com/NotWizard/Mouthpiece/actions/runs/47210471231) 已completed/success：三个平台各423/423、无失败/跳过/预期失败；Intel Release编译和全部静态检查通过。macOS26日志明确记录固定解释器安装、真实ASGI检查、Qwen冻结完成及27个Mach-O校验成功。生产和测试源码由此次完整矩阵覆盖，发布准备仅整理文档元数据。对应日志已保存为 `residual-fixes/ci-{macos15,macos26,intel,lint}-47210471231.log`。正式签名/最低系统/安装仍是后续独立门禁。
