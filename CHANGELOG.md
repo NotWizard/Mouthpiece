@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-04
+
+本版本包含下列新增修复及未公开发布的 2.2.3 候选变更；各批次历史验证数保留，最终必需 CI 门槛为 390 项。
+
+This version includes the changes below and the unpublished 2.2.3 candidate. Historical batch counts are retained; the final required CI floor is 390 tests.
+
 ### Added
 
 - 失败录音提供单槽、五分钟内存恢复入口：显示具体本地模型或云端目的地，由用户显式重试；结果先预览，复制与保存分开操作。到期、取消、新录音、退出及隐私收紧会清除恢复槽，设备中断仍标为部分结果。
@@ -64,7 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 补充 F04 失败录音恢复与 F26 纠错效果观测的待实施规格；基线证据链接固定到原提交，记录三平台各 307 项完整 CI 通过及仍未完成的实机/发布边界。
 - Specify the remaining recovery and learning-effect measurement work, pin baseline evidence links to their original commit, and record the successful 307-test platform matrix with outstanding device and release verification.
 
-## [2.2.3] - 2026-12-02
+## [2.2.3] - 2026-12-02 — 未发布候选 / Unpublished candidate
+
+此标签仅保留开发候选历史，没有公开发布产物；相关变更归入 2.2.4 的公开发行范围，标签指向不变。
+
+This tag retains the development candidate without public release assets. Its changes are included in the 2.2.4 release scope; the tag remains unchanged.
 
 ### Changed
 

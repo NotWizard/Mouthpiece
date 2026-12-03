@@ -89,3 +89,7 @@ macOS 15 的 `runner_name` 为空、没有步骤，结论为 cancelled。检查�
 追补只修改测试：在该真实 SwiftUI 行的 fixture 上局部设置公开的 [accessibilityEnabled](https://developer.apple.com/documentation/swiftui/environmentvalues/accessibilityenabled)，读取公开 children/role/label/enabled/press。完全未启用辅助语义的隐藏 hosting view 只能提供根组，不能以空树证明按钮不存在；现在四种状态都先等待真实状态文本出现，再检查按钮。idle/failed 分别得到正确名称的 AXButton，press 实际执行一次；syncing/ready 的状态文本存在且按钮为零。窗口始终 invisible、非 key、非 main，没有改系统设置、激活应用或创建替代 NSButton。
 
 定向用例 **1/1** 通过，日志 `artifacts/repair-2026-12-03/vocabulary-accessibility-final.log`；root 独立复跑 UI/应用集成 **91/91**，日志 `artifacts/repair-2026-12-04/ui-accessibility-regressions.log`。该文件 SwiftLint 零错误、SwiftFormat 与 diff 检查通过；生产源码未改变，CI 门槛仍为 390。此证据验证的是合成辅助语义，不替代真人 VoiceOver 或原复核 Sheet 的前台键盘验收。
+
+## 修正后完整矩阵
+
+提交 `2fa870c840504b0b1bbbf4c0ab93da5129b7d49b` 的 [CI 47160924120](https://github.com/NotWizard/Mouthpiece/actions/runs/47160924120) 已整体通过：macOS 15、macOS 26、Intel 各 **390/390**，失败、跳过和预期失败均为 **0**；Intel 独立 Release 编译与 lint 成功。三个平台的原始日志均已回读到 `artifacts/repair-2026-12-04/ci-*-47160924120.log`。公开辅助语义用例在三个平台实际通过，不能据此扩展为 VoiceOver 或前台键盘验收。
