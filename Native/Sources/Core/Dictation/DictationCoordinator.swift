@@ -80,6 +80,9 @@ actor DictationCoordinator {
     private var insertionTask: Task<TextInsertionOutcome, Error>?
     private var stopWatchdogTask: Task<Void, Never>?
     private var stopTimeout: Duration = .seconds(120)
+    #if DEBUG
+    private var testStopDeadlineSleep: (@Sendable (Duration) async throws -> Void)?
+    #endif
     private var recoverableText: String?
     private var retainedRecoveryPCM: Data?
     private var recovery: RecoveryAudio?
@@ -409,8 +412,18 @@ actor DictationCoordinator {
             preparingWatchdogTask = nil
             try machine.transition(to: .stopping, sessionID: sessionID)
             let timeout = stopTimeout
+            #if DEBUG
+            let deadlineSleep = testStopDeadlineSleep
+            #endif
             stopWatchdogTask = Task { [weak self] in
-                do { try await Task.sleep(for: timeout) } catch { return }
+                do {
+                    #if DEBUG
+                    if let deadlineSleep { try await deadlineSleep(timeout) }
+                    else { try await Task.sleep(for: timeout) }
+                    #else
+                    try await Task.sleep(for: timeout)
+                    #endif
+                } catch { return }
                 await self?.fail(DictationSessionError.finalizeTimedOut, sessionID: sessionID)
             }
             await publish()
@@ -1905,6 +1918,9 @@ extension DictationCoordinator {
     func hasPendingRecoverySaveForTesting() -> Bool { recoverySaveTask != nil }
     func recoveryLearningContextForTesting() -> LearningSessionContext? { recovery?.learningContext }
     func setTestStopTimeout(_ timeout: Duration) { stopTimeout = timeout }
+    func setTestStopDeadlineSleep(_ sleep: (@Sendable (Duration) async throws -> Void)?) {
+        testStopDeadlineSleep = sleep
+    }
     func hasPendingPersistenceForTesting() -> Bool { persistenceTask != nil }
     func privacyPermitForTesting() -> SessionPrivacyPermit? { privacyPermit }
 

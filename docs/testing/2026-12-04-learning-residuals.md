@@ -1,6 +1,6 @@
 # 词库操作、学习许可与构建隔离追补验收
 
-基线 `82627ee3122c0aa60dc15979d7c2e4505fbcb0e2`；候选仍为 `2.2.5 / 20205`，未移动旧标签。本轮处理审计续审的六项残余，继续使用真实纠错、约50条或按日批次，不增加单条提取、默认音频留存或遥测。
+基线 `82627ee3122c0aa60dc15979d7c2e4505fbcb0e2`；本批最初候选为 `2.2.5 / 20205`，正式验证反馈后追补为 `2.2.6 / 20206`，未移动旧标签。本轮处理审计续审的六项残余，继续使用真实纠错、约50条或按日批次，不增加单条提取、默认音频留存或遥测。
 
 ## 实际失败反例与修复
 
@@ -52,3 +52,17 @@ CI `47205469845` 的macOS15和Intel均423/423，原界面失败已转绿，Intel
 ## 当前候选完整CI通过
 
 `7730601e050686960d3444abc93a59b55a7a3292` 的 [47210471231](https://github.com/NotWizard/Mouthpiece/actions/runs/47210471231) 已completed/success：三个平台各423/423、无失败/跳过/预期失败；Intel Release编译和全部静态检查通过。macOS26日志明确记录固定解释器安装、真实ASGI检查、Qwen冻结完成及27个Mach-O校验成功。生产和测试源码由此次完整矩阵覆盖，发布准备仅整理文档元数据。对应日志已保存为 `residual-fixes/ci-{macos15,macos26,intel,lint}-47210471231.log`。正式签名/最低系统/安装仍是后续独立门禁。
+
+## 正式验证暴露的停止时序前提
+
+Release `47212302989` 的Intel在423项中失败1项，断言为停止流程必须进入processing；其它文字保留、partial、无插入/重复检查均未报错。该测试将总停止预算压到100ms，却未确认请求已到LLM就开始等待固定延迟响应。
+
+后端独立复核确认，watchdog在stop入口启动，而recoverableText写入之后、processing之前仍有跨主线程读取。仅在忽略副本中加入一次150ms的finalizing目标读取延迟，链接原模块重现两种历史设置都为 `preparing→recording→stopping→finalizing→failed→idle`，HTTP请求数0；只有processing断言失败，数据不变量均通过。证据为 `.build/stop-deadline-diagnosis/injected-delay.log`。这揭示隐藏前提，不声称远端实际执行轨迹已由其完整还原。
+
+该候选未构建、签名或发布，v2.2.5标签保留。后续2.2.6用同步进入屏障与可控测试时钟修正验收，保留生产120秒预算及全部业务断言，不用删断言或反复重跑掩盖问题。
+
+最终测试先等watchdog挂起、实际HTTP入口及processing，再显式触发同一超时失败路径；只有failed后的idle满足收尾屏障。迟到响应保留入口时的client，锁外调用回调并断言实际调用次数为1；这只证明URLProtocolClient回调已调用，不声称Foundation或LLM消费了取消后的字节。独立前端代理复核了这两处屏障、续体仲裁、幂等释放及清理，全部原有业务断言保留。
+
+最终目标测试在20次重复中均通过；同一150ms前置延迟副本也通过，两种历史设置均到达processing、HTTP请求数1、failed后idle。完整69文件生产模块分别以DEBUG和x86_64优化Release编译通过，两个编译快照与当前源码逐项摘要一致；Release未定义DEBUG且不含测试时钟符号。证据在 `.build/stop-deadline-fix/` 的 `source-hashes.json`、`repeated-target.log`、`injected-delay-green.log` 及两份 `compiled-source-hashes.json`。SwiftFormat 0/99需改，SwiftLint 0错误/121警告；版本与diff检查通过。新支持文件不增加测试方法，完整CI仍要求423项。
+
+最终测试体的71项本地协调器回归全部通过（`coordinator-71.log`），仅按既有本地隔离规则排除通用剪贴板用例；该用例仍留在完整远端CI，未删除或跳过。新候选的三平台完整矩阵及正式发布尚待执行，不以局部结果代替。

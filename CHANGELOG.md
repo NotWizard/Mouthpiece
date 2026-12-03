@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.2.5] - 2026-12-04
-
 ### Added
 
 - 失败录音提供单槽、五分钟内存恢复入口：显示具体本地模型或云端目的地，由用户显式重试；结果先预览，复制与保存分开操作。到期、取消、新录音、退出及隐私收紧会清除恢复槽，设备中断仍标为部分结果。
@@ -18,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 停止超时回归先确认已进入智能处理及模拟HTTP请求，再推进测试时钟并释放迟到响应；移除依赖100ms内完成前置工作的隐藏前提，保留原文、partial、无插入/重复等全部断言。可控时钟仅用于DEBUG测试，正式120秒总预算与Task.sleep保持不变。
+- Make stop-deadline acceptance wait for actual processing and HTTP entry before advancing its test clock and releasing late bytes. Retain every text-retention and no-duplicate assertion; the clock override is DEBUG-only and the production 120-second budget and Task.sleep are unchanged.
 - 源CI与正式发布链一致，通过Bash调用未设可执行位的Qwen辅助构建脚本，修复干净检出时前置构建直接报Permission denied的问题。
 - Invoke the Qwen build helper through Bash in source CI, matching the release pipeline and fixing permission denial in a clean checkout.
 - 发布上传阶段改用Intel runner处理两架构归档，减少对ARM runner的额外占用；签名构建、最低系统验证、归档公钥验签和资产回读门禁保持不变。固定Sparkle工具已核对双架构兼容性，正式Intel发布结果仍由流水线验证。
@@ -90,17 +90,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 补充 F04 失败录音恢复与 F26 纠错效果观测的待实施规格；基线证据链接固定到原提交，记录三平台各 307 项完整 CI 通过及仍未完成的实机/发布边界。
 - Specify the remaining recovery and learning-effect measurement work, pin baseline evidence links to their original commit, and record the successful 307-test platform matrix with outstanding device and release verification.
 
+## [2.2.5] - 2026-12-04 — 未发布候选 / Unpublished candidate
+
+源码三平台423项验证通过；正式发布中的Intel出现停止超时测试的阶段前提失败。隔离反例确认总预算可在进入LLM之前合法耗尽，文本保留等业务断言仍通过。候选未构建或公开安装包，标签保持不变；以可控测试时钟修正验收后纳入2.2.6。
+
+All three source suites passed 423 tests, but release verification exposed an unstated phase assumption in the Intel stop-deadline test. An isolated case confirmed that the total deadline can legitimately expire before LLM processing while text-retention invariants hold. No installer was built or published; the tag is unchanged, and deterministic acceptance is included in 2.2.6.
+
 ## [2.2.4] - 2026-12-04 — 未发布候选 / Unpublished candidate
 
-源码与发布验证的三个平台均通过 390 项测试，但固定解释器在 macOS 的 setup-python 分发中不可用，构建在签名前停止，没有公开安装包。标签保持原提交，变更纳入 2.2.5 的公开发行范围。
+源码与发布验证的三个平台均通过 390 项测试，但固定解释器在 macOS 的 setup-python 分发中不可用，构建在签名前停止，没有公开安装包。标签保持原提交，变更纳入 2.2.6 的公开发行范围。
 
-All three source and release-verification suites passed 390 tests, but macOS setup-python could not supply the pinned interpreter. Builds stopped before signing and no installer was published. The tag is unchanged; its changes are included in the 2.2.5 release scope.
+All three source and release-verification suites passed 390 tests, but macOS setup-python could not supply the pinned interpreter. Builds stopped before signing and no installer was published. The tag is unchanged; its changes are included in the 2.2.6 release scope.
 
 ## [2.2.3] - 2026-12-02 — 未发布候选 / Unpublished candidate
 
-此标签仅保留开发候选历史，没有公开发布产物；相关变更归入 2.2.5 的公开发行范围，标签指向不变。
+此标签仅保留开发候选历史，没有公开发布产物；相关变更归入 2.2.6 的公开发行范围，标签指向不变。
 
-This tag retains the development candidate without public release assets. Its changes are included in the 2.2.5 release scope; the tag remains unchanged.
+This tag retains the development candidate without public release assets. Its changes are included in the 2.2.6 release scope; the tag remains unchanged.
 
 ### Changed
 

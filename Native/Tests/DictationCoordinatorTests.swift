@@ -1571,17 +1571,26 @@ final class DictationCoordinatorTests: XCTestCase {
 
     func testStopDeadlineRetainsRecognizedTextWithoutInsertionOrDuplicates() async throws {
         for historyEnabled in [true, false] {
-            ReasoningStubURLProtocol.reset()
-            ReasoningStubURLProtocol.handler = { _ in
-                Thread.sleep(forTimeInterval: 0.7)
-                return (200, Self.sseChatBody("late polished output"))
-            }
+            let clock = StopDeadlineTestClock()
+            let response = StopDeadlineHeldResponse(body: Self.sseChatBody("late polished output"))
+            let session = response.makeSession()
+            defer { clock.cancel(); response.release(); session.invalidateAndCancel(); response.unregister() }
             let target = TextInsertionTarget(processIdentifier: ProcessInfo.processInfo.processIdentifier,
                                              bundleIdentifier: "com.example.fixture", applicationName: "Fixture")
             let harness = try await makeHarness(
                 provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "recognized before deadline"),
-                capturedTarget: target, reasoningSession: makeStubbedReasoningSession()
+                capturedTarget: target, reasoningSession: session
             )
+            let processing = expectation(description: "Processing snapshot delivered")
+            let failed = expectation(description: "Stop watchdog failure delivered")
+            let idle = expectation(description: "Failed session returned to idle")
+            var awaitedPhases = ["processing": processing, "failed": failed, "idle": idle]
+            var sawFailure = false
+            harness.recorder.onSnapshot = { snapshot in
+                if snapshot.phase == .failed { sawFailure = true }
+                guard snapshot.phase != .idle || sawFailure else { return }
+                awaitedPhases.removeValue(forKey: snapshot.phase.rawValue)?.fulfill()
+            }
             let probe = InsertionProbe()
             harness.insertion.insertOverride = { text, _, _ in probe.record(text) }
             var settings = makeSettings()
@@ -1591,13 +1600,17 @@ final class DictationCoordinatorTests: XCTestCase {
             settings.useReasoningModel = true
             settings.reasoningProvider = "openai"
             await harness.coordinator.setTestStopTimeout(.milliseconds(100))
+            await harness.coordinator.setTestStopDeadlineSleep { try await clock.sleep(for: $0) }
             await harness.coordinator.start(settings: settings)
             harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
-            await harness.coordinator.stop()
-            for _ in 0..<300 {
-                if await harness.coordinator.snapshot().phase == .idle { break }
-                try await Task.sleep(for: .milliseconds(5))
-            }
+            let stopping = Task { await harness.coordinator.stop() }
+            // Wall-clock startup/actor latency cannot consume the intended LLM-stage deadline.
+            await fulfillment(of: [clock.armed, response.entered, processing], timeout: 5)
+            XCTAssertEqual(clock.requestedTimeout, .milliseconds(100))
+            XCTAssertEqual(response.requestCount, 1)
+            clock.expire()
+            await fulfillment(of: [failed, idle, response.cancelled], timeout: 5)
+            await stopping.value
             XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .processing })
             XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .failed })
             let snapshot = await harness.coordinator.snapshot()
@@ -1612,13 +1625,14 @@ final class DictationCoordinatorTests: XCTestCase {
             }
             // An uncooperative transport can complete after cancellation. It
             // must not insert, add a second row, or turn the failure into success.
-            try await Task.sleep(for: .milliseconds(750))
+            response.release()
+            await fulfillment(of: [response.delivered], timeout: 5)
+            XCTAssertEqual(response.deliveredCallbackCount, 1)
             let afterLateResponse = try await harness.history.recent()
             XCTAssertEqual(afterLateResponse, records)
             XCTAssertNil(probe.insertedText)
             XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
         }
-        ReasoningStubURLProtocol.reset()
     }
 
     func testPrivacyChangeStopsQueuedAudioAndDoesNotFallback() async throws {
@@ -2466,12 +2480,13 @@ final class DictationCoordinatorTests: XCTestCase {
 
 @MainActor
 private final class SnapshotRecorder {
+    var onSnapshot: ((DictationSnapshot) -> Void)?
     private(set) var snapshots: [DictationSnapshot] = []
     private(set) var savedRecords: [TranscriptionRecord] = []
     private(set) var recoveries: [RecoverySnapshot?] = []
     private(set) var recoveryRevisions: [UInt64] = []
 
-    func append(_ snapshot: DictationSnapshot) { snapshots.append(snapshot) }
+    func append(_ snapshot: DictationSnapshot) { snapshots.append(snapshot); onSnapshot?(snapshot) }
     func recordSaved(_ record: TranscriptionRecord) { savedRecords.append(record) }
     func recordRecovery(_ snapshot: RecoverySnapshot?, revision: UInt64) {
         recoveries.append(snapshot)
