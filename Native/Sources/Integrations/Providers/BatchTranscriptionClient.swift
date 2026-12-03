@@ -7,6 +7,21 @@ struct BatchTranscriptionClient: Sendable {
         self.session = session
     }
 
+    static func resolvedModel(provider: String, configured: String) -> String {
+        switch provider {
+        case "bailian": bailianFallbackModel
+        case "deepgram": configured.isEmpty ? "nova-3" : configured
+        case "soniox": configured.hasPrefix("stt-async-") ? configured : "stt-async-v5"
+        case "assemblyai": assemblySpeechModels(configured: configured).joined(separator: ",")
+        default: configured
+        }
+    }
+
+    static func assemblySpeechModels(configured: String) -> [String] {
+        let realtime = ["", "universal-3-6-pro", "assemblyai-stt-3-7-realtime", "assemblyai-stt-3-7-realtime-agent"]
+        return [realtime.contains(configured) ? "assemblyai-stt-3-7" : configured, "universal-2"]
+    }
+
     func transcribe(wavData: Data, configuration: BatchTranscriptionConfiguration) async throws -> String {
         try configuration.requestAuthorization?.check()
         _ = try AppSettings.validatedServiceURL(configuration.endpoint.absoluteString)
@@ -63,13 +78,16 @@ struct BatchTranscriptionClient: Sendable {
             .optionalText(name: "prompt", value: configuration.prompt)
         // Mistral accepts up to 100 context_bias hints as repeated multipart
         // fields — the same wire format the OpenAI SDK's extra_body produces.
+        let biasTerms = configuration.provider == "mistral" ? Self.mistralContextBiasTerms(configuration.preferredTerms) : []
+        let keywords = configuration.provider == "openai" && configuration.model == "gpt-transcribe"
+            ? ProviderCatalog.terms(configuration.preferredTerms) : []
         if configuration.provider == "mistral" {
-            for term in Self.mistralContextBiasTerms(configuration.preferredTerms) {
+            for term in biasTerms {
                 form = form.text(name: "context_bias", value: term)
             }
         }
         if configuration.provider == "openai", configuration.model == "gpt-transcribe" {
-            for term in ProviderCatalog.terms(configuration.preferredTerms) {
+            for term in keywords {
                 form = form.text(name: "keywords[]", value: term)
             }
         }
@@ -77,8 +95,18 @@ struct BatchTranscriptionClient: Sendable {
             .file(name: "file", filename: "recording.wav", mimeType: "audio/wav", data: wavData)
             .finalize()
 
+        // Prompt-backed terms are attributed only when that exact assembled
+        // vocabulary prompt was carried, never by substring guessing.
+        let promptTerms = configuration.prompt == configuration.preferredTerms.joined(separator: ", ")
+            ? configuration.preferredTerms : []
+        var seen = Set<String>()
+        let carried = (promptTerms + biasTerms + keywords).filter { seen.insert($0).inserted }
+        let mechanism = ([configuration.prompt?.isEmpty == false ? "prompt" : nil, biasTerms.isEmpty ? nil : "context_bias",
+                          keywords.isEmpty ? nil : "keywords"].compactMap { $0 }).joined(separator: "+")
         let (data, response) = try await ProviderHTTP.data(for: request, session: session,
-                                                        isAuthorized: { configuration.requestAuthorization?.isAuthorized() != false })
+            isAuthorized: { configuration.requestAuthorization?.isAuthorized() != false }, onSubmit: {
+                Self.trace(configuration, terms: carried, mechanism: mechanism.isEmpty ? "none" : mechanism)
+            })
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -98,11 +126,12 @@ struct BatchTranscriptionClient: Sendable {
     ) async throws -> String {
         var components = URLComponents(string: "https://api.deepgram.com/v1/listen")!
         var query = [
-            URLQueryItem(name: "model", value: configuration.model.isEmpty ? "nova-3" : configuration.model),
+            URLQueryItem(name: "model", value: Self.resolvedModel(provider: "deepgram", configured: configuration.model)),
             URLQueryItem(name: "smart_format", value: "true"),
         ]
         if let language = configuration.language { query.append(URLQueryItem(name: "language", value: language)) }
-        query += ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 450).map { URLQueryItem(name: "keyterm", value: $0) }
+        let terms = ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 450)
+        query += terms.map { URLQueryItem(name: "keyterm", value: $0) }
         query.append(URLQueryItem(name: "redact_usage", value: "true"))
         components.queryItems = query
         var request = URLRequest(url: components.url!)
@@ -111,7 +140,9 @@ struct BatchTranscriptionClient: Sendable {
         request.setValue("Token \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
         request.httpBody = wavData
-        let payload = try await json(request, authorization: configuration.requestAuthorization)
+        let payload = try await json(request, authorization: configuration.requestAuthorization, onSubmit: {
+            Self.trace(configuration, terms: terms, mechanism: "keyterm")
+        })
         guard let results = payload["results"] as? [String: Any],
               let channels = results["channels"] as? [[String: Any]],
               let alternatives = channels.first?["alternatives"] as? [[String: Any]],
@@ -138,9 +169,9 @@ struct BatchTranscriptionClient: Sendable {
         }
 
         var body: [String: Any] = ["audio_url": audioURL]
-        let realtimeModels = ["", "universal-3-6-pro", "assemblyai-stt-3-7-realtime", "assemblyai-stt-3-7-realtime-agent"]
-        body["speech_models"] = [realtimeModels.contains(configuration.model) ? "assemblyai-stt-3-7" : configuration.model, "universal-2"]
-        body["keyterms_prompt"] = ProviderCatalog.terms(configuration.preferredTerms)
+        body["speech_models"] = Self.assemblySpeechModels(configured: configuration.model)
+        let terms = ProviderCatalog.terms(configuration.preferredTerms)
+        body["keyterms_prompt"] = terms
         if let language = configuration.language { body["language_code"] = baseLanguage(language) }
         else { body["language_detection"] = true }
         var create = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/transcript")!)
@@ -149,7 +180,9 @@ struct BatchTranscriptionClient: Sendable {
         create.setValue(configuration.apiKey, forHTTPHeaderField: "Authorization")
         create.setValue("application/json", forHTTPHeaderField: "Content-Type")
         create.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let created = try await json(create, authorization: configuration.requestAuthorization)
+        let created = try await json(create, authorization: configuration.requestAuthorization, onSubmit: {
+            Self.trace(configuration, terms: terms, mechanism: "keyterms_prompt")
+        })
         guard let id = created["id"] as? String else {
             throw BailianRealtimeError.protocolError("AssemblyAI did not return a transcript ID")
         }
@@ -196,7 +229,7 @@ struct BatchTranscriptionClient: Sendable {
         do {
             var body: [String: Any] = [
                 "file_id": fileID,
-                "model": configuration.model.hasPrefix("stt-async-") ? configuration.model : "stt-async-v5",
+                "model": Self.resolvedModel(provider: "soniox", configured: configuration.model),
             ]
             if let language = configuration.language { body["language_hints"] = [baseLanguage(language)] }
             let contextTerms = SonioxRealtimeProvider.normalizedContextTerms(configuration.preferredTerms)
@@ -206,7 +239,9 @@ struct BatchTranscriptionClient: Sendable {
             create.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
             create.setValue("application/json", forHTTPHeaderField: "Content-Type")
             create.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let created = try await json(create, authorization: configuration.requestAuthorization)
+            let created = try await json(create, authorization: configuration.requestAuthorization, onSubmit: {
+                Self.trace(configuration, terms: contextTerms, mechanism: "context.terms")
+            })
             guard let id = created["id"] as? String else {
                 throw BailianRealtimeError.protocolError("Soniox did not return a transcription ID")
             }
@@ -318,8 +353,11 @@ struct BatchTranscriptionClient: Sendable {
             wavBase64: wavData.base64EncodedString(),
             preferredTerms: configuration.preferredTerms
         ))
+        let terms = BailianVocabularyService.inlineVocabulary(configuration.preferredTerms).keys.sorted()
         let (data, response) = try await ProviderHTTP.data(for: request, session: session,
-                                                        isAuthorized: { configuration.requestAuthorization?.isAuthorized() != false })
+            isAuthorized: { configuration.requestAuthorization?.isAuthorized() != false }, onSubmit: {
+                Self.trace(configuration, terms: terms, mechanism: "vocabulary")
+            })
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(
@@ -365,9 +403,18 @@ struct BatchTranscriptionClient: Sendable {
         throw BailianRealtimeError.protocolError("Transcription timed out")
     }
 
-    private func json(_ request: URLRequest, authorization: RequestAuthorization?) async throws -> [String: Any] {
+    private static func trace(_ configuration: BatchTranscriptionConfiguration, terms: [String], mechanism: String) {
+        configuration.requestTrace?.submitted(provider: configuration.provider,
+            model: resolvedModel(provider: configuration.provider, configured: configuration.model),
+            language: configuration.provider == "bailian" ? nil
+                : (["soniox", "assemblyai"].contains(configuration.provider) ? configuration.language.map { $0.components(separatedBy: "-").first ?? $0 } : configuration.language),
+            terms: terms, requestedTerms: configuration.preferredTerms, mechanism: mechanism)
+    }
+
+    private func json(_ request: URLRequest, authorization: RequestAuthorization?,
+                      onSubmit: @Sendable () -> Void = {}) async throws -> [String: Any] {
         let (data, response) = try await ProviderHTTP.data(for: request, session: session,
-                                                        isAuthorized: { authorization?.isAuthorized() != false })
+                                                        isAuthorized: { authorization?.isAuthorized() != false }, onSubmit: onSubmit)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(

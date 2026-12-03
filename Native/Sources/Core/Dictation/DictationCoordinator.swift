@@ -8,7 +8,14 @@ import Carbon
 protocol LocalTranscriptionRuntime: Sendable {
     func status(provider: LocalTranscriptionProvider, model: String) async -> LocalModelStatus
     func transcribe(pcm16: Data, settings: AppSettings, prompt: String?) async throws -> String
+    func transcribe(pcm16: Data, settings: AppSettings, prompt: String?, requestTrace: LearningRequestTrace?) async throws -> String
     func stopAll() async
+}
+
+extension LocalTranscriptionRuntime {
+    func transcribe(pcm16: Data, settings: AppSettings, prompt: String?, requestTrace: LearningRequestTrace?) async throws -> String {
+        try await transcribe(pcm16: pcm16, settings: settings, prompt: prompt)
+    }
 }
 
 extension LocalModelRuntime: LocalTranscriptionRuntime {}
@@ -74,6 +81,18 @@ actor DictationCoordinator {
     private var stopWatchdogTask: Task<Void, Never>?
     private var stopTimeout: Duration = .seconds(120)
     private var recoverableText: String?
+    private var retainedRecoveryPCM: Data?
+    private var recovery: RecoveryAudio?
+    private var recoveryTask: Task<String, Error>?
+    private var recoverySaveTask: Task<TranscriptionRecord, Error>?
+    private var recoveryExpiryTask: Task<Void, Never>?
+    private var recoverySuppressedOrigin: UUID?
+    private var sessionStartedAt = Date()
+    private var requestLedger: LearningRequestLedger?
+    private var realtimeRequestTrace: LearningRequestTrace?
+    private var recoveryLifetime: TimeInterval = 300
+    private var recoveryPublishRevision: UInt64 = 0
+    private let onRecovery: (@MainActor @Sendable (RecoverySnapshot?, UInt64) -> Void)?
     private var persistenceTask: Task<TranscriptionRecord, Error>?
     private var mediaPauseTask: Task<Void, Never>?
     private var cancellingSessionID: UUID?
@@ -91,6 +110,7 @@ actor DictationCoordinator {
         reasoningService: ReasoningService? = nil,
         realtimeProviderOverride: (any RealtimeTranscriptionProvider)? = nil,
         onFailure: (@MainActor @Sendable (Error) -> Void)? = nil,
+        onRecovery: (@MainActor @Sendable (RecoverySnapshot?, UInt64) -> Void)? = nil,
         onTranscriptionSaved: (@MainActor @Sendable (TranscriptionRecord, TextInsertionTarget?, CorrectionTextSnapshot?) -> Void)? = nil,
         onSnapshot: @escaping @MainActor @Sendable (DictationSnapshot) -> Void
     ) {
@@ -106,12 +126,19 @@ actor DictationCoordinator {
         self.realtimeProviderOverride = realtimeProviderOverride
         self.onSnapshot = onSnapshot
         self.onFailure = onFailure
+        self.onRecovery = onRecovery
         self.onTranscriptionSaved = onTranscriptionSaved
     }
 
     func shutdown() async {
         guard !tearingDown else { return }
         tearingDown = true
+        clearRecovery()
+        requestLedger?.discard()
+        requestLedger = nil
+        realtimeRequestTrace = nil
+        retainedRecoveryPCM = nil
+        await publishRecovery()
         defer { tearingDown = false }
         let endingSessionID = machine.snapshot.sessionID
         cancellingSessionID = endingSessionID
@@ -153,9 +180,18 @@ actor DictationCoordinator {
 
     func start(settings: AppSettings, privacyRevision: Int = 0) async {
         guard machine.snapshot.sessionID == nil, cancellingSessionID == nil, !tearingDown else { return }
+        clearRecovery()
+        requestLedger?.discard()
+        requestLedger = nil
+        realtimeRequestTrace = nil
+        retainedRecoveryPCM = nil
+        recoverySuppressedOrigin = nil
         let sessionID = UUID()
         do {
             try machine.begin(sessionID: sessionID, isTranslation: settings.translationEnabled)
+            sessionStartedAt = Date()
+            await publishRecovery()
+            guard isCurrent(sessionID, phase: .preparing) else { return }
             armPreparingWatchdog(for: sessionID)
             activeSettings = settings
             if privacyRevision >= newestPrivacyRevision {
@@ -198,6 +234,12 @@ actor DictationCoordinator {
             sensitivity = SensitivityGate(target: target, settings: activeSettings)
             if sensitivity.isProtectedSession {
                 throw TextInsertionError.blockedSensitiveApplication(target?.applicationName ?? "")
+            }
+            if activeSettings.correctionLearningEnabled, activeSettings.historyEnabled {
+                let epoch = await history.correctionEpoch()
+                guard isCurrent(sessionID, phase: .preparing) else { return }
+                requestLedger = LearningRequestLedger(context: LearningRequestLedger.makeContext(
+                    sessionID: sessionID, startedAt: sessionStartedAt, settings: activeSettings, target: target, epoch: epoch))
             }
             let sessionCapture = capture
             let permit = SessionPrivacyPermit { [weak self] in
@@ -402,6 +444,7 @@ actor DictationCoordinator {
             captureInterrupted = captureInterrupted || capture.incomplete
             let captured = capture.take()
             speechGate = captured.gate
+            retainedRecoveryPCM = captured.pcm
             let recordedPCM = speechGate.trimmed(captured.pcm)
             let capturedByteCount = captured.pcm.count
             // Free the raw capture buffer now (about 2 MB per recorded minute);
@@ -456,6 +499,9 @@ actor DictationCoordinator {
                 guard isCurrent(sessionID, phase: .finalizing) else { return }
             }
             guard isCurrent(sessionID, phase: .finalizing) else { return }
+            if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                realtimeRequestTrace?.adopt(completed: realtimeError == nil)
+            }
             if realtimeError != nil || rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 do {
                     guard let recovered = try await recoverEmptyRealtimeTranscript(
@@ -484,6 +530,9 @@ actor DictationCoordinator {
                 _ = try await persistIfAllowed(text: normalizedRawText, rawText: normalizedRawText, completion: "partial")
                 throw AudioCaptureError.inputDeviceChanged
             }
+            // Recognition succeeded. Later insertion/storage failures should
+            // never encourage re-uploading already recognized speech.
+            retainedRecoveryPCM = nil
             let processingTarget = await insertion.captureTarget()
             guard isCurrent(sessionID, phase: .finalizing) else { return }
             if SensitivityGate(target: processingTarget, settings: activeSettings).blocksCloudReasoning {
@@ -501,14 +550,16 @@ actor DictationCoordinator {
             // shutdown() also cancels the request and the deadline timer.
             guard await checkPrivacy(sessionID: sessionID) else { return }
             let permit = privacyPermit
+            let reasoningTrace = requestLedger?.trace(stage: "reasoning")
             let task = Self.startBoundedReasoning(service: reasoning, text: normalizedRawText, settings: activeSettings,
-                                                 target: target, isAuthorized: { permit?.isValid != false })
+                                                 target: target, requestTrace: reasoningTrace, isAuthorized: { permit?.isValid != false })
             reasoningTask = task
             do {
                 // Bound cloud cleanup at 8s; a slow provider falls back to the
                 // raw transcript instead of stalling finalize for the full
                 // request timeout.
                 finalText = try await task.value
+                reasoningTrace?.adopt()
                 if machine.snapshot.sessionID == sessionID { reasoningTask = nil }
                 guard isCurrent(sessionID, phase: .finalizing) || isCurrent(sessionID, phase: .processing) else { return }
             } catch {
@@ -612,9 +663,10 @@ actor DictationCoordinator {
         if let persistenceTask { return try await persistenceTask.value }
         let history = history
         let permit = privacyPermit
+        let learningContext = activeSettings.correctionLearningEnabled ? requestLedger?.snapshot(seal: true) : nil
         let task = Task {
-            try await history.save(text: text, rawText: rawText, completion: completion,
-                                   canSave: { permit?.canPersist != false })
+            try await history.save(text: text, rawText: rawText, completion: completion, learningContext: learningContext,
+                                   canSaveLearning: { permit?.canLearn != false }, canSave: { permit?.canPersist != false })
         }
         persistenceTask = task
         do { return try await task.value }
@@ -627,6 +679,14 @@ actor DictationCoordinator {
     }
 
     func cancel() async {
+        recoverySuppressedOrigin = machine.snapshot.sessionID
+        retainedRecoveryPCM = nil
+        clearRecovery()
+        await publishRecovery()
+        if let sessionID = machine.snapshot.sessionID, machine.snapshot.phase == .failed {
+            await resetIfCurrent(sessionID)
+            return
+        }
         guard let sessionID = machine.snapshot.sessionID, machine.snapshot.phase.isActive,
               cancellingSessionID == nil else { return }
         cancellingSessionID = sessionID
@@ -704,6 +764,24 @@ actor DictationCoordinator {
         guard revision > newestPrivacyRevision else { return }
         newestPrivacyRevision = revision
         newestPrivacyPolicy = settings
+        if let recovery {
+            if Self.privacyTightened(from: recovery.policy, to: settings) {
+                clearRecovery()
+                Task { await self.publishRecovery() }
+            } else {
+                self.recovery?.policy = settings
+                if recovery.policy.uiLanguage != settings.uiLanguage {
+                    self.recovery?.snapshot.failureMessage = AppLocalization.error(recovery.failure, language: settings.uiLanguage)
+                    Task { await self.publishRecovery() }
+                }
+                if recovery.snapshot.phase == .transcribing,
+                   let route = recovery.snapshot.route,
+                   !configuredRecoveryRoutes(settings).contains(route) {
+                    clearRecovery()
+                    Task { await self.publishRecovery() }
+                }
+            }
+        }
         guard machine.snapshot.sessionID != nil, machine.snapshot.phase.isActive else { return }
         applyPrivacyRestrictions(settings)
         sensitivity = SensitivityGate(target: target, settings: activeSettings)
@@ -718,6 +796,12 @@ actor DictationCoordinator {
         }
         activeSettings.correctionLearningEnabled = activeSettings.correctionLearningEnabled && settings.correctionLearningEnabled
             && activeSettings.historyEnabled
+        if !activeSettings.correctionLearningEnabled {
+            privacyPermit?.disableLearning()
+            requestLedger?.discard()
+            requestLedger = nil
+            realtimeRequestTrace = nil
+        }
         activeSettings.sensitiveAppProtectionEnabled = activeSettings.sensitiveAppProtectionEnabled || settings.sensitiveAppProtectionEnabled
         activeSettings.correctionExcludedApplications = Array(Set(activeSettings.correctionExcludedApplications + settings.correctionExcludedApplications))
         activeSettings.allowCloudFallback = activeSettings.allowCloudFallback && settings.allowCloudFallback
@@ -905,6 +989,25 @@ actor DictationCoordinator {
         guard providerHasBatchEndpoint(settings.cloudTranscriptionProvider) else {
             throw BailianRealtimeError.protocolError("The selected provider only supports realtime transcription.")
         }
+        let permit = privacyPermit
+        let authorization = RequestAuthorization {
+            requiresCloudFallback ? permit?.canUseCloudFallback != false : permit?.isValid != false
+        }
+        let trace = requestLedger?.trace(stage: "asr")
+        var configuration = try await makeBatchConfiguration(settings: settings, authorization: authorization)
+        configuration.requestTrace = trace
+        try Task.checkCancellation()
+        guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
+        let text = try await batchClient.transcribe(
+            wavData: WAVEncoder.pcm16Mono(pcm16), configuration: configuration
+        )
+        guard machine.snapshot.sessionID == sessionID else { throw CancellationError() }
+        trace?.adopt()
+        return text
+    }
+
+    private func makeBatchConfiguration(settings: AppSettings, authorization: RequestAuthorization) async throws -> BatchTranscriptionConfiguration {
+        try authorization.check()
         let account: CredentialAccount
         switch settings.cloudTranscriptionProvider {
         case "mistral": account = .mistral
@@ -920,47 +1023,39 @@ actor DictationCoordinator {
         guard let key = try await keychain.read(account), !key.isEmpty else {
             throw BailianRealtimeError.protocolError("The selected transcription API key is missing.")
         }
-        let endpoint: URL
-        if settings.cloudTranscriptionProvider == "bailian" {
-            // The multimodal-generation endpoint is not OpenAI-shaped; the
-            // client's bailian branch builds the flash payload around it.
-            endpoint = BatchTranscriptionClient.bailianEndpoint
-        } else {
-            let base = batchBaseURL(settings)
-            guard let url = URL(
-                string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/audio/transcriptions"
-            ) else {
-                throw BailianRealtimeError.protocolError("The transcription endpoint is invalid.")
-            }
-            endpoint = url
-        }
+        try authorization.check()
+        let endpoint = try batchEndpoint(settings)
         var configuration = BatchTranscriptionConfiguration(
             provider: settings.cloudTranscriptionProvider,
             endpoint: endpoint,
             apiKey: key,
             model: settings.cloudTranscriptionModel,
             language: settings.preferredLanguage == "auto" ? nil : settings.preferredLanguage,
-            prompt: activeSettings.terminologyProfile.preferredTerms.joined(separator: ", ")
+            prompt: settings.terminologyProfile.preferredTerms.joined(separator: ", ")
         )
         // Preferred terms reach every provider's hot-word mechanism:
         // Bailian's inline vocabulary (realtime and HTTP fallback), Soniox's
         // structured context, and Mistral's context_bias. Each client picks
         // the field that carries them.
-        configuration.preferredTerms = activeSettings.terminologyProfile.preferredTerms
-        let permit = privacyPermit
-        configuration.requestAuthorization = RequestAuthorization {
-            requiresCloudFallback ? permit?.canUseCloudFallback != false : permit?.isValid != false
-        }
+        configuration.preferredTerms = settings.terminologyProfile.preferredTerms
+        configuration.requestAuthorization = authorization
         if settings.cloudTranscriptionProvider == "mistral" {
             configuration.authorizationHeader = "x-api-key"
             configuration.authorizationPrefix = ""
         }
-        try Task.checkCancellation()
-        guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
-        return try await batchClient.transcribe(
-            wavData: WAVEncoder.pcm16Mono(pcm16),
-            configuration: configuration
-        )
+        return configuration
+    }
+
+    private func batchEndpoint(_ settings: AppSettings) throws -> URL {
+        let value: String
+        switch settings.cloudTranscriptionProvider {
+        case "bailian": value = BatchTranscriptionClient.bailianEndpoint.absoluteString
+        case "deepgram": value = "https://api.deepgram.com/v1/listen"
+        case "assemblyai": value = "https://api.assemblyai.com/v2/transcript"
+        case "soniox": value = "https://api.soniox.com/v1/transcriptions"
+        default: value = batchBaseURL(settings).trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/audio/transcriptions"
+        }
+        return try AppSettings.validatedServiceURL(value)
     }
 
     private func transcribeRecordedAudio(
@@ -971,11 +1066,7 @@ actor DictationCoordinator {
         guard await checkPrivacy(sessionID: sessionID) else { throw CancellationError() }
         if settings.useLocalTranscription {
             do {
-                return try await localRuntime.transcribe(
-                    pcm16: pcm16,
-                    settings: settings,
-                    prompt: terminologyPrompt(settings)
-                )
+                return try await localTranscribe(pcm16: pcm16, settings: settings, sessionID: sessionID)
             } catch {
                 await logger.write(
                     .warning,
@@ -1006,12 +1097,18 @@ actor DictationCoordinator {
             fallback.useLocalTranscription = true
             fallback.localTranscriptionProvider = .whisper
             fallback.whisperModel = settings.fallbackWhisperModel
-            return try await localRuntime.transcribe(
-                pcm16: pcm16,
-                settings: fallback,
-                prompt: terminologyPrompt(settings)
-            )
+            return try await localTranscribe(pcm16: pcm16, settings: fallback, sessionID: sessionID)
         }
+    }
+
+    private func localTranscribe(pcm16: Data, settings: AppSettings, sessionID: UUID) async throws -> String {
+        let trace = requestLedger?.trace(stage: "asr")
+        let text = try await localRuntime.transcribe(pcm16: pcm16, settings: settings,
+                                                   prompt: terminologyPrompt(settings), requestTrace: trace)
+        try Task.checkCancellation()
+        guard machine.snapshot.sessionID == sessionID else { throw CancellationError() }
+        trace?.adopt()
+        return text
     }
 
     private func terminologyPrompt(_ settings: AppSettings) -> String? {
@@ -1060,6 +1157,7 @@ actor DictationCoordinator {
         defaultModel: String = BailianRealtimeProvider.defaultModel
     ) -> RealtimeTranscriptionConfiguration {
         let permit = privacyPermit
+        realtimeRequestTrace = requestLedger?.trace(stage: "asr")
         return RealtimeTranscriptionConfiguration(
             apiKey: apiKey,
             model: realtimeModel(
@@ -1069,7 +1167,8 @@ actor DictationCoordinator {
             ),
             language: settings.preferredLanguage,
             preferredTerms: settings.terminologyProfile.preferredTerms,
-            requestAuthorization: RequestAuthorization { permit?.isValid != false }
+            requestAuthorization: RequestAuthorization { permit?.isValid != false },
+            requestTrace: realtimeRequestTrace
         )
     }
 
@@ -1147,6 +1246,8 @@ actor DictationCoordinator {
         guard machine.snapshot.sessionID == sessionID else { return }
         await stopAudioCapture()
         guard machine.snapshot.sessionID == sessionID else { return }
+        await retainFailedAudio(error, sessionID: sessionID)
+        guard machine.snapshot.sessionID == sessionID else { return }
         await resumePausedMedia()
         guard machine.snapshot.sessionID == sessionID else { return }
         if providerSessionID == sessionID { await provider?.cancel() }
@@ -1190,7 +1291,11 @@ actor DictationCoordinator {
         sensitivity = .inactive
         capture.discard()
         recoverableText = nil
+        retainedRecoveryPCM = nil
         persistenceTask = nil
+        requestLedger?.discard()
+        requestLedger = nil
+        realtimeRequestTrace = nil
         machine.reset()
         await publish()
         // A new session may already be on screen (error-display overlap);
@@ -1493,8 +1598,312 @@ private extension DictationCoordinator {
     }
 }
 
+// MARK: - Explicit recovery of one failed recording
+
+extension DictationCoordinator {
+    func recoverySnapshot() async -> RecoverySnapshot? {
+        if let recovery, recovery.snapshot.expiresAt <= Date() {
+            clearRecovery()
+            await publishRecovery()
+        }
+        return recovery?.snapshot
+    }
+
+    func discardRecovery(id: UUID) async {
+        guard recovery?.snapshot.id == id else { return }
+        recoverySuppressedOrigin = recovery?.snapshot.originSessionID
+        clearRecovery()
+        await publishRecovery()
+    }
+
+    func recoveryRoutes(id: UUID, settings: AppSettings, privacyRevision: Int) async throws -> [RecoveryRoute] {
+        _ = try await recoveryContext(id: id, settings: settings, revision: privacyRevision)
+        var routes: [RecoveryRoute] = []
+        for route in configuredRecoveryRoutes(settings) {
+            if route.kind == .local, let provider = LocalTranscriptionProvider(rawValue: route.provider) {
+                let status = await localRuntime.status(provider: provider, model: route.model)
+                if status.runtimeAvailable, status.modelAvailable { routes.append(route) }
+            } else {
+                // Availability checks never retain a key in the recovery slot.
+                let authorization = RequestAuthorization { true }
+                if (try? await makeBatchConfiguration(settings: settings, authorization: authorization)) != nil {
+                    routes.append(route)
+                }
+            }
+        }
+        _ = try await recoveryContext(id: id, settings: settings, revision: privacyRevision)
+        return routes
+    }
+
+    func retryRecovery(id: UUID, route: RecoveryRoute, settings: AppSettings, privacyRevision: Int) async throws {
+        let currentTarget = try await recoveryContext(id: id, settings: settings, revision: privacyRevision)
+        guard recovery?.snapshot.phase == .available, !machine.snapshot.phase.isActive else { throw RecoveryError.busy }
+        guard configuredRecoveryRoutes(settings).contains(route) else { throw RecoveryError.routeChanged }
+        guard let saved = recovery, !saved.pcm.isEmpty else { throw RecoveryError.unavailable }
+        let attemptID = UUID()
+        let ledger = saved.learningContext.map { origin in
+            var context = origin
+            var processing = settings
+            processing.useReasoningModel = false
+            processing.translationEnabled = false
+            processing.terminologyProfile.replacementRules = [:]
+            processing.useLocalTranscription = route.kind == .local
+            processing.allowCloudFallback = false
+            context.reasoningConfiguration = LearningRequestLedger.processingConfiguration(processing)
+            for index in context.requests.indices { context.requests[index].adopted = false }
+            return LearningRequestLedger(context: context)
+        }
+        let trace = ledger?.trace(stage: "asr", attemptID: attemptID)
+        recovery?.requestLedger = ledger
+        let permit = SessionPrivacyPermit { [weak self] in
+            Task { await self?.discardRecovery(id: id) }
+        }
+        recovery?.permit = permit
+        recovery?.snapshot.attemptID = attemptID
+        recovery?.snapshot.route = route
+        recovery?.snapshot.phase = .transcribing
+        recovery?.policy = settings
+        await publishRecovery()
+        let observation = await insertion.monitorPrivacy(for: currentTarget, permit: permit)
+        guard recovery?.snapshot.id == id, recovery?.snapshot.attemptID == attemptID, permit.isValid else {
+            await observation.stop()
+            throw CancellationError()
+        }
+        recovery?.observation = observation
+        let expiresAt = saved.snapshot.expiresAt
+        let authorization = RequestAuthorization { permit.isValid && Date() < expiresAt }
+        let pcm = saved.pcm
+        let operation = Task {
+            try authorization.check()
+            if route.kind == .local {
+                var local = settings
+                guard let provider = LocalTranscriptionProvider(rawValue: route.provider) else { throw RecoveryError.routeChanged }
+                let status = await self.localRuntime.status(provider: provider, model: route.model)
+                guard status.runtimeAvailable, status.modelAvailable else { throw RecoveryError.routeChanged }
+                local.useLocalTranscription = true
+                local.localTranscriptionProvider = provider
+                local.whisperModel = route.model
+                local.parakeetModel = route.model
+                local.qwenASRModel = route.model
+                local.allowCloudFallback = false
+                try authorization.check()
+                return try await self.localRuntime.transcribe(pcm16: pcm, settings: local, prompt: self.terminologyPrompt(local), requestTrace: trace)
+            }
+            var configuration = try await self.makeBatchConfiguration(settings: settings, authorization: authorization)
+            configuration.requestTrace = trace
+            try authorization.check()
+            return try await self.batchClient.transcribe(wavData: WAVEncoder.pcm16Mono(pcm), configuration: configuration)
+        }
+        let bounded = Task { try await Self.reasoningWithTimeout(operation, timeout: .seconds(90)) }
+        recoveryTask = bounded
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await bounded.value
+            } onCancel: { permit.revoke() }
+            let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            try authorization.check()
+            guard recovery?.snapshot.id == id, recovery?.snapshot.attemptID == attemptID else { throw CancellationError() }
+            guard !text.isEmpty else { throw DictationSessionError.noSpeech }
+            trace?.adopt(completed: !saved.snapshot.isPartial)
+            recovery?.learningContext = ledger?.snapshot(seal: true)
+            recovery?.pcm = Data()
+            recovery?.snapshot.previewText = text
+            recovery?.snapshot.phase = .preview
+            recoveryTask = nil
+            recovery?.observation = nil
+            await observation.stop()
+            await publishRecovery()
+        } catch {
+            guard recovery?.snapshot.id == id, recovery?.snapshot.attemptID == attemptID else { throw CancellationError() }
+            recoveryTask = nil
+            recovery?.observation = nil
+            recovery?.learningContext = ledger?.snapshot(seal: true)
+            if error is CancellationError || !permit.isValid || Date() >= expiresAt {
+                clearRecovery()
+            } else {
+                permit.invalidate()
+                recovery?.snapshot.phase = .available
+                recovery?.failure = error
+                recovery?.snapshot.failureMessage = AppLocalization.error(error, language: settings.uiLanguage)
+            }
+            await observation.stop()
+            await publishRecovery()
+            throw error
+        }
+    }
+
+    func saveRecoveryPreview(id: UUID, settings: AppSettings, privacyRevision: Int) async throws -> TranscriptionRecord {
+        _ = try await recoveryContext(id: id, settings: settings, revision: privacyRevision)
+        guard settings.historyEnabled else { throw RecoveryError.historyDisabled }
+        guard let recovery, recovery.snapshot.phase == .preview, let text = recovery.snapshot.previewText else { throw RecoveryError.unavailable }
+        if let record = recovery.savedRecord { return record }
+        if let recoverySaveTask {
+            let record = try await recoverySaveTask.value
+            guard self.recovery?.snapshot.id == id else { throw CancellationError() }
+            return record
+        }
+        let history = history
+        let permit = recovery.permit
+        let expiresAt = recovery.snapshot.expiresAt
+        let completion = recovery.snapshot.isPartial ? "partial" : "complete"
+        let learningContext = recovery.learningContext
+        let task = Task {
+            try await history.save(text: text, rawText: text, completion: completion, learningContext: learningContext,
+                                   canSaveLearning: { permit?.canLearn == true }, canSave: { permit?.isValid == true && Date() < expiresAt })
+        }
+        recoverySaveTask = task
+        do {
+            let record = try await task.value
+            guard self.recovery?.snapshot.id == id else { throw CancellationError() }
+            self.recovery?.savedRecord = record
+            self.recovery?.snapshot.savedRecordID = record.id
+            recoverySaveTask = nil
+            await publishRecovery()
+            return record
+        } catch {
+            if self.recovery?.snapshot.id == id { recoverySaveTask = nil }
+            throw error
+        }
+    }
+
+    func copyRecoveryPreview(id: UUID, settings: AppSettings, privacyRevision: Int) async throws {
+        let currentTarget = try await recoveryContext(id: id, settings: settings, revision: privacyRevision)
+        guard let recovery, recovery.snapshot.phase == .preview, let text = recovery.snapshot.previewText else { throw RecoveryError.unavailable }
+        let permit = recovery.permit
+        let expiresAt = recovery.snapshot.expiresAt
+        let insertion = insertion
+        try await MainActor.run {
+            guard permit?.isValid == true, Date() < expiresAt,
+                  insertion.streamingTargetStillMatches(currentTarget), !insertion.secureInputActive() else { throw CancellationError() }
+            insertion.copyToClipboard(text)
+        }
+    }
+}
+
+private extension DictationCoordinator {
+    func recoveryContext(id: UUID, settings: AppSettings, revision: Int) async throws -> TextInsertionTarget? {
+        guard !tearingDown, !machine.snapshot.phase.isActive else { throw RecoveryError.busy }
+        guard revision >= newestPrivacyRevision else { throw RecoveryError.routeChanged }
+        updatePrivacyPolicy(settings, revision: revision)
+        if let latest = newestPrivacyPolicy {
+            guard !Self.privacyTightened(from: settings, to: latest),
+                  configuredRecoveryRoutes(settings) == configuredRecoveryRoutes(latest) else { throw RecoveryError.routeChanged }
+        }
+        guard let recovery, recovery.snapshot.id == id, Date() < recovery.snapshot.expiresAt else {
+            if recovery?.snapshot.id == id { clearRecovery(); await publishRecovery() }
+            throw RecoveryError.unavailable
+        }
+        guard !SensitivityGate(target: recovery.source, settings: settings).isProtectedSession else {
+            await discardRecovery(id: id)
+            throw SessionPrivacyError.contextChanged
+        }
+        try settings.validateEndpoints()
+        let currentTarget = await insertion.captureTarget()
+        guard self.recovery?.snapshot.id == id, !tearingDown, !machine.snapshot.phase.isActive,
+              revision >= newestPrivacyRevision else { throw CancellationError() }
+        let matches = await insertion.streamingTargetStillMatches(currentTarget)
+        guard self.recovery?.snapshot.id == id, Date() < recovery.snapshot.expiresAt else { throw RecoveryError.unavailable }
+        guard matches, !SensitivityGate(target: currentTarget, settings: settings).isProtectedSession else {
+            await discardRecovery(id: id)
+            throw SessionPrivacyError.contextChanged
+        }
+        return currentTarget
+    }
+
+    func clearRecovery() {
+        recovery?.requestLedger?.discard()
+        recovery?.permit?.invalidate()
+        if let observation = recovery?.observation { Task { await observation.stop() } }
+        recovery = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoverySaveTask?.cancel()
+        recoverySaveTask = nil
+        recoveryExpiryTask?.cancel()
+        recoveryExpiryTask = nil
+    }
+
+    func publishRecovery() async {
+        recoveryPublishRevision += 1
+        let revision = recoveryPublishRevision
+        let snapshot = recovery?.snapshot
+        await onRecovery?(snapshot, revision)
+    }
+
+    func retainFailedAudio(_ error: Error, sessionID: UUID) async {
+        guard !tearingDown, recoverySuppressedOrigin != sessionID, cancellingSessionID != sessionID,
+              privacyPermit?.isValid == true, !sensitivity.isProtectedSession,
+              newestPrivacyPolicy.map({ !Self.privacyTightened(from: activeSettings, to: $0) }) != false,
+              !(error is CancellationError), !(error is SessionPrivacyError), !(error is TextInsertionError),
+              (error as? DictationSessionError) != .noSpeech else { return }
+        if retainedRecoveryPCM == nil, capture.count > 0 {
+            captureInterrupted = captureInterrupted || capture.incomplete
+            let captured = capture.take()
+            speechGate = captured.gate
+            retainedRecoveryPCM = captured.pcm
+        }
+        guard speechGate.speechDetectedEver, let pcm = retainedRecoveryPCM, !pcm.isEmpty else { return }
+        retainedRecoveryPCM = nil
+        clearRecovery()
+        let now = Date()
+        let id = UUID()
+        let source = target.map { TextInsertionTarget(processIdentifier: $0.processIdentifier, bundleIdentifier: $0.bundleIdentifier,
+                                                      applicationName: $0.applicationName, isSecureInput: $0.isSecureInput) }
+        recovery = RecoveryAudio(snapshot: RecoverySnapshot(
+            id: id, originSessionID: sessionID, createdAt: now, expiresAt: now.addingTimeInterval(recoveryLifetime),
+            durationSeconds: Double(pcm.count) / 32_000, isPartial: captureInterrupted,
+            failureMessage: AppLocalization.error(error, language: activeSettings.uiLanguage)
+        ), pcm: pcm, source: source, policy: newestPrivacyPolicy ?? activeSettings, failure: error,
+                                 learningContext: requestLedger?.snapshot())
+        let lifetime = recoveryLifetime
+        recoveryExpiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(lifetime)) } catch { return }
+            await self?.discardRecovery(id: id)
+        }
+        await publishRecovery()
+    }
+
+    static func privacyTightened(from old: AppSettings, to new: AppSettings) -> Bool {
+        (old.historyEnabled && !new.historyEnabled)
+            || (old.correctionLearningEnabled && !new.correctionLearningEnabled)
+            || (!old.sensitiveAppProtectionEnabled && new.sensitiveAppProtectionEnabled)
+            || !Set(new.correctionExcludedApplications).isSubset(of: Set(old.correctionExcludedApplications))
+            || (old.allowCloudFallback && !new.allowCloudFallback)
+            || (old.allowSensitiveAppCloudReasoning && !new.allowSensitiveAppCloudReasoning)
+            || (!old.useLocalTranscription && new.useLocalTranscription)
+    }
+
+    func configuredRecoveryRoutes(_ settings: AppSettings) -> [RecoveryRoute] {
+        let provider = settings.localTranscriptionProvider
+        let model: String
+        switch provider {
+        case .whisper: model = settings.whisperModel
+        case .parakeet: model = settings.parakeetModel.isEmpty ? "parakeet-tdt-0.6b-v3" : settings.parakeetModel
+        case .qwen: model = settings.qwenASRModel
+        }
+        var routes = [RecoveryRoute(kind: .local, provider: provider.rawValue, model: model, host: "localhost", endpoint: "local:\(provider.rawValue)")]
+        if settings.allowLocalFallback {
+            let fallback = RecoveryRoute(kind: .local, provider: "whisper", model: settings.fallbackWhisperModel, host: "localhost", endpoint: "local:whisper")
+            if !routes.contains(fallback) { routes.append(fallback) }
+        }
+        if !settings.useLocalTranscription || settings.allowCloudFallback,
+           providerHasBatchEndpoint(settings.cloudTranscriptionProvider), let endpoint = try? batchEndpoint(settings) {
+            let cloudModel = BatchTranscriptionClient.resolvedModel(provider: settings.cloudTranscriptionProvider, configured: settings.cloudTranscriptionModel)
+            if !cloudModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                routes.append(RecoveryRoute(kind: .cloud, provider: settings.cloudTranscriptionProvider, model: cloudModel,
+                                            host: endpoint.host ?? "", endpoint: endpoint.absoluteString))
+            }
+        }
+        return routes
+    }
+}
+
 #if DEBUG
 extension DictationCoordinator {
+    func setTestRecoveryLifetime(_ seconds: TimeInterval) { recoveryLifetime = seconds }
+    func retainedRecoveryByteCountForTesting() -> Int { recovery?.pcm.count ?? 0 }
+    func hasPendingRecoverySaveForTesting() -> Bool { recoverySaveTask != nil }
+    func recoveryLearningContextForTesting() -> LearningSessionContext? { recovery?.learningContext }
     func setTestStopTimeout(_ timeout: Duration) { stopTimeout = timeout }
     func hasPendingPersistenceForTesting() -> Bool { persistenceTask != nil }
     func privacyPermitForTesting() -> SessionPrivacyPermit? { privacyPermit }

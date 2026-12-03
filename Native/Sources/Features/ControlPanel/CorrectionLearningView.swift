@@ -89,7 +89,7 @@ struct CorrectionLearningSection: View {
             }
         }
         .confirmationDialog("learning.clear.title", isPresented: $showClearConfirmation, titleVisibility: .visible) {
-            Button("learning.clear", role: .destructive) { Task { await learning.clear() } }
+            Button("learning.clear", role: .destructive) { Task { await environment.clearLearningAndRefreshMetrics() } }
             Button("common.cancel", role: .cancel) {}
         } message: { Text("learning.clear.body") }
 

@@ -22,6 +22,7 @@ enum AppLocalization {
             format(key, language: language, String(LogRedactor.redact(value).prefix(300)))
         }
         switch error {
+        case let error as RecoveryError: return message(error.localizationKey)
         case is SessionPrivacyError: return message("error.privacyContextChanged")
         case is SettingsValidationError: return message("error.invalidEndpoint")
         case is SettingsRepositoryError: return message("error.settingsStore")
@@ -40,6 +41,8 @@ enum AppLocalization {
             case .historyMissing: return message("learning.error.historyMissing")
             case .excludedSource: return message("learning.error.excludedSource")
             case .insufficientContext: return message("learning.error.context")
+            case .invalidReview: return message("learning.error.reviewRange")
+            case .staleReview: return message("learning.error.reviewStale")
             }
         case let error as AudioCaptureError:
             switch error {

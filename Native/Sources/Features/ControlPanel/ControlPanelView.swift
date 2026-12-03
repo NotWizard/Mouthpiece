@@ -50,6 +50,7 @@ struct ControlPanelView: View {
     @AppStorage("controlPanel.selectedSection") private var storedSelection = ControlPanelSection.usage.rawValue
     // P3-1: Reduce Motion 打开时侧栏选中态切换不再走 160ms ease-out。
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showingRecovery = false
 
     var body: some View {
         Group {
@@ -96,15 +97,21 @@ struct ControlPanelView: View {
         }
         // Errors remain available until dismissed, including failures the user missed in the capsule.
         .overlay(alignment: .bottom) {
-            if let message = environment.operationError {
-                feedbackToast(message, symbol: "exclamationmark.triangle.fill", color: .orange,
-                              dismiss: environment.dismissOperationError)
-            } else if let outcome = environment.lastInsertionOutcome {
-                feedbackToast(AppLocalization.string(outcome.detailKey, language: environment.settings.uiLanguage),
-                              symbol: outcome == .confirmedAccessibility ? "checkmark.circle" : "paperplane",
-                              color: .secondary, dismiss: environment.dismissInsertionNotice)
+            VStack(spacing: 0) {
+                if let message = environment.operationError {
+                    feedbackToast(message, symbol: "exclamationmark.triangle.fill", color: .orange,
+                                  dismiss: environment.dismissOperationError)
+                } else if let outcome = environment.lastInsertionOutcome {
+                    feedbackToast(AppLocalization.string(outcome.detailKey, language: environment.settings.uiLanguage),
+                                  symbol: outcome == .confirmedAccessibility ? "checkmark.circle" : "paperplane",
+                                  color: .secondary, dismiss: environment.dismissInsertionNotice)
+                }
+                if let recovery = environment.recovery {
+                    RecordingRecoveryNotice(snapshot: recovery) { showingRecovery = true }
+                }
             }
         }
+        .sheet(isPresented: $showingRecovery) { RecordingRecoverySheet() }
     }
 
     // P2-14: the degraded startup state. `initialize()` failing leaves the

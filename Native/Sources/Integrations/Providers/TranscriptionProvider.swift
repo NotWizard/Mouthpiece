@@ -8,6 +8,7 @@ struct RealtimeTranscriptionConfiguration: Equatable, Sendable {
     var silenceDurationMilliseconds: Int
     var preferredTerms: [String]
     var requestAuthorization: RequestAuthorization?
+    var requestTrace: LearningRequestTrace?
 
     init(
         apiKey: String,
@@ -16,7 +17,8 @@ struct RealtimeTranscriptionConfiguration: Equatable, Sendable {
         language: String? = nil,
         silenceDurationMilliseconds: Int = 400,
         preferredTerms: [String] = [],
-        requestAuthorization: RequestAuthorization? = nil
+        requestAuthorization: RequestAuthorization? = nil,
+        requestTrace: LearningRequestTrace? = nil
     ) {
         self.apiKey = apiKey
         self.model = model
@@ -25,6 +27,7 @@ struct RealtimeTranscriptionConfiguration: Equatable, Sendable {
         self.silenceDurationMilliseconds = max(200, silenceDurationMilliseconds)
         self.preferredTerms = preferredTerms
         self.requestAuthorization = requestAuthorization
+        self.requestTrace = requestTrace
     }
 }
 
@@ -145,4 +148,5 @@ struct BatchTranscriptionConfiguration: Sendable {
     /// providers keep using `prompt`.
     var preferredTerms: [String] = []
     var requestAuthorization: RequestAuthorization?
+    var requestTrace: LearningRequestTrace?
 }

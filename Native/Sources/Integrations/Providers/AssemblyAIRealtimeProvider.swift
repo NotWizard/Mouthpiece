@@ -57,7 +57,8 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
             URLQueryItem(name: "format_turns", value: "true"),
         ]
         query.append(URLQueryItem(name: "speech_model", value: configuration.model.isEmpty ? "universal-3-6-pro" : configuration.model))
-        if let keyterms = Self.keytermsQueryValue(for: configuration.preferredTerms) {
+        let keyterms = Self.keytermsQueryValue(for: configuration.preferredTerms)
+        if let keyterms {
             query.append(URLQueryItem(name: "keyterms_prompt", value: keyterms))
         }
         components.queryItems = query
@@ -69,6 +70,10 @@ actor AssemblyAIRealtimeProvider: RealtimeTranscriptionProvider {
         let socket = session.webSocketTask(with: request)
         self.socket = socket
         try requestAuthorization?.check()
+        let terms = keyterms.flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+        configuration.requestTrace?.submitted(provider: "assemblyai", model: configuration.model.isEmpty ? "universal-3-6-pro" : configuration.model,
+            language: nil, terms: terms, requestedTerms: configuration.preferredTerms, mechanism: "keyterms_prompt")
         socket.resume()
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(socket, generation: generation)

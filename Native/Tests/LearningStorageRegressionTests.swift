@@ -334,7 +334,7 @@ final class LearningStorageRegressionTests: XCTestCase {
             let (url, corrections) = try legacySourceDatabase(version: version)
             let repository = try HistoryRepository(databaseURL: url)
             addTeardownBlock { try await repository.close() }
-            XCTAssertEqual(try integerQuery("PRAGMA user_version", at: url), 3)
+            XCTAssertEqual(try integerQuery("PRAGMA user_version", at: url), 4)
             let stored = try await repository.correctionSamples(pendingOnly: false)
             XCTAssertEqual(stored, corrections)
             let summary = try await repository.correctionSummary(excludedApplications: ["com.synthetic.blocked"])
@@ -377,7 +377,7 @@ final class LearningStorageRegressionTests: XCTestCase {
     func testNewerHistoryVersionIsRejectedWithoutChangingDatabase() async throws {
         let (repository, url) = try database()
         try await repository.close()
-        try sql("PRAGMA user_version=4", at: url)
+        try sql("PRAGMA user_version=5", at: url)
         let original = try Data(contentsOf: url)
         do {
             let unexpected = try HistoryRepository(databaseURL: url)
@@ -387,7 +387,7 @@ final class LearningStorageRegressionTests: XCTestCase {
             XCTAssertTrue(message.contains("newer Mouthpiece"))
         }
         XCTAssertEqual(try Data(contentsOf: url), original)
-        XCTAssertEqual(try integerQuery("PRAGMA user_version", at: url), 4)
+        XCTAssertEqual(try integerQuery("PRAGMA user_version", at: url), 5)
     }
 
     private func integerQuery(_ query: String, at url: URL) throws -> Int {

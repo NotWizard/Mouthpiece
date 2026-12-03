@@ -16,9 +16,11 @@ struct RequestAuthorization: Equatable, Sendable {
 }
 
 extension URLSessionWebSocketTask {
-    func send(_ message: Message, authorization: RequestAuthorization?) async throws {
+    func send(_ message: Message, authorization: RequestAuthorization?,
+              onSubmit: @Sendable () -> Void = {}) async throws {
         try Task.checkCancellation()
         try authorization?.check()
+        onSubmit()
         try await send(message)
     }
 }

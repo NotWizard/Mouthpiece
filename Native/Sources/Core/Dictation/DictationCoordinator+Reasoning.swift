@@ -101,11 +101,12 @@ extension DictationCoordinator {
         text: String,
         settings: AppSettings,
         target: TextInsertionTarget?,
+        requestTrace: LearningRequestTrace? = nil,
         isAuthorized: @escaping @Sendable () -> Bool = { true }
 ) -> Task<String, Error> {
         let operation = Task {
             guard isAuthorized() else { throw CancellationError() }
-            return try await service.process(text, settings: settings, target: target, isAuthorized: isAuthorized)
+            return try await service.process(text, settings: settings, target: target, requestTrace: requestTrace, isAuthorized: isAuthorized)
         }
         return Task { try await reasoningWithTimeout(operation) }
     }

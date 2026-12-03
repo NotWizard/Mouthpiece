@@ -14,12 +14,15 @@ final class SessionPrivacyPermit: @unchecked Sendable {
     private var valid = true
     private var historyAllowed = true
     private var cloudFallbackAllowed = true
+    private var learningAllowed = true
     private let onRevoked: @Sendable () -> Void
 
     init(onRevoked: @escaping @Sendable () -> Void) { self.onRevoked = onRevoked }
     var isValid: Bool { lock.withLock { valid } }
     var canPersist: Bool { lock.withLock { valid && historyAllowed } }
     func disableHistory() { lock.withLock { historyAllowed = false } }
+    var canLearn: Bool { lock.withLock { valid && historyAllowed && learningAllowed } }
+    func disableLearning() { lock.withLock { learningAllowed = false } }
     var canUseCloudFallback: Bool { lock.withLock { valid && cloudFallbackAllowed } }
     func disableCloudFallback() { lock.withLock { cloudFallbackAllowed = false } }
 

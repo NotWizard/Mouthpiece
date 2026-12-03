@@ -44,7 +44,12 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
             await self?.receiveLoop(socket, generation: generation)
         }
         let config = Self.configurationPayload(for: configuration)
-        try await sendJSON(config, socket: socket)
+        try requestAuthorization?.check()
+        let terms = (config["context"] as? [String: Any])?["terms"] as? [String] ?? []
+        try await sendJSON(config, socket: socket, onSubmit: {
+            configuration.requestTrace?.submitted(provider: "soniox", model: configuration.model,
+                language: configuration.language, terms: terms, requestedTerms: configuration.preferredTerms, mechanism: "context.terms")
+        })
         try ensureCurrent(socket: socket, generation: generation)
         // Audit C6: confirm the connection before reporting success so a bad
         // key or rejected upgrade fails here instead of mid-session. Soniox
@@ -213,9 +218,10 @@ actor SonioxRealtimeProvider: RealtimeTranscriptionProvider {
         }
     }
 
-    private func sendJSON(_ value: [String: Any], socket: URLSessionWebSocketTask) async throws {
+    private func sendJSON(_ value: [String: Any], socket: URLSessionWebSocketTask,
+                          onSubmit: @Sendable () -> Void = {}) async throws {
         let data = try JSONSerialization.data(withJSONObject: value)
-        try await socket.send(.string(String(decoding: data, as: UTF8.self)), authorization: requestAuthorization)
+        try await socket.send(.string(String(decoding: data, as: UTF8.self)), authorization: requestAuthorization, onSubmit: onSubmit)
     }
 
     private func appendPending(_ data: Data) {
