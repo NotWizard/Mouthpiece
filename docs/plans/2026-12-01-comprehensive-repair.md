@@ -61,7 +61,7 @@
 | F38 | 当前草稿测试 | frontend + root | 源码已验 | 提示词预览使用当前 draft，取消不覆盖已保存设置；回归通过。 |
 | F39 | 可行动持久反馈 | frontend + root | 本地已验 | 分析独立撤权并保留采集，持久化3次自动预算/错误分类/人工恢复，坏预算仅暂停分析；11项学习专项及三语反馈通过。 |
 | F40 | provider 草稿归属 | frontend + root | 源码已验 | provider 所属草稿/model 记忆、异步加载和切换回归通过。 |
-| F41 | CI/测试隔离/硬件入口 | root | 待新矩阵 | 82627ee3的Intel390/390与Release编译通过，两个ARM因hosted容量未分配取消。本批新增33项、门槛423；运行时改动提前冻结与验依赖，待当前提交完整矩阵。 |
+| F41 | CI/测试隔离/硬件入口 | root | 待新矩阵 | 8135ddd3的macOS15/Intel均423/423，Intel Release与lint成功。macOS26在Qwen前置入口因Git0644直接执行失败；已改为与正式链一致的Bash调用，须新提交完整矩阵。 |
 | F42 | 共同门禁/不可变发布 | root | 待发布 | v2.2.3取消、v2.2.4构建解释器失败，均未公开产物且标签不移动；当前2.2.5继续走完整门禁。草稿/回读/公开资产不可变mock通过，实际发布待验。 |
 | F43 | 前进式回退/签名验包 | root | 部分验证 | 归档公钥真实 Ed25519 验证与篡改回归通过；A→B→更高 build 回退链待实包演练。 |
 | F44 | 签名/依赖/平台矩阵 | root + providers | 待产物 | 稳定自签名方案保持，未声称 Apple 公证；签名双架构、最低系统和安装/更新矩阵待验。 |
@@ -180,3 +180,9 @@ v2.2.4 的 Release 47165273120 三平台验证各390项通过，两个构建在 
 `5442dd2c` 已推送。其CI `47202355336` 的macOS15完成423项，仅1个UI等待断言失败；测试将数据库缓存更新误作实际编辑框清空完成。追补仅等待真实界面结果，仍保持原断言/两秒时限；7项本地UI和10次目标流程重复通过。另将Qwen预先冻结改为每个非tag macOS26源码候选执行，避免失败运行之后的仅测试提交漏掉先前未跑的运行时检查。生产Swift与423门槛保持不变，发布前仍须新提交完整矩阵。
 
 47202355336最终failure：Intel423/423且Release编译通过；macOS26和lint均因hosted容量未分配而取消。分别保留测试失败与基础设施取消的证据，新追补提交继续走全部门禁。
+
+## 2026-12-04 运行时CI入口与发布资源追补
+
+`8135ddd3` 的CI `47205469845` 第一轮macOS15和Intel均423/423、无失败或跳过，Intel Release编译通过；macOS26/lint因hosted容量取消。仅重试未完成项后lint成功，macOS26在Qwen前置构建报Permission denied，尚未执行模型构建和Swift测试。Git记录该辅助脚本为0644，正式下载链原本使用Bash；CI入口已统一显式Bash，不修改权限掩盖差异。
+
+发布阶段另仅将publish任务改到Intel，保留ARM测试、构建、最低系统及全部needs/验签/回读步骤。固定Sparkle归档及工具切片已核对，三个工具以Rosetta执行Intel切片的help成功；实际公钥验包程序的Intel版本接受有效签名并拒绝篡改。这里不冒称Intel hosted发布已成功。lint现有Homebrew安装路径缺Intel bottle支持证据，保持原runner。证据为 `artifacts/repair-2026-12-04/publish-runner-evidence.json`、`publish-tools-intel-execution.json` 和 `residual-fixes/publish-intel/verification.json`。

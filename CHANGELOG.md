@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 源CI与正式发布链一致，通过Bash调用未设可执行位的Qwen辅助构建脚本，修复干净检出时前置构建直接报Permission denied的问题。
+- Invoke the Qwen build helper through Bash in source CI, matching the release pipeline and fixing permission denial in a clean checkout.
+- 发布上传阶段改用Intel runner处理两架构归档，减少对ARM runner的额外占用；签名构建、最低系统验证、归档公钥验签和资产回读门禁保持不变。固定Sparkle工具已核对双架构兼容性，正式Intel发布结果仍由流水线验证。
+- Run publication on an Intel runner to avoid an additional ARM allocation while retaining signed builds, minimum-system checks, public-key verification and asset readback. Verify compatibility of the pinned Sparkle tools; the release workflow remains responsible for validating actual publication.
 - 词库界面验收等待实际输入框清空、恢复可编辑及改名/还原完成，不以数据库缓存发布作为界面完成；保留原断言与两秒预算。每个非tag的macOS26源码候选都执行Qwen冻结与依赖检查，防止失败运行后的仅测试提交跳过未执行的运行时验证。
 - Wait for actual dictionary UI completion while retaining assertions and the two-second deadline. Verify Qwen packaging for every non-tag macOS26 source candidate so a later test-only push cannot skip runtime changes left unverified by an earlier failed run.
 - 手动词库增、改、删在事务内使用最新词库，避免连续输入或同期批准被旧列表覆盖；界面等待实际保存成功，失败保留草稿，有未确认拼写时阻止批量收录。

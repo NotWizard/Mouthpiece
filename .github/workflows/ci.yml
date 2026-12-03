@@ -42,7 +42,7 @@ jobs:
       - name: Verify Qwen packaging before a release tag
         if: matrix.runner == 'macos-26' && !startsWith(github.ref, 'refs/tags/')
         run: |
-          scripts/build-qwen-runtime.sh "$RUNNER_TEMP/qwen-candidate"
+          bash scripts/build-qwen-runtime.sh "$RUNNER_TEMP/qwen-candidate"
           python3 -I scripts/verify-runtime-dependencies.py "$RUNNER_TEMP/qwen-candidate" arm64
 
       - name: Select Xcode 26.3 on macOS 15

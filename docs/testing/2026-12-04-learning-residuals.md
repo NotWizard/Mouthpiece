@@ -40,3 +40,11 @@ CI `47202355336` 的macOS15实际执行423项，只有忙碌保存用例的清�
 追补后本地7项真实控件测试全部通过，忙碌保存单项另在10个全新进程重复通过。日志为 `residual-fixes/ui-commit-boundary-all.log` 与 `ui-commit-boundary-repeat-*.log`。这些本地证据仍不能替代新提交的三平台完整CI。
 
 该运行最终为failure：Intel实际423/423、失败/跳过/预期失败均为0，且Release编译通过；macOS26和lint未取得hosted runner，被平台取消并明确标注容量约束。macOS15的测试失败与这两个基础设施取消分别记录，未将Intel绿色扩大为整体通过。完整日志在 `residual-fixes/ci-{macos15,intel}-47202355336.log`。
+
+## 8135ddd3 的入口反馈
+
+CI `47205469845` 的macOS15和Intel均423/423，原界面失败已转绿，Intel Release编译通过。第二次attempt保留成功结果、仅重试未完成任务，lint通过；macOS26在前置检查直接调用Git模式0644的 `build-qwen-runtime.sh` 时Permission denied，未开始实际冻结或测试。正式发布链的同一脚本一直通过Bash调用，现将CI入口对齐，不变更脚本源码或Git模式。日志在 `residual-fixes/ci-macos26-47205469845-attempt2.log`；已逐项检查其它CI/Release直接调用脚本的Git可执行位，未发现第二个同类入口。
+
+独立Agent从 `git archive 8135ddd3` 导出运行时源码和必要脚本，保留0644权限；旧CI原文入口再次Permission denied，新CI原文两行通过，耗时52.015秒、峰值树RSS375.14MiB。实际执行无模型HTTP、冻结、CLI help与27个Mach-O检查，源码摘要及权限未变，没有模型下载、推理或遗留自有进程。完整证据在 `artifacts/repair-2026-12-04/ci-qwen-entrypoint/`。这证明调用方式修复，不替代下一提交的hosted完整矩阵。
+
+发布上传任务选择Intel的依据另见 `artifacts/repair-2026-12-04/publish-runner-evidence.json`。本机Rosetta执行三个固定Sparkle工具的Intel切片成功，生产验包脚本交叉编译Intel后通过有效/篡改签名验证；新临时签名私钥仅在内存，没有更换发布身份。ARM构建/测试/最低系统和发布依赖保持原样，最终仍须实际hosted流水线与公开资产回读。
