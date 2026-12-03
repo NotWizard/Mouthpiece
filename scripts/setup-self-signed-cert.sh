@@ -89,8 +89,8 @@ chmod 600 "${CERT_DIR}/signing.p12" \
           "${CERT_DIR}/signing.p12.base64"
 
 echo "▸ Verifying cert has codeSigning EKU..."
-if openssl x509 -in "${CERT_DIR}/signing.crt" -noout -ext extendedKeyUsage 2>/dev/null \
-   | grep -q "Code Signing"; then
+if CERTIFICATE_USAGE=$(openssl x509 -in "${CERT_DIR}/signing.crt" -noout -ext extendedKeyUsage 2>/dev/null) &&
+   grep -q "Code Signing" <<< "$CERTIFICATE_USAGE"; then
   echo "  ✓ codeSigning EKU present"
 else
   echo "  ✗ codeSigning EKU missing -- this won't sign"

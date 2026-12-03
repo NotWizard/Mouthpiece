@@ -28,8 +28,8 @@ codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 codesign --verify --strict \
   -R="identifier \"com.mouthpiece.app\" and certificate root = H\"$EXPECTED_SHA1\"" \
   "$APP_PATH"
-codesign -d --entitlements :- "$APP_PATH" 2>/dev/null \
-  | grep -q '<key>com.apple.security.cs.disable-library-validation</key><true/>'
+APP_ENTITLEMENTS=$(codesign -d --entitlements :- "$APP_PATH" 2>/dev/null)
+grep -q '<key>com.apple.security.cs.disable-library-validation</key><true/>' <<< "$APP_ENTITLEMENTS"
 test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP_PATH/Contents/Info.plist")" = "15.0"
 lipo "$EXECUTABLE" -verify_arch "$EXPECTED_ARCH"
 

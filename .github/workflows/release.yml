@@ -72,10 +72,11 @@ jobs:
           key: runtime-smoke-models-v1-${{ matrix.arch }}
           restore-keys: runtime-smoke-models-v1-
 
-      - name: Install pinned Python for bundled Qwen runtime
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12.13'
+      - name: Install pinned build Python
+        run: |
+          BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "${{ matrix.arch }}")
+          dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
+          echo "QWEN_BUILD_PYTHON=$BUILD_PYTHON_BIN" >> "$GITHUB_ENV"
 
       - name: Import stable self-signing identity
         env:
@@ -133,9 +134,11 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12.13'
+      - name: Install pinned build Python
+        run: |
+          BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "${{ matrix.arch }}")
+          dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
+          echo "QWEN_BUILD_PYTHON=$BUILD_PYTHON_BIN" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: Mouthpiece-${{ matrix.arch }}

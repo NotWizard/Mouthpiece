@@ -70,11 +70,11 @@ def free_port():
         return listener.getsockname()[1]
 
 
-def request(url, key=None, data=None, headers=None):
+def request(url, key=None, data=None, headers=None, method=None):
     fields = dict(headers or {})
     if key:
         fields["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(url, data=data, headers=fields)
+    req = urllib.request.Request(url, data=data, headers=fields, method=method)
     try:
         with urllib.request.urlopen(req, timeout=180 if data else 2) as response:
             return response.status, response.read(1024 * 1024)
@@ -204,5 +204,10 @@ with tempfile.TemporaryDirectory(prefix="mouthpiece-runtime-smoke-") as temporar
             base = f"http://127.0.0.1:{port}"
             ready(process, base + "/v1/models", key)
             assert request(base + "/v1/models")[0] == 401
+            assert request(base + "/v1/models", headers={"Origin": "https://example.invalid"})[0] == 401
+            for origin in ("https://example.invalid", "null", ""):
+                assert request(base + "/v1/models", key, headers={"Origin": origin})[0] == 401
+            assert request(base + "/v1/audio/transcriptions", key, data=b"rejected", headers={"Origin": "https://example.invalid"})[0] == 401
+            assert request(base + "/v1/audio/transcriptions", headers={"Origin": "https://example.invalid", "Access-Control-Request-Method": "POST"}, method="OPTIONS")[0] == 401
             print("Qwen offline authenticated speech:", transcript(base + "/v1/audio/transcriptions", key, audio), flush=True)
 print("PASS: packaged runtime authorization, offline inference, private IPC and synthetic speech.")

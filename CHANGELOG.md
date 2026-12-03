@@ -7,12 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.2.4] - 2026-12-04
-
-本版本包含下列新增修复及未公开发布的 2.2.3 候选变更；各批次历史验证数保留，最终必需 CI 门槛为 390 项。
-
-This version includes the changes below and the unpublished 2.2.3 candidate. Historical batch counts are retained; the final required CI floor is 390 tests.
-
 ### Added
 
 - 失败录音提供单槽、五分钟内存恢复入口：显示具体本地模型或云端目的地，由用户显式重试；结果先预览，复制与保存分开操作。到期、取消、新录音、退出及隐私收紧会清除恢复槽，设备中断仍标为部分结果。
@@ -22,6 +16,14 @@ This version includes the changes below and the unpublished 2.2.3 candidate. His
 
 ### Fixed
 
+- 架构、证书用途和 entitlement 检查先完整取得命令输出再匹配，消除 pipefail 与 grep 提前退出的竞态；原有失败门禁保持不变，未生成或更换证书。
+- Capture complete command output before checking architecture, certificate usage and entitlements, removing early-grep pipefail races while retaining failure gates. No certificate is generated or replaced.
+- 按固定 Qwen 模型 revision 的文件清单校正 0.6B/1.7B 的显示大小及空间预检基数为约 1.9/4.7 GB，避免沿用低估的 1.2/3.4 GB；保留原有两倍空间预留规则。
+- Correct the displayed sizes and disk-preflight bases for the pinned Qwen 0.6B/1.7B snapshots to approximately 1.9/4.7 GB instead of underestimated 1.2/3.4 GB values, retaining the existing two-times-space rule.
+- 修正 macOS 打包解释器来源：使用固定 CPython 3.12.16 / python-build-standalone 20261201 归档，校验双架构二进制及许可证源码摘要，在隔离前缀中安装；源码 CI、正式构建、最低系统验包和定时检查使用同一安装入口。Qwen 重新冻结并保留完整依赖锁定与原生库许可证。
+- Use pinned CPython 3.12.16 / python-build-standalone 20261201 archives for macOS packaging, verify architecture-specific binaries and license sources, and install into isolated prefixes. Share the installer across source CI, release builds, minimum-system checks and scheduled validation; refreeze Qwen with locked dependencies and native-library notices.
+- Qwen 本地服务拒绝携带 Origin 的 HTTP 请求，保留无 Origin 客户端的 Bearer 认证与离线识别；实际打包验收覆盖正确密钥、外部/null/空 Origin、上传和预检请求。这是纵深保护，不表示之前网页可无凭据读取。
+- Reject Origin-bearing HTTP requests in the local Qwen service while preserving native Bearer authentication and offline inference. Packaged-runtime checks cover valid credentials, external/null/empty origins, uploads and preflight requests as defense in depth.
 - 补充三种本地模型各20次新进程启动与内存实测及数值样本，区分文件缓存、RSS与physical footprint，不将合成运行时数据宣称为真实工作流准确率或延迟提升。
 - Record 20 fresh-process startup and memory observations for each local engine, distinguishing filesystem caching, RSS and physical footprint without presenting synthetic runtime results as accuracy or workflow latency improvements.
 - 同步按钮验收改用真实 SwiftUI 行的公开无障碍树与点击动作，等待状态文本就绪后检查按钮；测试视图局部启用辅助语义，不再依赖各系统不同的 NSButton 子视图实现，也不跳过用例或降低 CI 门槛。
@@ -70,11 +72,17 @@ This version includes the changes below and the unpublished 2.2.3 candidate. His
 - 补充 F04 失败录音恢复与 F26 纠错效果观测的待实施规格；基线证据链接固定到原提交，记录三平台各 307 项完整 CI 通过及仍未完成的实机/发布边界。
 - Specify the remaining recovery and learning-effect measurement work, pin baseline evidence links to their original commit, and record the successful 307-test platform matrix with outstanding device and release verification.
 
+## [2.2.4] - 2026-12-04 — 未发布候选 / Unpublished candidate
+
+源码与发布验证的三个平台均通过 390 项测试，但固定解释器在 macOS 的 setup-python 分发中不可用，构建在签名前停止，没有公开安装包。标签保持原提交，变更纳入 2.2.5 的公开发行范围。
+
+All three source and release-verification suites passed 390 tests, but macOS setup-python could not supply the pinned interpreter. Builds stopped before signing and no installer was published. The tag is unchanged; its changes are included in the 2.2.5 release scope.
+
 ## [2.2.3] - 2026-12-02 — 未发布候选 / Unpublished candidate
 
-此标签仅保留开发候选历史，没有公开发布产物；相关变更归入 2.2.4 的公开发行范围，标签指向不变。
+此标签仅保留开发候选历史，没有公开发布产物；相关变更归入 2.2.5 的公开发行范围，标签指向不变。
 
-This tag retains the development candidate without public release assets. Its changes are included in the 2.2.4 release scope; the tag remains unchanged.
+This tag retains the development candidate without public release assets. Its changes are included in the 2.2.5 release scope; the tag remains unchanged.
 
 ### Changed
 

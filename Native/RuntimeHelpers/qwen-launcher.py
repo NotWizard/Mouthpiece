@@ -30,10 +30,33 @@ def download_model(repo, revision, cache):
     print(json.dumps({"downloaded": revision}))
 
 
+def reject_browser_origins():
+    from mlx_qwen3_asr import server
+    from starlette.responses import JSONResponse
+
+    upstream_create_app = server.create_app
+
+    def create_local_app(config):
+        app = upstream_create_app(config)
+
+        @app.middleware("http")
+        async def reject_origin(request, call_next):
+            if "origin" in request.headers:
+                return JSONResponse({"detail": "Browser-origin requests are not supported"}, status_code=401)
+            return await call_next(request)
+
+        return app
+
+    # Defense in depth for the local app service, preserving upstream CLI validation.
+    server.create_app = create_local_app
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "download":
         download_model(*sys.argv[2:])
     else:
         from mlx_qwen3_asr.cli import main
 
+        if len(sys.argv) > 1 and sys.argv[1] == "serve":
+            reject_browser_origins()
         main()

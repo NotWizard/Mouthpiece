@@ -30,6 +30,12 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Install pinned build Python
+        run: |
+          BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "arm64")
+          dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
+          echo "QWEN_BUILD_PYTHON=$BUILD_PYTHON_BIN" >> "$GITHUB_ENV"
+
       - name: Select Xcode 26.3 on macOS 15
         if: matrix.runner == 'macos-15'
         run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
@@ -131,6 +137,12 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Install pinned build Python
+        run: |
+          BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "x64")
+          dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
+          echo "QWEN_BUILD_PYTHON=$BUILD_PYTHON_BIN" >> "$GITHUB_ENV"
+
       - name: Cache Homebrew downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -221,9 +233,11 @@ jobs:
       - name: Install build tools
         run: brew install cmake
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12.13'
+      - name: Install pinned build Python
+        run: |
+          BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "arm64")
+          dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
+          echo "QWEN_BUILD_PYTHON=$BUILD_PYTHON_BIN" >> "$GITHUB_ENV"
 
       - name: Smoke-test upstream native binary pipeline
         run: scripts/download-native-binaries.sh arm64

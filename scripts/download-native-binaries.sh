@@ -55,9 +55,11 @@ verify_runtime_directory() {
 
 verify_runtime_binary() {
   local binary=$1
+  local binary_description
   test -x "$binary" || { echo "Missing runtime executable: $binary" >&2; exit 1; }
-  file "$binary" | grep -q "$XCODE_ARCH" || {
-    echo "Runtime architecture mismatch: $(file "$binary")" >&2
+  binary_description=$(file "$binary")
+  grep -q "$XCODE_ARCH" <<< "$binary_description" || {
+    echo "Runtime architecture mismatch: $binary_description" >&2
     exit 1
   }
 }

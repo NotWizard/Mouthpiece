@@ -61,18 +61,18 @@ enum LocalModelCatalog {
             id: "qwen3-asr-0.6b-mlx",
             provider: .qwen,
             displayName: "Qwen3-ASR 0.6B MLX",
-            sizeLabel: "1.2 GB",
+            sizeLabel: "1.9 GB",
             downloadURL: nil,
-            expectedSizeBytes: 1_200_000_000,
+            expectedSizeBytes: 1_880_619_678, // File total at the pinned Hub revision.
             remoteModelID: "Qwen/Qwen3-ASR-0.6B"
         ),
         LocalModelDescriptor(
             id: "qwen3-asr-1.7b-mlx",
             provider: .qwen,
             displayName: "Qwen3-ASR 1.7B MLX",
-            sizeLabel: "3.4 GB",
+            sizeLabel: "4.7 GB",
             downloadURL: nil,
-            expectedSizeBytes: 3_400_000_000,
+            expectedSizeBytes: 4_703_114_308, // Includes both pinned weight shards and tokenizer files.
             remoteModelID: "Qwen/Qwen3-ASR-1.7B"
         ),
     ]
