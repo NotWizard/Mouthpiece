@@ -1,10 +1,20 @@
 import CryptoKit
 import Foundation
 
+enum RemoteResourceCleanupError: LocalizedError {
+    case capacityExceeded
+
+    var errorDescription: String? {
+        "Remote deletion is still pending. No new audio was uploaded. Check the provider connection and credentials, then retry, or use local recognition."
+    }
+}
+
 /// Persists only resource IDs and a one-way account fingerprint, never keys,
 /// audio, or transcripts. Failed deletion is retried when that account is used.
 actor RemoteResourceCleanup {
     static let shared = RemoteResourceCleanup()
+    static let capacity = 256
+    private static let retryBatchSize = 16
     private struct Pending: Codable, Equatable {
         let provider: String
         let account: String
@@ -14,6 +24,7 @@ actor RemoteResourceCleanup {
     private let file: URL
     private var pending: [Pending]
     private var draining = Set<String>()
+    private var reservations: [UUID: Int] = [:]
 
     init(directory: URL = AppPaths.applicationSupportDirectory) {
         file = directory.appendingPathComponent("pending-remote-cleanup.json")
@@ -24,10 +35,34 @@ actor RemoteResourceCleanup {
 
     var pendingCount: Int { pending.count }
 
-    func register(provider: String, path: String, apiKey: String) throws {
+    /// Reserve before the first upload so reaching the limit never drops an
+    /// already-created resource. Legacy overflow remains available for cleanup.
+    func reserve(_ count: Int) throws -> UUID {
+        guard count > 0, count <= Self.capacity,
+              pending.count + reservations.values.reduce(0, +) <= Self.capacity - count else {
+            throw RemoteResourceCleanupError.capacityExceeded
+        }
+        // Fail before uploading if the cleanup ledger cannot be persisted.
+        try persist()
+        let id = UUID()
+        reservations[id] = count
+        return id
+    }
+
+    func release(_ reservation: UUID) {
+        reservations.removeValue(forKey: reservation)
+    }
+
+    func register(provider: String, path: String, apiKey: String, reservation: UUID) throws {
         guard Self.destination(provider: provider, path: path) != nil else { throw URLError(.badURL) }
+        guard let remaining = reservations[reservation], remaining > 0 else {
+            throw RemoteResourceCleanupError.capacityExceeded
+        }
+        reservations[reservation] = remaining - 1
         let item = Pending(provider: provider, account: Self.fingerprint(apiKey), path: path)
-        if !pending.contains(item) { pending.append(item) }
+        if !pending.contains(where: { $0.provider == item.provider && $0.account == item.account && $0.path == item.path }) {
+            pending.append(item)
+        }
         // Keep the in-memory cleanup even if local persistence is unavailable.
         try? persist()
     }
@@ -41,14 +76,16 @@ actor RemoteResourceCleanup {
         retry(provider: provider, apiKey: apiKey, session: session)
     }
 
-    func retry(provider: String, apiKey: String, session: URLSession) {
+    @discardableResult
+    func retry(provider: String, apiKey: String, session: URLSession) -> Task<Void, Never>? {
         let account = Self.fingerprint(apiKey)
-        guard draining.insert(provider + account).inserted else { return }
-        Task {
+        guard draining.insert(provider + account).inserted else { return nil }
+        return Task {
             defer { draining.remove(provider + account) }
             for attempt in 0..<3 {
                 if attempt > 0 { try? await Task.sleep(for: .seconds(attempt * 2)) }
                 let items = pending.filter { $0.ready && $0.provider == provider && $0.account == account }
+                    .prefix(Self.retryBatchSize)
                     .sorted { $0.path > $1.path }
                 guard !items.isEmpty else { return }
                 for item in items {
@@ -62,6 +99,11 @@ actor RemoteResourceCleanup {
                        (200..<300).contains(http.statusCode) || http.statusCode == 404 {
                         pending.removeAll { $0 == item }
                         try? persist()
+                    } else if let index = pending.firstIndex(of: item) {
+                        // Rotate failed IDs behind untouched work; a broken
+                        // resource must not permanently starve the backlog.
+                        pending.append(pending.remove(at: index))
+                        try? persist()
                     }
                 }
                 if !pending.contains(where: { $0.ready && $0.provider == provider && $0.account == account }) { return }
@@ -70,8 +112,10 @@ actor RemoteResourceCleanup {
     }
 
     private func persist() throws {
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(pending).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     private static func fingerprint(_ apiKey: String) -> String {

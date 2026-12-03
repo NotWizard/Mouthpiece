@@ -4,8 +4,135 @@ import ServiceManagement
 import XCTest
 @testable import Mouthpiece
 
+private final class EnvironmentVocabularyURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with _: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"output":{"vocabulary_id":"fixture-vocabulary","status":"OK"}}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private actor SuspendedVocabularyCredentialStore: CredentialStore {
+    let entered: XCTestExpectation
+    private var continuation: CheckedContinuation<String?, Never>?
+    init(entered: XCTestExpectation) { self.entered = entered }
+    func read(_: CredentialAccount) async throws -> String? {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            entered.fulfill()
+        }
+    }
+
+    func write(_: String, for _: CredentialAccount) {}
+    func delete(_: CredentialAccount) {}
+    func release() { continuation?.resume(returning: "fixture-key"); continuation = nil }
+}
+
 @MainActor
 final class AppEnvironmentTests: XCTestCase {
+    func testVocabularySyncStartsAfterCredentialSaveAndModelChange() async throws {
+        let (environment, service) = try vocabularyEnvironment(credentials: InMemoryCredentialStore())
+        environment.retryVocabularySynchronization()
+        await environment.vocabularySynchronizationForTesting()?.value
+        XCTAssertEqual(environment.vocabularySyncStatus?.phase, .idle)
+
+        let ready = expectation(description: "Saved credential starts the actual synchronization")
+        let observer = environment.$vocabularySyncStatus.filter { $0?.phase == .ready }.prefix(1)
+            .sink { _ in ready.fulfill() }
+        defer { observer.cancel() }
+        try await environment.saveCredential("fixture-key", account: .bailian)
+        await fulfillment(of: [ready], timeout: 3)
+        XCTAssertEqual(environment.vocabularySyncStatus?.termCount, 1)
+
+        var settings = environment.settings
+        settings.cloudTranscriptionModel = BailianASRModel.qwenAudio31Message.rawValue
+        environment.saveSettings(settings)
+        await environment.vocabularySynchronizationForTesting()?.value
+        XCTAssertNil(environment.vocabularySyncStatus)
+        let stopped = await service.status()
+        XCTAssertEqual(stopped.phase, .idle)
+
+        let restored = expectation(description: "Selecting FunASR reuses the verified vocabulary")
+        let restoredObserver = environment.$vocabularySyncStatus.filter { $0?.phase == .ready }.prefix(1)
+            .sink { _ in restored.fulfill() }
+        defer { restoredObserver.cancel() }
+        settings.cloudTranscriptionModel = BailianASRModel.funASR.rawValue
+        environment.saveSettings(settings)
+        await fulfillment(of: [restored], timeout: 3)
+    }
+
+    func testVocabularySyncStopsForLocalModeEvenWithCloudFallback() async throws {
+        let (environment, service) = try vocabularyEnvironment(credentials: InMemoryCredentialStore(seed: [.bailian: "fixture-key"]))
+        let ready = expectation(description: "Vocabulary is ready before selecting local recognition")
+        let observer = environment.$vocabularySyncStatus.filter { $0?.phase == .ready }.prefix(1)
+            .sink { _ in ready.fulfill() }
+        defer { observer.cancel() }
+        environment.retryVocabularySynchronization()
+        await fulfillment(of: [ready], timeout: 3)
+        var settings = environment.settings
+        settings.useLocalTranscription = true
+        settings.allowCloudFallback = true
+        environment.saveSettings(settings)
+        await environment.vocabularySynchronizationForTesting()?.value
+        XCTAssertNil(environment.vocabularySyncStatus)
+        let stopped = await service.status()
+        XCTAssertEqual(stopped.phase, .idle)
+        let oldSessionID = try await service.vocabularyID(apiKey: "fixture-key", terms: ["Mouthpiece"])
+        XCTAssertNil(oldSessionID, "Local fallback carries inline terms; it must not synchronize a FunASR resource")
+    }
+
+    func testVocabularySyncRejectsCredentialReadAfterProviderChange() async throws {
+        let entered = expectation(description: "Credential read is suspended")
+        let credentials = SuspendedVocabularyCredentialStore(entered: entered)
+        let (environment, service) = try vocabularyEnvironment(credentials: credentials)
+        environment.retryVocabularySynchronization()
+        let pendingRead = environment.vocabularySynchronizationForTesting()
+        await fulfillment(of: [entered], timeout: 3)
+        var settings = environment.settings
+        settings.cloudTranscriptionProvider = "openai"
+        settings.cloudTranscriptionModel = "gpt-transcribe"
+        environment.saveSettings(settings)
+        await environment.vocabularySynchronizationForTesting()?.value
+        await credentials.release()
+        await pendingRead?.value
+        XCTAssertNil(environment.vocabularySyncStatus)
+        let status = await service.status()
+        XCTAssertEqual(status.phase, .idle)
+        let oldSessionID = try await service.vocabularyID(apiKey: "fixture-key", terms: ["Mouthpiece"])
+        XCTAssertNil(oldSessionID)
+    }
+
+    private func vocabularyEnvironment(credentials: any CredentialStore) throws -> (AppEnvironment, BailianVocabularyService) {
+        let suite = "VocabularyEnvironment.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let repository = SettingsRepository(defaults: defaults)
+        var settings = AppSettings()
+        settings.useLocalTranscription = false
+        settings.cloudTranscriptionProvider = "bailian"
+        settings.cloudTranscriptionModel = BailianASRModel.funASR.rawValue
+        settings.terminologyProfile.preferredTerms = ["Mouthpiece"]
+        try repository.save(settings)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EnvironmentVocabularyURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let service = BailianVocabularyService(session: session, directory: directory)
+        let environment = AppEnvironment(bootstrap: false, settingsRepository: repository,
+            credentialStore: credentials, vocabularyService: service)
+        addTeardownBlock {
+            await environment.shutdown()
+            session.invalidateAndCancel()
+            await MainActor.run { repository.flush(); UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+        }
+        return (environment, service)
+    }
+
     func testUpdateFeedMatchesBuildArchitecture() {
         #if arch(arm64)
         XCTAssertTrue(ArchitectureUpdateFeedDelegate.feedURLString.hasSuffix("appcast-arm64.xml"))

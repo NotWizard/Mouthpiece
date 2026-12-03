@@ -56,4 +56,24 @@ SwiftLint为0错误（99条警告），SwiftFormat全仓通过；actionlint、�
 
 ## 当前仍在验收
 
-本地整合已完成，下一步是当前提交的三平台完整CI、正式双架构签名产物/最低系统检查与本机安装回读。当前没有发布新的v2.2.4，也未替换本机正式App。真实跨应用输入、麦克风、VoiceOver及长期个人词库效果继续按总台账独立记录。
+上述恢复/观测批次提交为 `65719ab3e81f393d0f3e1a5ee1aa61a1e74f7415`，[CI 47137430914](https://github.com/NotWizard/Mouthpiece/actions/runs/47137430914) 已通过：macOS 15、macOS 26、Intel 各 363/363，失败/跳过/预期失败均为 0；Intel Release 编译与 lint 成功。2026-12-04 重新 fetch 后本地与远端一致。正式双架构签名产物/最低系统检查与本机安装回读仍待完成；没有发布新的 v2.2.4，也未替换本机正式 App。
+
+## 2026-12-04 再次交叉复核与追补
+
+真实键盘红证据确认，复核文本区是 first responder、选区/词条/结果有效、默认保存按钮已启用时，Return 未保存；让保存按钮获焦后 Return 才保存。生产追补将无修饰 Return 交给同窗口现有默认动作，增加递归和 busy 保护。原有修饰键继续交给 AppKit；不宣称所有带修饰键的 Return 都不会提交。
+
+`hidden-default-action-verified.log` 使用真实 NSWindow/NSButton 验证生产文本区 Return 会执行 target/action 一次；禁用按钮不执行，busy 目标不写入。前后 visible/key/active 均为 false。这不是原可见 SwiftUI Sheet 的完整键盘绿证据，后者仍等待前台测试时段。原红证据为 `keyboard-acceptance-separated-probe.log`；未实际取得前台的其他 probe 不计验收。
+
+F25 追加真实服务的同步竞争测试：阻塞 A 请求，依次交付 B/C 后放行，旧实现日志 `f25-latest-desired-red.log` 只有 A，修复后的 `f25-latest-desired-green.log` 为 A→C。背景设置是权威目标，旧听写只查询自己的快照；不能反向改写新词库。新目标/空词库/换密钥使旧提交许可失效，可变远端 ID 更新前使旧摘要失效；状态事件有单调序号，取消的 actor 调用不能覆盖新目标或 observer。
+
+F35 追加远端删除的有界策略：新上传前为 AssemblyAI 预留 1 项、Soniox 预留 2 项，总容量 256；每轮最多 16 项、最多 3 轮，失败项轮转，成功或 404 才删除。超过容量的旧记录仍保留，不通过丢 ID 伪造清理。独立生产源码验收 14/14（新增 9 项加已有隐私 5 项），见 `artifacts/repair-2026-12-04/migration-cleanup/acceptance-frozen.log`。保留边界：收到资源 ID 后再发生磁盘故障时只能维持内存待删；响应中未取得 ID 的远端资源也不能声称已删除。
+
+应用集成会在词库、FunASR 模型、凭据及本地/云主路径改变时刷新或撤销同步。只有云主路径选择百炼 FunASR 才上传该远端词表；本地主路径的云兜底采用 batch 内联词表，即使允许云兜底也不额外同步 FunASR 资源。测试使用可注入的内存凭据和隔离 HTTP，不触碰真实 Keychain。界面仅显示远端配置是否就绪，失败保留本地词库并可重试；不保证上一个远端版本仍未被服务端修改。
+
+统一重编后，生产源码无更新文件；服务商/运行时/隐私 **109/109**，UI/应用集成 **91/91**，均 0 失败。学习/存储/协调器 **161/161** 同轮通过；随后只有 F25 取消入口守卫修改，已重编并复跑前两组。SwiftLint 0 错误、105 条警告，SwiftFormat 0/93 文件需改，actionlint、版本及 diff 检查通过。日志为 `compile-vocabulary-cleanup-final.log`、`provider-vocabulary-cleanup-final.log`、`ui-vocabulary-cleanup-final.log`、`learning-vocabulary-cleanup.log`（在 `artifacts/repair-2026-12-03/`）。
+
+这批追补完整 CI 门槛为 390，含 391 个声明用例中除独立 live AX 外的全部用例。新提交仍须取得自己的完整矩阵，不能沿用 363 项的上一提交结果。真实跨应用输入、麦克风、VoiceOver及长期个人词库效果继续按总台账独立记录。
+
+最终两处收口另行留证：本地主路径即使允许云兜底也不上传 FunASR 资源，完整重编及 UI/应用集成 91/91 通过（`compile-vocabulary-routing-final.log`、`ui-vocabulary-routing-final.log`）；从阻塞同步切回已就绪账户不再重复更新远端资源，真实反例 `f25-cache-return-red.log` 先失败，最终重编与 provider 109/109 通过（`compile-vocabulary-cache-final.log`、`provider-vocabulary-cache-final.log`）。未改组件保留上述证据，最终完整矩阵仍执行全部 390 项。
+
+新增同步状态三语离屏图在 `ui-vocabulary-status-final-images/`，root 已实际查看英文与简中，状态、重试按钮及换行正常；这三张 560×380 pt 状态图不替代完整窗口或 VoiceOver 验收。三语资源各 525 键。

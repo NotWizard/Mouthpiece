@@ -22,6 +22,7 @@ final class AppEnvironment: ObservableObject {
     @Published private(set) var updateVersion: String?
     @Published private(set) var microphones: [AudioInputDevice] = []
     @Published private(set) var dictionaryWords: [String] = []
+    @Published private(set) var vocabularySyncStatus: BailianVocabularyService.SyncStatus?
     @Published private(set) var selectedLocalModelInstalled = false
     @Published private(set) var selectedLocalRuntimeAvailable = false
     @Published private(set) var selectedLocalModelSupported = true
@@ -87,7 +88,12 @@ final class AppEnvironment: ObservableObject {
     // invalidation path this split exists to remove.
     let session = DictationSessionModel()
     let settingsRepository: SettingsRepository
-    let keychain = KeychainStore()
+    let keychain: any CredentialStore
+    private let vocabularyService: BailianVocabularyService
+    private let vocabularySyncEnabled: Bool
+    private var vocabularySyncTask: Task<Void, Never>?
+    private var vocabularySyncRevision = 0
+    private var vocabularyStatusEventRevision: UInt64 = 0
     let audio = AudioCaptureService()
     let audioCues = AudioCueService()
     let permissionsService = PermissionService()
@@ -129,8 +135,12 @@ final class AppEnvironment: ObservableObject {
     private var historyQuery = ""
     private var historyLoadRevision = 0
 
-    init(bootstrap: Bool = true, autoMarkReady: Bool = true, settingsRepository: SettingsRepository? = nil) {
+    init(bootstrap: Bool = true, autoMarkReady: Bool = true, settingsRepository: SettingsRepository? = nil,
+         credentialStore: (any CredentialStore)? = nil, vocabularyService: BailianVocabularyService? = nil) {
         self.settingsRepository = settingsRepository ?? SettingsRepository()
+        keychain = credentialStore ?? KeychainStore()
+        self.vocabularyService = vocabularyService ?? .shared
+        vocabularySyncEnabled = !Self.isTestHost || (credentialStore != nil && vocabularyService != nil)
         updates.onAvailabilityChange = { [weak self] in
             guard let self else { return }
             self.updateVersion = self.updates.availableVersion
@@ -189,6 +199,11 @@ final class AppEnvironment: ObservableObject {
             if let recoveryFailure { recoveryError = AppLocalization.error(recoveryFailure, language: settings.uiLanguage) }
             if recovery?.phase == .available { loadRecoveryRoutes() }
             refreshLearningMetrics()
+            if previous.cloudTranscriptionProvider != settings.cloudTranscriptionProvider
+                || previous.cloudTranscriptionModel != settings.cloudTranscriptionModel
+                || previous.useLocalTranscription != settings.useLocalTranscription {
+                synchronizeVocabularyIfNeeded()
+            }
             if Self.isTestHost { return }
             updateCorrectionHotkey()
             let changes = RuntimeSettingsChanges(previous: previous, current: settings)
@@ -201,9 +216,6 @@ final class AppEnvironment: ObservableObject {
             }
             if changes.systemIntegrations { applySystemSettings() }
             if changes.localModel { refreshLocalModelStatus() }
-            if previous.cloudTranscriptionProvider != settings.cloudTranscriptionProvider {
-                synchronizeVocabularyIfNeeded()
-            }
             if previous.historyRetentionDays != settings.historyRetentionDays
                 || previous.historyMaximumRecords != settings.historyMaximumRecords {
                 Task { [weak self] in
@@ -355,14 +367,52 @@ final class AppEnvironment: ObservableObject {
     }
 
     private func synchronizeVocabularyIfNeeded() {
-        guard !Self.isTestHost, !isShuttingDown, settings.cloudTranscriptionProvider == "bailian" else { return }
+        guard vocabularySyncEnabled, !isShuttingDown else { return }
+        vocabularySyncRevision += 1
+        let revision = vocabularySyncRevision
+        vocabularySyncTask?.cancel()
         let terms = dictionaryWords
+        // Local fallback uses Bailian's batch route with inline terms, never
+        // the FunASR remote resource used by the realtime cloud route.
+        let applicable = !settings.useLocalTranscription
+            && settings.cloudTranscriptionProvider == "bailian"
+            && settings.cloudTranscriptionModel == BailianASRModel.funASR.rawValue
+            && !terms.isEmpty
+        vocabularySyncStatus = applicable ? .init(phase: .idle, revision: 0, eventRevision: 0, termCount: terms.count) : nil
         let keychain = keychain
-        Task {
-            guard let key = try? await keychain.read(.bailian), !key.isEmpty else { return }
-            _ = try? await BailianVocabularyService.shared.vocabularyID(apiKey: key, terms: terms)
+        let service = vocabularyService
+        vocabularySyncTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, revision == self.vocabularySyncRevision else { return }
+            if !applicable {
+                await service.cancelSynchronization()
+                return
+            }
+            let key = try? await keychain.read(.bailian)
+            guard !Task.isCancelled, !self.isShuttingDown, revision == self.vocabularySyncRevision else { return }
+            guard let key, !key.isEmpty else {
+                await service.cancelSynchronization()
+                return
+            }
+            await service.scheduleSynchronization(apiKey: key, terms: terms)
+            guard !Task.isCancelled, !self.isShuttingDown, revision == self.vocabularySyncRevision else { return }
+            await service.setStatusObserver { [weak self] status in
+                guard let self, !self.isShuttingDown, revision == self.vocabularySyncRevision,
+                      status.eventRevision >= self.vocabularyStatusEventRevision else { return }
+                self.vocabularyStatusEventRevision = status.eventRevision
+                self.vocabularySyncStatus = status
+            }
         }
     }
+
+    func retryVocabularySynchronization() {
+        synchronizeVocabularyIfNeeded()
+    }
+
+    #if DEBUG
+    func vocabularySynchronizationForTesting() -> Task<Void, Never>? {
+        vocabularySyncTask
+    }
+    #endif
 
     private func refreshDictionaryCache() async {
         guard let history else { return }
@@ -392,6 +442,7 @@ final class AppEnvironment: ObservableObject {
         } else {
             try await keychain.write(clean, for: account)
         }
+        if account == .bailian { synchronizeVocabularyIfNeeded() }
     }
 
     func requestMicrophonePermission() {
@@ -424,6 +475,9 @@ final class AppEnvironment: ObservableObject {
     func shutdown() async {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        vocabularySyncRevision += 1
+        vocabularySyncTask?.cancel()
+        vocabularySyncStatus = nil
         learningReviewPermit.invalidate()
         recoveryOperation?.cancel()
         metricsTask?.cancel()
@@ -433,6 +487,10 @@ final class AppEnvironment: ObservableObject {
     }
 
     private func finishShutdown() async {
+        if vocabularySyncEnabled {
+            await vocabularyService.setStatusObserver(nil)
+            await vocabularyService.cancelSynchronization()
+        }
         // P3-5: SettingsRepository.save() debounces the UserDefaults write, so
         // the very last user mutation (a slider dragged moments before quit,
         // a checkbox toggle right before Cmd+Q) can still sit in memory when

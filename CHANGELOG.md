@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 百炼远端词表同步保留最新确认词库，合并同步中的后续修改，旧听写配置不再覆盖新目标；切换模型、凭据和本地/云主路径时同步撤销或刷新，并在词库页显示同步状态与重试入口。
+- Keep the latest approved Bailian vocabulary through concurrent edits, prevent older dictation settings from replacing it, and refresh or revoke synchronization when the model, credentials or primary recognition route change. Show remote synchronization status and a retry action in the dictionary.
+- 远端删除记录在上传前预留容量，重试采用有界批次；保留未确认删除的资源、按身份去重，达到容量后明确暂停新上传，避免无限积累或通过丢记录制造删除成功。
+- Reserve remote cleanup capacity before uploading and retry in bounded batches. Retain unconfirmed resources, deduplicate their identities and stop new uploads with an actionable error when capacity is exhausted.
+- 复核文本区把无修饰回车交给同窗口默认动作，保留禁用状态并防止递归与忙碌重入。本轮词表、远端删除、应用集成与界面共新增27项回归，CI完整门槛提高至390项。
+- Forward an unmodified Return from review text to the existing window default action while retaining disabled-state, recursion and busy guards. Add 27 vocabulary, remote cleanup, application integration and UI regressions and raise the full CI floor to 390.
 - 清空历史会轮换学习代次，拒绝清空前的迟到请求归因；人工复核与报表共用留出资格，重名词按确切位置或未知处理。统计计算移出历史 actor、支持取消和数据变动校验，避免大量未改动文本重复对齐；三语恢复与复核弹窗遵循应用语言，正常取消不再显示失败提示。本轮新增 56 项回归，完整 CI 门槛为 363 项，独立 AX 入口另行执行。
 - Rotate the learning epoch when history is cleared, share holdout eligibility between review and reports, and retain ambiguous repeated-word positions as unknown. Run cancellable metric computation outside the history actor, reject stale results and skip unnecessary alignment for unchanged text. Make recovery/review sheets follow the app language and keep normal cancellation out of error feedback. Add 56 regressions and raise the full CI floor to 363, with the separate live AX entry retained.
 - 本地模型容量预检在重要用途容量不可得或为零时查询文件系统空闲空间，确认的不足仍拒绝下载；并发安装测试改用显式下载屏障，验证真实重叠与最终错误，避免依赖机器容量服务及固定 sleep。新增 5 项容量回归。

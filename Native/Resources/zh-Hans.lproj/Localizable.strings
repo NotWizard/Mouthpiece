@@ -518,3 +518,10 @@
 "metrics.configurationUnknown" = "文字处理配置：未知";
 "metrics.on" = "开";
 "metrics.off" = "关";
+"vocabulary.sync.title" = "百炼远端词表";
+"vocabulary.sync.idle" = "尚未同步。检查百炼配置与词条后重试。";
+"vocabulary.sync.syncing" = "本地词库已保存，正在更新远端配置…";
+"vocabulary.sync.ready" = "远端配置就绪（%d 词）。";
+"vocabulary.sync.failed" = "远端词表同步未完成，本地词库已保留。";
+"vocabulary.sync.retry" = "重试远端词表同步";
+"error.remoteCleanupBacklog" = "远端删除待处理已满，未创建新的远端资源。检查该服务的网络和 API 密钥后重试，或使用本地识别。";

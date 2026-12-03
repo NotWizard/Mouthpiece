@@ -2,9 +2,11 @@ import Foundation
 
 struct BatchTranscriptionClient: Sendable {
     private let session: URLSession
+    private let cleanup: RemoteResourceCleanup
 
-    init(session: URLSession = ProviderHTTP.session) {
+    init(session: URLSession = ProviderHTTP.session, cleanup: RemoteResourceCleanup = .shared) {
         self.session = session
+        self.cleanup = cleanup
     }
 
     static func resolvedModel(provider: String, configured: String) -> String {
@@ -156,7 +158,9 @@ struct BatchTranscriptionClient: Sendable {
         wavData: Data,
         configuration: BatchTranscriptionConfiguration
     ) async throws -> String {
-        await RemoteResourceCleanup.shared.retry(provider: "assemblyai", apiKey: configuration.apiKey, session: session)
+        await cleanup.retry(provider: "assemblyai", apiKey: configuration.apiKey, session: session)
+        let reservation = try await cleanup.reserve(1)
+        defer { Task { await cleanup.release(reservation) } }
         var upload = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/upload")!)
         upload.httpMethod = "POST"
         upload.timeoutInterval = 120
@@ -187,10 +191,10 @@ struct BatchTranscriptionClient: Sendable {
             throw BailianRealtimeError.protocolError("AssemblyAI did not return a transcript ID")
         }
 
-        try await RemoteResourceCleanup.shared.register(provider: "assemblyai", path: "transcript/\(id)", apiKey: configuration.apiKey)
+        try await cleanup.register(provider: "assemblyai", path: "transcript/\(id)", apiKey: configuration.apiKey, reservation: reservation)
         defer {
             Task.detached(priority: .utility) {
-                await RemoteResourceCleanup.shared.finish(provider: "assemblyai", paths: ["transcript/\(id)"], apiKey: configuration.apiKey, session: session)
+                await cleanup.finish(provider: "assemblyai", paths: ["transcript/\(id)"], apiKey: configuration.apiKey, session: session)
             }
         }
         return try await poll(timeout: .seconds(180)) {
@@ -209,7 +213,9 @@ struct BatchTranscriptionClient: Sendable {
         wavData: Data,
         configuration: BatchTranscriptionConfiguration
     ) async throws -> String {
-        await RemoteResourceCleanup.shared.retry(provider: "soniox", apiKey: configuration.apiKey, session: session)
+        await cleanup.retry(provider: "soniox", apiKey: configuration.apiKey, session: session)
+        let reservation = try await cleanup.reserve(2)
+        defer { Task { await cleanup.release(reservation) } }
         let boundary = "Mouthpiece-\(UUID().uuidString)"
         var upload = URLRequest(url: URL(string: "https://api.soniox.com/v1/files")!)
         upload.httpMethod = "POST"
@@ -223,7 +229,7 @@ struct BatchTranscriptionClient: Sendable {
         guard let fileID = uploaded["id"] as? String else {
             throw BailianRealtimeError.protocolError("Soniox upload did not return a file ID")
         }
-        try await RemoteResourceCleanup.shared.register(provider: "soniox", path: "files/\(fileID)", apiKey: configuration.apiKey)
+        try await cleanup.register(provider: "soniox", path: "files/\(fileID)", apiKey: configuration.apiKey, reservation: reservation)
 
         var transcriptionID: String?
         do {
@@ -246,7 +252,7 @@ struct BatchTranscriptionClient: Sendable {
                 throw BailianRealtimeError.protocolError("Soniox did not return a transcription ID")
             }
             transcriptionID = id
-            try await RemoteResourceCleanup.shared.register(provider: "soniox", path: "transcriptions/\(id)", apiKey: configuration.apiKey)
+            try await cleanup.register(provider: "soniox", path: "transcriptions/\(id)", apiKey: configuration.apiKey, reservation: reservation)
 
             let result = try await poll(timeout: .seconds(180)) {
                 var request = URLRequest(url: URL(string: "https://api.soniox.com/v1/transcriptions/\(id)")!)
@@ -429,7 +435,7 @@ struct BatchTranscriptionClient: Sendable {
 
     private func deleteSonioxResources(fileID: String, transcriptionID: String?, apiKey: String) async {
         let paths = ["files/\(fileID)"] + (transcriptionID.map { ["transcriptions/\($0)"] } ?? [])
-        await RemoteResourceCleanup.shared.finish(provider: "soniox", paths: paths, apiKey: apiKey, session: session)
+        await cleanup.finish(provider: "soniox", paths: paths, apiKey: apiKey, session: session)
     }
 
     private func baseLanguage(_ language: String) -> String {

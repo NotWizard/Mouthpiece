@@ -6,6 +6,121 @@ import XCTest
 
 @MainActor
 final class UIRecoveryMetricsTests: XCTestCase {
+    func testRemoteVocabularyRetryButtonExistsOnlyForIdleAndFailedAndInvokesAction() async throws {
+        let phases: [BailianVocabularyService.SyncStatus.Phase] = [.idle, .syncing, .ready, .failed]
+        for phase in phases {
+            let expectedRetry = phase == .idle || phase == .failed
+            let invoked = expectedRetry ? expectation(description: "Retry \(phase.rawValue)") : nil
+            var calls = 0
+            let status = BailianVocabularyService.SyncStatus(phase: phase, revision: 1, eventRevision: 1, termCount: 12)
+            let host = NSHostingView(rootView: VocabularySyncStatusRow(status: status, language: .english) {
+                calls += 1
+                invoked?.fulfill()
+            }.environment(\.locale, Locale(identifier: "en")))
+            let rect = NSRect(x: 0, y: 0, width: 560, height: 100)
+            let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.frame = rect
+            defer { window.close() }
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+            host.layoutSubtreeIfNeeded()
+            func buttons(_ view: NSView) -> [NSButton] {
+                (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons)
+            }
+            let controls = buttons(host)
+            XCTAssertEqual(controls.count, expectedRetry ? 1 : 0, phase.rawValue)
+            if let invoked {
+                let retry = try XCTUnwrap(controls.first)
+                XCTAssertTrue(retry.isEnabled)
+                retry.performClick(nil)
+                await fulfillment(of: [invoked], timeout: 1)
+                XCTAssertEqual(calls, 1)
+            } else { XCTAssertEqual(calls, 0) }
+            XCTAssertFalse(window.isVisible, "Status actions are tested without opening a window")
+        }
+    }
+
+    func testRemoteVocabularyStatusUsesSafeLocalizedMessagesAndReadyCount() {
+        let ready = BailianVocabularyService.SyncStatus(phase: .ready, revision: 8, eventRevision: 12, termCount: 17)
+        let failed = BailianVocabularyService.SyncStatus(phase: .failed, revision: 8, eventRevision: 13, termCount: 17)
+        for language in [UILanguage.english, .simplifiedChinese, .traditionalChinese] {
+            XCTAssertEqual(VocabularySyncStatusRow.message(ready, language: language),
+                           AppLocalization.format("vocabulary.sync.ready", language: language, 17))
+            let message = VocabularySyncStatusRow.message(failed, language: language)
+            XCTAssertEqual(message, AppLocalization.string("vocabulary.sync.failed", language: language))
+            XCTAssertFalse(message.hasPrefix("vocabulary.sync."))
+        }
+        XCTAssertNotEqual(VocabularySyncStatusRow.message(failed, language: .english),
+                          VocabularySyncStatusRow.message(failed, language: .simplifiedChinese))
+    }
+
+    func testRemoteCleanupBacklogIsLocalizedWithoutResourceDetails() {
+        for language in [UILanguage.english, .simplifiedChinese, .traditionalChinese] {
+            let message = AppLocalization.error(RemoteResourceCleanupError.capacityExceeded, language: language)
+            XCTAssertEqual(message, AppLocalization.string("error.remoteCleanupBacklog", language: language))
+            XCTAssertFalse(message.hasPrefix("error.remoteCleanupBacklog"))
+        }
+    }
+
+    func testReadonlyReviewReturnUsesExistingWindowDefaultAction() throws {
+        let (window, field) = keyboardFixture()
+        defer { window.close() }
+        field.keyDown(with: try returnEvent(window))
+        XCTAssertEqual(window.bridgeCalls, 1)
+        XCTAssertEqual(window.submissions, 1)
+        XCTAssertEqual(field.string, "Synthetic readonly output")
+    }
+
+    func testReadonlyReviewReturnRespectsDisabledActionAndDoesNotBridgeModifiedKeys() throws {
+        let (window, field) = keyboardFixture()
+        defer { window.close() }
+        window.defaultEnabled = false
+        field.keyDown(with: try returnEvent(window))
+        XCTAssertEqual(window.bridgeCalls, 1)
+        XCTAssertEqual(window.submissions, 0)
+        window.defaultEnabled = true
+        // This spy observes the custom window bridge only. Modified keys still
+        // reach NSTextView/AppKit; native Control-Return semantics are retained.
+        for modifiers: NSEvent.ModifierFlags in [.shift, .control, .option, .command] {
+            field.keyDown(with: try returnEvent(window, modifiers: modifiers))
+        }
+        XCTAssertEqual(window.bridgeCalls, 1, "Only an unmodified Return may be forwarded")
+        XCTAssertEqual(window.submissions, 0)
+    }
+
+    func testReadonlyReviewReturnCannotRecursivelySubmitAndResetsAfterward() throws {
+        let (window, field) = keyboardFixture()
+        defer { window.close() }
+        let event = try returnEvent(window)
+        window.reenter = { field.keyDown(with: event) }
+        field.keyDown(with: event)
+        XCTAssertEqual(window.bridgeCalls, 1)
+        XCTAssertEqual(window.submissions, 1)
+        window.reenter = nil
+        field.keyDown(with: event)
+        XCTAssertEqual(window.bridgeCalls, 2)
+        XCTAssertEqual(window.submissions, 2, "The forwarding guard must reset after handling the key")
+    }
+
+    private func keyboardFixture() -> (ReviewDefaultActionWindow, ReviewSelectionTextView) {
+        let window = ReviewDefaultActionWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100),
+            styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let field = ReviewSelectionTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        field.isEditable = false
+        field.string = "Synthetic readonly output"
+        window.contentView = field
+        return (window, field)
+    }
+
+    private func returnEvent(_ window: NSWindow, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r",
+            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+    }
+
     func testRealHistoryReviewThroughEnvironmentUpdatesExplicitDenominator() async throws {
         let suite = "LearningReviewIntegration.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -244,5 +359,21 @@ final class UIRecoveryMetricsTests: XCTestCase {
     private func reviewDraft() -> LearningReviewDraft {
         LearningReviewDraft(recordID: 1, sampleRevision: UUID(), original: "Mouthpiece", final: "Mouthpiece",
                             eligibleTerms: [LearningReviewTerm(stableID: UUID(), spelling: "Mouthpiece")])
+    }
+}
+
+@MainActor
+private final class ReviewDefaultActionWindow: NSWindow {
+    var defaultEnabled = true
+    var bridgeCalls = 0
+    var submissions = 0
+    var reenter: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        bridgeCalls += 1
+        if bridgeCalls == 1 { reenter?() }
+        guard defaultEnabled else { return false }
+        submissions += 1
+        return true
     }
 }

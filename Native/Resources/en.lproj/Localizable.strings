@@ -518,3 +518,10 @@
 "metrics.configurationUnknown" = "Processing configuration: unknown";
 "metrics.on" = "On";
 "metrics.off" = "Off";
+"vocabulary.sync.title" = "Bailian remote vocabulary";
+"vocabulary.sync.idle" = "Not synchronized yet. Check Bailian settings and word entries, then retry.";
+"vocabulary.sync.syncing" = "The local dictionary is saved. Updating the remote configuration…";
+"vocabulary.sync.ready" = "Remote configuration ready (%d words).";
+"vocabulary.sync.failed" = "Remote vocabulary synchronization did not finish. Your local dictionary is retained.";
+"vocabulary.sync.retry" = "Retry remote vocabulary synchronization";
+"error.remoteCleanupBacklog" = "Pending remote deletions have reached their limit. No new remote resource was created. Check this service's network connection and API key, then retry, or use local transcription.";

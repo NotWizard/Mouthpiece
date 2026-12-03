@@ -518,3 +518,10 @@
 "metrics.configurationUnknown" = "文字處理設定：未知";
 "metrics.on" = "開";
 "metrics.off" = "關";
+"vocabulary.sync.title" = "百煉遠端詞表";
+"vocabulary.sync.idle" = "尚未同步。檢查百煉設定與詞條後重試。";
+"vocabulary.sync.syncing" = "本機詞庫已儲存，正在更新遠端設定…";
+"vocabulary.sync.ready" = "遠端設定就緒（%d 詞）。";
+"vocabulary.sync.failed" = "遠端詞表同步未完成，本機詞庫已保留。";
+"vocabulary.sync.retry" = "重試遠端詞表同步";
+"error.remoteCleanupBacklog" = "遠端刪除待處理已滿，未建立新的遠端資源。檢查該服務的網路和 API 金鑰後重試，或使用本機識別。";

@@ -46,6 +46,26 @@ struct UIRenderingFixtures {
             let prefix = language.localizationIdentifier!
 
             defaults.set("privacy", forKey: "controlPanel.selectedSection")
+            if variables["MOUTHPIECE_VOCABULARY_STATUS_FIXTURE"] == "1" {
+                let statuses: [BailianVocabularyService.SyncStatus] = [
+                    .init(phase: .idle, revision: 1, eventRevision: 1, termCount: 12),
+                    .init(phase: .syncing, revision: 1, eventRevision: 2, termCount: 12),
+                    .init(phase: .ready, revision: 1, eventRevision: 3, termCount: 12),
+                    .init(phase: .failed, revision: 2, eventRevision: 4, termCount: 14),
+                ]
+                let states = VStack(spacing: 0) {
+                    ForEach(Array(statuses.enumerated()), id: \.offset) { index, status in
+                        VocabularySyncStatusRow(status: status, language: language, retry: {})
+                        if index < statuses.count - 1 { Divider() }
+                    }
+                }.padding(24)
+                try await render(AnyView(states), environment: environment, name: "\(prefix)-vocabulary-sync-states",
+                                 scheme: .light, width: 560, height: 380, output: output)
+                await environment.learning.shutdown()
+                repository.flush()
+                defaults.removePersistentDomain(forName: suite)
+                continue
+            }
             if variables["MOUTHPIECE_MODAL_FIXTURE"] == "1" {
                 environment.useHistoryForTesting(history)
                 let reviewID = try await seedReviewFixture(history)
@@ -109,7 +129,8 @@ struct UIRenderingFixtures {
             defaults.removePersistentDomain(forName: suite)
         }
         try await history.close()
-        let count = variables["MOUTHPIECE_MODAL_FIXTURE"] == "1" ? "two real modal sheets"
+        let count = variables["MOUTHPIECE_VOCABULARY_STATUS_FIXTURE"] == "1" ? "three vocabulary status fixtures"
+            : variables["MOUTHPIECE_MODAL_FIXTURE"] == "1" ? "two real modal sheets"
             : variables["MOUTHPIECE_RECOVERY_METRICS_FIXTURE"] == "1" ? "21 recovery and metrics fixtures"
             : visibleWindowOnly ? "one visible window" : "33 isolated native fixtures"
         print("Rendered \(count) at \(output.path)")

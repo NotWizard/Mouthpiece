@@ -440,109 +440,203 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
 }
 
 actor BailianVocabularyService {
+    struct SyncStatus: Equatable, Sendable {
+        enum Phase: String, Sendable { case idle, syncing, ready, failed }
+        var phase: Phase = .idle
+        var revision: UInt64 = 0
+        var eventRevision: UInt64 = 0
+        var termCount = 0
+    }
+
     static let shared = BailianVocabularyService()
     private static let endpoint = URL(
         string: "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/customization"
     )!
     private let session: URLSession
-    private var cachedAPIKey = ""
-    private var cachedTerms: [String] = []
-    private var cachedVocabularyID: String?
-    private var cachedAt: Date?
+    private let directory: URL
     private static let cacheLifetime: TimeInterval = 30 * 60
     private var synchronization: Task<Void, Never>?
+    private var workerID: UUID?
+    private var desired: DesiredVocabulary?
+    private var authoritativeDesired = false
+    private var revision: UInt64 = 0
+    private var syncStatus = SyncStatus()
+    private var statusObserver: (@MainActor @Sendable (SyncStatus) -> Void)?
+    private var activePermit: SyncPermit?
+
+    private struct DesiredVocabulary {
+        let apiKey: String
+        let terms: [String]
+        let digest: String
+        let revision: UInt64
+    }
+
+    private final class SyncPermit: @unchecked Sendable {
+        private let lock = NSLock()
+        private var valid = true
+        var isValid: Bool { lock.withLock { valid } }
+        func invalidate() { lock.withLock { valid = false } }
+    }
+
     private struct OwnedVocabulary: Codable {
         let id: String
         let termsDigest: String
         let verifiedAt: Date
     }
 
-    init(session: URLSession = ProviderHTTP.session) {
+    init(session: URLSession = ProviderHTTP.session, directory: URL = AppPaths.applicationSupportDirectory) {
         self.session = session
+        self.directory = directory
+    }
+
+    func status() -> SyncStatus { syncStatus }
+
+    func setStatusObserver(_ observer: (@MainActor @Sendable (SyncStatus) -> Void)?) {
+        guard !Task.isCancelled else { return }
+        statusObserver = observer
+        publishStatus(syncStatus.phase)
+    }
+
+    /// Settings/dictionary changes are authoritative; an older recording may
+    /// look up its snapshot, but cannot replace this desired remote vocabulary.
+    func scheduleSynchronization(apiKey: String, terms: [String]) {
+        guard !Task.isCancelled else { return }
+        authoritativeDesired = true
+        updateDesired(apiKey: apiKey, terms: Self.normalizedTerms(terms))
+    }
+
+    func cancelSynchronization() {
+        guard !Task.isCancelled else { return }
+        authoritativeDesired = true
+        revision += 1
+        desired = nil
+        activePermit?.invalidate()
+        activePermit = nil
+        synchronization?.cancel()
+        synchronization = nil
+        workerID = nil
+        publishStatus(.idle)
     }
 
     func vocabularyID(apiKey: String, terms: [String]) async throws -> String? {
+        try Task.checkCancellation()
         let terms = Self.normalizedTerms(terms)
-        guard !terms.isEmpty else { return nil }
-        // TTL guards against a server-side deleted/expired vocabulary being
-        // reused forever with hot words silently ignored.
-        if apiKey == cachedAPIKey, terms == cachedTerms, let cachedVocabularyID,
-           let cachedAt, Date().timeIntervalSince(cachedAt) < Self.cacheLifetime {
-            return cachedVocabularyID
-        }
-        let owned = readOwned(apiKey: apiKey)
-        let digest = Self.digest(terms.joined(separator: "\n"))
-        if let owned, owned.termsDigest == digest, Date().timeIntervalSince(owned.verifiedAt) < Self.cacheLifetime {
-            return owned.id
-        }
-        // Resource synchronization must not delay the live audio connection.
-        // The next session can use the persisted ready ID even after restart.
-        if synchronization == nil {
-            synchronization = Task { [weak self] in
-                await self?.synchronize(apiKey: apiKey, terms: terms, owned: owned)
-            }
-        }
-        return owned?.termsDigest == digest ? owned?.id : nil
+        if !authoritativeDesired { updateDesired(apiKey: apiKey, terms: terms) }
+        guard !terms.isEmpty, let desired, desired.apiKey == apiKey, desired.terms == terms else { return nil }
+        if let owned = readyVocabulary(for: desired) { return owned.id }
+        // A lookup may refresh the same authoritative goal after TTL/failure,
+        // but may never install a different recording's older goal.
+        if authoritativeDesired { updateDesired(apiKey: apiKey, terms: terms) }
+        return nil
     }
 
-    private func synchronize(apiKey: String, terms: [String], owned: OwnedVocabulary?) async {
-        defer { synchronization = nil }
-        do {
-        let vocabularyID = owned?.id
-        if let vocabularyID {
-            _ = try await request(
-                apiKey: apiKey,
-                input: [
-                    "action": "update_vocabulary",
-                    "vocabulary_id": vocabularyID,
-                    "vocabulary": Self.vocabularyEntries(terms),
-                ]
-            )
+    private func updateDesired(apiKey: String, terms: [String]) {
+        if desired?.apiKey != apiKey || desired?.terms != terms {
+            revision += 1
+            activePermit?.invalidate()
+            desired = DesiredVocabulary(apiKey: apiKey, terms: terms,
+                                        digest: Self.digest(terms.joined(separator: "\n")), revision: revision)
+        }
+        guard let desired, !apiKey.isEmpty, !terms.isEmpty else { publishStatus(.idle); return }
+        if readyVocabulary(for: desired) != nil { publishStatus(.ready); return }
+        publishStatus(.syncing)
+        guard synchronization == nil else { return }
+        let id = UUID()
+        workerID = id
+        synchronization = Task { [weak self] in await self?.drainDesired(workerID: id) }
+    }
+
+    private func readyVocabulary(for target: DesiredVocabulary) -> OwnedVocabulary? {
+        guard let owned = readOwned(apiKey: target.apiKey), owned.termsDigest == target.digest,
+              Date().timeIntervalSince(owned.verifiedAt) < Self.cacheLifetime else { return nil }
+        return owned
+    }
+
+    private func drainDesired(workerID id: UUID) async {
+        defer {
+            if workerID == id { synchronization = nil; workerID = nil; activePermit = nil }
+        }
+        while workerID == id, !Task.isCancelled, let target = desired, !target.terms.isEmpty, !target.apiKey.isEmpty {
+            if readyVocabulary(for: target) != nil {
+                publishStatus(.ready)
+                return
+            }
+            let permit = SyncPermit()
+            activePermit = permit
+            let authorization = RequestAuthorization { permit.isValid }
+            do {
+                try await synchronize(target, workerID: id, authorization: authorization)
+                guard workerID == id else { return }
+                if desired?.revision == target.revision { publishStatus(.ready); return }
+            } catch {
+                guard workerID == id else { return }
+                if desired?.revision == target.revision {
+                    publishStatus(.failed)
+                    if !(error is CancellationError) {
+                        Logger(subsystem: "com.mouthpiece.app", category: "bailian")
+                            .warning("Vocabulary synchronization failed; next request will retry: \(LogRedactor.redact(error.localizedDescription), privacy: .public)")
+                    }
+                    return
+                }
+            }
+            // A superseded target cannot publish ready/failed or erase the
+            // newest request. The same worker now handles only the latest one.
+        }
+    }
+
+    private func synchronize(_ target: DesiredVocabulary, workerID id: UUID, authorization: RequestAuthorization) async throws {
+        try authorization.check()
+        let vocabularyID: String
+        if let owned = readOwned(apiKey: target.apiKey) {
+            vocabularyID = owned.id
+            // Updating this mutable ID invalidates the previous digest even
+            // when the server reply is lost. Never return it as the old words.
+            try writeOwned(OwnedVocabulary(id: owned.id, termsDigest: "", verifiedAt: .distantPast), apiKey: target.apiKey)
+            _ = try await request(apiKey: target.apiKey, input: [
+                "action": "update_vocabulary", "vocabulary_id": owned.id,
+                "vocabulary": Self.vocabularyEntries(target.terms),
+            ], authorization: authorization)
         } else {
-            let response = try await request(
-                apiKey: apiKey,
-                input: [
-                    "action": "create_vocabulary",
-                    "target_model": BailianASRModel.funASR.rawValue,
-                    // Never list/update another installation's vocabulary.
-                    "prefix": "mp" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased(),
-                    "vocabulary": Self.vocabularyEntries(terms),
-                ]
-            )
+            let response = try await request(apiKey: target.apiKey, input: [
+                "action": "create_vocabulary", "target_model": BailianASRModel.funASR.rawValue,
+                "prefix": "mp" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased(),
+                "vocabulary": Self.vocabularyEntries(target.terms),
+            ], authorization: authorization)
             guard let createdID = Self.output(response)["vocabulary_id"] as? String else {
                 throw BailianRealtimeError.protocolError("Bailian did not return a vocabulary ID.")
             }
-            cachedVocabularyID = createdID
-            // Persist ownership before polling, so a failed readiness query
-            // cannot cause each retry to create another remote resource.
-            let destination = ownedURL(apiKey: apiKey)
-            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(OwnedVocabulary(id: createdID, termsDigest: "", verifiedAt: .distantPast))
-                .write(to: destination, options: .atomic)
+            guard workerID == id else { throw CancellationError() }
+            vocabularyID = createdID
+            // Retain known ownership if a newer target arrived while create
+            // was already submitted; that newer target can safely update it.
+            try writeOwned(OwnedVocabulary(id: createdID, termsDigest: "", verifiedAt: .distantPast), apiKey: target.apiKey)
         }
+        try authorization.check()
+        try await waitUntilReady(apiKey: target.apiKey, vocabularyID: vocabularyID, authorization: authorization)
+        try authorization.check()
+        guard workerID == id else { throw CancellationError() }
+        try writeOwned(OwnedVocabulary(id: vocabularyID, termsDigest: target.digest, verifiedAt: Date()), apiKey: target.apiKey)
+    }
 
-        let resolvedID = vocabularyID ?? cachedVocabularyID
-        if let resolvedID {
-            try await waitUntilReady(apiKey: apiKey, vocabularyID: resolvedID)
-        }
-        cachedTerms = terms
-        cachedAPIKey = apiKey
-        cachedVocabularyID = resolvedID
-        cachedAt = Date()
-        if let resolvedID {
-            let record = OwnedVocabulary(id: resolvedID, termsDigest: Self.digest(terms.joined(separator: "\n")), verifiedAt: Date())
-            let destination = ownedURL(apiKey: apiKey)
-            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(record).write(to: destination, options: .atomic)
-        }
-        } catch {
-            Logger(subsystem: "com.mouthpiece.app", category: "bailian")
-                .warning("Vocabulary synchronization failed; next session will retry: \(LogRedactor.redact(error.localizedDescription), privacy: .public)")
+    private func publishStatus(_ phase: SyncStatus.Phase) {
+        syncStatus = SyncStatus(phase: phase, revision: revision,
+                                eventRevision: syncStatus.eventRevision + 1, termCount: desired?.terms.count ?? 0)
+        if let statusObserver {
+            let status = syncStatus
+            Task { @MainActor in statusObserver(status) }
         }
     }
 
+    private func writeOwned(_ record: OwnedVocabulary, apiKey: String) throws {
+        let destination = ownedURL(apiKey: apiKey)
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(record).write(to: destination, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+    }
+
     private func ownedURL(apiKey: String) -> URL {
-        AppPaths.applicationSupportDirectory.appendingPathComponent("vocabulary-resources/\(Self.digest(apiKey)).json")
+        directory.appendingPathComponent("vocabulary-resources/\(Self.digest(apiKey)).json")
     }
 
     private func readOwned(apiKey: String) -> OwnedVocabulary? {
@@ -554,14 +648,14 @@ actor BailianVocabularyService {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func waitUntilReady(apiKey: String, vocabularyID: String) async throws {
+    private func waitUntilReady(apiKey: String, vocabularyID: String, authorization: RequestAuthorization) async throws {
         for _ in 0..<10 {
             let response = try await request(
                 apiKey: apiKey,
                 input: [
                     "action": "query_vocabulary",
                     "vocabulary_id": vocabularyID,
-                ]
+                ], authorization: authorization
             )
             let status = Self.output(response)["status"] as? String
             if status == "OK" { return }
@@ -573,7 +667,7 @@ actor BailianVocabularyService {
         throw BailianRealtimeError.timedOut
     }
 
-    private func request(apiKey: String, input: [String: Any]) async throws -> [String: Any] {
+    private func request(apiKey: String, input: [String: Any], authorization: RequestAuthorization) async throws -> [String: Any] {
         var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 10
@@ -583,7 +677,8 @@ actor BailianVocabularyService {
             "model": "speech-biasing",
             "input": input,
         ])
-        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session,
+                                                        isAuthorized: { authorization.isAuthorized() })
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw BailianRealtimeError.protocolError(

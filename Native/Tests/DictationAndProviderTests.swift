@@ -5,6 +5,215 @@ import XCTest
 @testable import Mouthpiece
 
 final class DictationAndProviderTests: XCTestCase {
+    func testBailianVocabularyCoalescesLatestDesiredWithoutBlockingLookup() async throws {
+        let service = vocabularyFixture(blocking: "A")
+        await service.scheduleSynchronization(apiKey: "fixture-one", terms: ["A"])
+        try await Self.waitForHeldVocabularyRequest()
+        let initial = await service.status()
+        let started = ContinuousClock.now
+        await service.scheduleSynchronization(apiKey: "fixture-one", terms: ["B"])
+        await service.scheduleSynchronization(apiKey: "fixture-one", terms: ["C"])
+        let pending = try await service.vocabularyID(apiKey: "fixture-one", terms: ["C"])
+        XCTAssertNil(pending)
+        XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(500))
+        VocabularySyncURLProtocol.release()
+        let ready = try await Self.waitForVocabulary(service, phase: .ready)
+        XCTAssertGreaterThan(ready.revision, initial.revision)
+        XCTAssertEqual(VocabularySyncURLProtocol.mutations.map(\.terms), [["A"], ["C"]])
+        let identifier = try await service.vocabularyID(apiKey: "fixture-one", terms: ["C"])
+        XCTAssertNotNil(identifier)
+        await service.scheduleSynchronization(apiKey: "fixture-one", terms: ["C", "C"])
+        let duplicate = await service.status()
+        XCTAssertEqual(duplicate.revision, ready.revision)
+        XCTAssertEqual(VocabularySyncURLProtocol.mutations.count, 2)
+    }
+
+    func testBailianVocabularyAuthoritativeTargetRejectsOlderRecordingConfiguration() async throws {
+        let service = vocabularyFixture()
+        await service.scheduleSynchronization(apiKey: "fixture-current", terms: ["Current"])
+        let ready = try await Self.waitForVocabulary(service, phase: .ready)
+        let oldTerms = try await service.vocabularyID(apiKey: "fixture-current", terms: ["Old"])
+        let oldKey = try await service.vocabularyID(apiKey: "fixture-old", terms: ["Old"])
+        XCTAssertNil(oldTerms)
+        XCTAssertNil(oldKey)
+        let current = await service.status()
+        XCTAssertEqual(current.revision, ready.revision)
+        XCTAssertEqual(VocabularySyncURLProtocol.mutations.map(\.terms), [["Current"]])
+    }
+
+    func testBailianVocabularyKeySwitchKeepsEachOwnedResourceWithItsAccount() async throws {
+        let service = vocabularyFixture(blocking: "A")
+        await service.scheduleSynchronization(apiKey: "fixture-account-A", terms: ["A"])
+        try await Self.waitForHeldVocabularyRequest()
+        await service.scheduleSynchronization(apiKey: "fixture-account-B", terms: ["B"])
+        VocabularySyncURLProtocol.release()
+        _ = try await Self.waitForVocabulary(service, phase: .ready)
+        let mutations = VocabularySyncURLProtocol.mutations
+        XCTAssertEqual(mutations.map(\.action), ["create_vocabulary", "create_vocabulary"])
+        XCTAssertEqual(mutations.map(\.authorization), ["Bearer fixture-account-A", "Bearer fixture-account-B"])
+        XCTAssertTrue(VocabularySyncURLProtocol.requests.filter { $0.action == "query_vocabulary" }
+            .allSatisfy { $0.authorization == "Bearer fixture-account-B" })
+        let currentID = try await service.vocabularyID(apiKey: "fixture-account-B", terms: ["B"])
+        XCTAssertEqual(currentID, VocabularySyncURLProtocol.identifier(for: "Bearer fixture-account-B"))
+        let previousID = try await service.vocabularyID(apiKey: "fixture-account-A", terms: ["A"])
+        XCTAssertNil(previousID)
+    }
+
+    func testBailianVocabularyReturningToReadyAccountDoesNotSynchronizeAgain() async throws {
+        let service = vocabularyFixture(blocking: "A")
+        await service.scheduleSynchronization(apiKey: "fixture-B", terms: ["B"])
+        _ = try await Self.waitForVocabulary(service, phase: .ready)
+        await service.scheduleSynchronization(apiKey: "fixture-A", terms: ["A"])
+        try await Self.waitForHeldVocabularyRequest()
+        await service.scheduleSynchronization(apiKey: "fixture-B", terms: ["B"])
+        let reselected = await service.status()
+        XCTAssertEqual(reselected.phase, .ready)
+        VocabularySyncURLProtocol.release()
+        var drained = false
+        for _ in 0..<400 {
+            if await service.status().eventRevision > reselected.eventRevision { drained = true; break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(drained, "The superseded worker must finish its latest-target check")
+        XCTAssertEqual(VocabularySyncURLProtocol.mutations.map(\.terms), [["B"], ["A"]],
+                       "A ready target must not have its digest invalidated and rewritten")
+    }
+
+    func testBailianVocabularyEmptyTargetAndCancellationCannotReviveOldWork() async throws {
+        for cancel in [false, true] {
+            let service = vocabularyFixture(blocking: "A")
+            await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["A"])
+            try await Self.waitForHeldVocabularyRequest()
+            if cancel { await service.cancelSynchronization() }
+            else { await service.scheduleSynchronization(apiKey: "fixture-key", terms: []) }
+            VocabularySyncURLProtocol.release()
+            try await Task.sleep(for: .milliseconds(50))
+            let state = await service.status()
+            XCTAssertEqual(state.phase, .idle)
+            XCTAssertEqual(state.termCount, 0)
+            let stale = try await service.vocabularyID(apiKey: "fixture-key", terms: ["A"])
+            XCTAssertNil(stale)
+            XCTAssertEqual(VocabularySyncURLProtocol.requests.count, 1, "No query/update follows a revoked target")
+            await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["C"])
+            _ = try await Self.waitForVocabulary(service, phase: .ready)
+            XCTAssertEqual(VocabularySyncURLProtocol.mutations.last?.terms, ["C"])
+        }
+    }
+
+    func testBailianVocabularyFailedUpdateCannotReturnTheOverwrittenDigest() async throws {
+        let service = vocabularyFixture()
+        await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["A"])
+        _ = try await Self.waitForVocabulary(service, phase: .ready)
+        let firstID = try await service.vocabularyID(apiKey: "fixture-key", terms: ["A"])
+        VocabularySyncURLProtocol.hold("B", status: 500)
+        await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["B"])
+        try await Self.waitForHeldVocabularyRequest()
+        let whileUpdating = try await service.vocabularyID(apiKey: "fixture-key", terms: ["A"])
+        XCTAssertNil(whileUpdating)
+        VocabularySyncURLProtocol.release()
+        _ = try await Self.waitForVocabulary(service, phase: .failed)
+        let afterFailure = try await service.vocabularyID(apiKey: "fixture-key", terms: ["A"])
+        XCTAssertNil(afterFailure)
+        await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["C"])
+        _ = try await Self.waitForVocabulary(service, phase: .ready)
+        let finalID = try await service.vocabularyID(apiKey: "fixture-key", terms: ["C"])
+        XCTAssertEqual(finalID, firstID, "This installation updates only its known owned resource")
+        XCTAssertEqual(VocabularySyncURLProtocol.mutations.map(\.terms), [["A"], ["B"], ["C"]])
+    }
+
+    func testBailianVocabularySupersededFailureStillDrainsLatestTarget() async throws {
+        let service = vocabularyFixture(blocking: "A", status: 500)
+        await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["A"])
+        try await Self.waitForHeldVocabularyRequest()
+        await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["C"])
+        VocabularySyncURLProtocol.release()
+        _ = try await Self.waitForVocabulary(service, phase: .ready)
+        XCTAssertEqual(VocabularySyncURLProtocol.mutations.map(\.terms), [["A"], ["C"]])
+    }
+
+    @MainActor
+    func testBailianVocabularyStatusEventsOrderTransitionsWithinOneRevision() async throws {
+        let service = vocabularyFixture(blocking: "A")
+        let recorder = VocabularyStatusRecorder()
+        await service.setStatusObserver { recorder.values.append($0) }
+        await service.scheduleSynchronization(apiKey: "fixture-key", terms: ["A"])
+        try await Self.waitForHeldVocabularyRequest()
+        VocabularySyncURLProtocol.release()
+        let ready = try await Self.waitForVocabulary(service, phase: .ready)
+        for _ in 0..<100 where !recorder.values.contains(where: { $0.eventRevision == ready.eventRevision }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let syncing = try XCTUnwrap(recorder.values.first { $0.phase == .syncing })
+        XCTAssertEqual(syncing.revision, ready.revision)
+        XCTAssertGreaterThan(ready.eventRevision, syncing.eventRevision)
+        XCTAssertEqual(Set(recorder.values.map(\.eventRevision)).count, recorder.values.count)
+        await service.setStatusObserver(nil)
+    }
+
+    @MainActor
+    func testBailianVocabularyPrecancelledActorCallsDoNotReplaceDesiredOrObserver() async throws {
+        let service = vocabularyFixture()
+        let recorder = VocabularyStatusRecorder()
+        let staleRecorder = VocabularyStatusRecorder()
+        await service.setStatusObserver { recorder.values.append($0) }
+        await service.scheduleSynchronization(apiKey: "fixture-current", terms: ["Current"])
+        let before = try await Self.waitForVocabulary(service, phase: .ready)
+        // The task cannot enter this MainActor body until the test yields;
+        // cancellation is therefore established before all three actor hops.
+        let stale = Task { @MainActor in
+            await service.scheduleSynchronization(apiKey: "fixture-stale", terms: ["Stale"])
+            await service.setStatusObserver { staleRecorder.values.append($0) }
+            await service.cancelSynchronization()
+        }
+        stale.cancel()
+        await stale.value
+        let after = await service.status()
+        XCTAssertEqual(after, before)
+        await service.scheduleSynchronization(apiKey: "fixture-current", terms: ["Next"])
+        let next = try await Self.waitForVocabulary(service, phase: .ready)
+        for _ in 0..<100 where !recorder.values.contains(where: { $0.eventRevision == next.eventRevision }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(recorder.values.contains { $0.eventRevision == next.eventRevision })
+        XCTAssertTrue(staleRecorder.values.isEmpty)
+        XCTAssertEqual(VocabularySyncURLProtocol.mutations.map(\.terms), [["Current"], ["Next"]])
+        await service.setStatusObserver(nil)
+    }
+
+    private func vocabularyFixture(blocking: String? = nil, status: Int = 200) -> BailianVocabularyService {
+        VocabularySyncURLProtocol.reset(blocking: blocking, status: status)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VocabularySyncURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Mouthpiece-vocabulary-\(UUID())")
+        let service = BailianVocabularyService(session: session, directory: directory)
+        addTeardownBlock {
+            await service.cancelSynchronization()
+            session.invalidateAndCancel()
+            if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+        }
+        return service
+    }
+
+    private static func waitForHeldVocabularyRequest() async throws {
+        for _ in 0..<400 {
+            if VocabularySyncURLProtocol.hasHeldRequest { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Expected the synthetic request to reach its controlled gate")
+        throw BailianRealtimeError.timedOut
+    }
+
+    private static func waitForVocabulary(_ service: BailianVocabularyService, phase: BailianVocabularyService.SyncStatus.Phase) async throws -> BailianVocabularyService.SyncStatus {
+        for _ in 0..<400 {
+            let status = await service.status()
+            if status.phase == phase { return status }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Vocabulary worker did not reach \(phase)")
+        throw BailianRealtimeError.timedOut
+    }
+
     func testFinishWithTimeoutAbandonsAHungProvider() async {
         let started = ContinuousClock.now
         do {
@@ -1529,6 +1738,90 @@ private struct HangingFinishProvider: RealtimeTranscriptionProvider {
         // Suspend forever and ignore cancellation, like a half-dead socket send.
         return await withCheckedContinuation { _ in }
     }
+}
+
+@MainActor
+private final class VocabularyStatusRecorder {
+    var values: [BailianVocabularyService.SyncStatus] = []
+}
+
+private final class VocabularySyncURLProtocol: URLProtocol, @unchecked Sendable {
+    struct Submission: Sendable {
+        let action: String
+        let terms: [String]
+        let authorization: String
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var submitted: [Submission] = []
+    nonisolated(unsafe) private static var blockingTerm: String?
+    nonisolated(unsafe) private static var blockedStatus = 200
+    nonisolated(unsafe) private static var held: VocabularySyncURLProtocol?
+    private let responseLock = NSLock()
+    private var finished = false
+    private var responseStatus = 200
+
+    static var requests: [Submission] { lock.withLock { submitted } }
+    static var mutations: [Submission] { requests.filter { $0.action != "query_vocabulary" } }
+    static var hasHeldRequest: Bool { lock.withLock { held != nil } }
+    static func identifier(for authorization: String) -> String {
+        "owned-" + SHA256.hash(data: Data(authorization.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+    static func reset(blocking: String?, status: Int) {
+        lock.withLock { submitted = []; blockingTerm = blocking; blockedStatus = status; held = nil }
+    }
+    static func hold(_ term: String, status: Int) {
+        lock.withLock { blockingTerm = term; blockedStatus = status }
+    }
+    static func release() {
+        let value = lock.withLock { let value = held; held = nil; blockingTerm = nil; return value }
+        value?.respond()
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&bytes, maxLength: bytes.count)
+                if count <= 0 { break }
+                data.append(contentsOf: bytes.prefix(count))
+            }
+        }
+        let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let input = body?["input"] as? [String: Any] ?? [:]
+        let submission = Submission(action: input["action"] as? String ?? "",
+            terms: (input["vocabulary"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String },
+            authorization: request.value(forHTTPHeaderField: "Authorization") ?? "")
+        let shouldHold = Self.lock.withLock {
+            Self.submitted.append(submission)
+            if let term = Self.blockingTerm, submission.terms == [term] {
+                responseStatus = Self.blockedStatus
+                Self.held = self
+                return true
+            }
+            return false
+        }
+        if !shouldHold { respond() }
+    }
+    private func respond() {
+        let canRespond = responseLock.withLock {
+            guard !finished else { return false }
+            finished = true
+            return true
+        }
+        guard canRespond else { return }
+        let identifier = Self.identifier(for: request.value(forHTTPHeaderField: "Authorization") ?? "")
+        let body = responseStatus == 200 ? "{\"output\":{\"vocabulary_id\":\"\(identifier)\",\"status\":\"OK\"}}" : "{\"message\":\"synthetic failure\"}"
+        let response = HTTPURLResponse(url: request.url!, statusCode: responseStatus,
+            httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() { responseLock.withLock { finished = true } }
 }
 
 private final class ProviderStubURLProtocol: URLProtocol, @unchecked Sendable {

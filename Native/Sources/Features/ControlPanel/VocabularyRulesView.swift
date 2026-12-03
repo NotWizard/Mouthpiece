@@ -17,6 +17,10 @@ struct VocabularyRulesView: View {
                     actionLabel: "personalization.addTerm",
                     onAdd: addEntry
                 )
+                if let status = environment.vocabularySyncStatus {
+                    VocabularySyncStatusRow(status: status, language: environment.settings.uiLanguage,
+                                            retry: environment.retryVocabularySynchronization)
+                }
                 if environment.dictionaryWords.isEmpty {
                     EmptySettingsRow(text: "personalization.preferredEmpty", icon: "text.book.closed")
                 } else {
@@ -59,6 +63,54 @@ struct VocabularyRulesView: View {
         guard !value.isEmpty else { return false }
         return !values.contains {
             $0 != excluding && $0.caseInsensitiveCompare(value) == .orderedSame
+        }
+    }
+}
+
+struct VocabularySyncStatusRow: View {
+    let status: BailianVocabularyService.SyncStatus
+    let language: UILanguage
+    let retry: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Group {
+                if status.phase == .syncing {
+                    ProgressView().controlSize(.small).accessibilityLabel("vocabulary.sync.title")
+                } else {
+                    Image(systemName: status.phase == .failed ? "exclamationmark.triangle"
+                          : status.phase == .ready ? "checkmark.circle" : "info.circle")
+                        .foregroundStyle(status.phase == .failed ? Color.orange : Color.secondary)
+                        .accessibilityHidden(true)
+                }
+            }.frame(width: 18)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("vocabulary.sync.title").font(.callout.weight(.medium))
+                Text(Self.message(status, language: language))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if Self.allowsRetry(status) {
+                Button("common.retry", action: retry)
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("vocabulary.sync.retry")
+            }
+        }
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .accessibilityElement(children: .contain)
+    }
+
+    static func allowsRetry(_ status: BailianVocabularyService.SyncStatus) -> Bool {
+        status.phase == .idle || status.phase == .failed
+    }
+
+    static func message(_ status: BailianVocabularyService.SyncStatus, language: UILanguage) -> String {
+        switch status.phase {
+        case .idle: AppLocalization.string("vocabulary.sync.idle", language: language)
+        case .syncing: AppLocalization.string("vocabulary.sync.syncing", language: language)
+        case .ready: AppLocalization.format("vocabulary.sync.ready", language: language, status.termCount)
+        case .failed: AppLocalization.string("vocabulary.sync.failed", language: language)
         }
     }
 }

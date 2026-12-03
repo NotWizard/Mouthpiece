@@ -76,7 +76,7 @@ struct LearningReviewSheet: View {
     }
 
     private func save() {
-        guard let draft, let review = selection.review(in: draft) else { return }
+        guard !busy, let draft, let review = selection.review(in: draft) else { return }
         busy = true
         failure = nil
         operation = Task {
@@ -200,6 +200,7 @@ struct ReviewRangeTextView: NSViewRepresentable {
 
 final class ReviewSelectionTextView: NSTextView {
     var onSelectionInteraction: ((NSTextView) -> Void)?
+    private var forwardingReturn = false
 
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
@@ -207,6 +208,12 @@ final class ReviewSelectionTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36, event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+           !forwardingReturn {
+            forwardingReturn = true
+            defer { forwardingReturn = false }
+            if window?.performKeyEquivalent(with: event) == true { return }
+        }
         super.keyDown(with: event)
         if [123, 124, 125, 126, 115, 119, 116, 121].contains(event.keyCode) {
             onSelectionInteraction?(self)

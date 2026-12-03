@@ -22,6 +22,7 @@ enum AppLocalization {
             format(key, language: language, String(LogRedactor.redact(value).prefix(300)))
         }
         switch error {
+        case is RemoteResourceCleanupError: return message("error.remoteCleanupBacklog")
         case let error as RecoveryError: return message(error.localizationKey)
         case is SessionPrivacyError: return message("error.privacyContextChanged")
         case is SettingsValidationError: return message("error.invalidEndpoint")
