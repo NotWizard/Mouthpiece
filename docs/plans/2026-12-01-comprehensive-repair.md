@@ -61,7 +61,7 @@
 | F38 | 当前草稿测试 | frontend + root | 源码已验 | 提示词预览使用当前 draft，取消不覆盖已保存设置；回归通过。 |
 | F39 | 可行动持久反馈 | frontend + root | 本地已验 | 分析独立撤权并保留采集，持久化3次自动预算/错误分类/人工恢复，坏预算仅暂停分析；11项学习专项及三语反馈通过。 |
 | F40 | provider 草稿归属 | frontend + root | 源码已验 | provider 所属草稿/model 记忆、异步加载和切换回归通过。 |
-| F41 | CI/测试隔离/硬件入口 | root | 追补待验 | 7730601e三平台各423/423及运行时前置构建通过；正式v2.2.5的Intel暴露100ms内必进processing的测试前提。合法早超时反例已证实，2.2.6以进入屏障与可控测试时钟追补，正式120秒预算不变。 |
+| F41 | CI/测试隔离/硬件入口 | root | 源码已验 | bdb44b04完整CI三平台各423/423及Intel Release编译通过，Qwen前置冻结/依赖和静态检查通过；v2.2.6正式验证的三平台再次各423/423。停止超时测试以真实请求屏障和DEBUG时钟修正，正式120秒预算不变；live AX仍为独立入口。 |
 | F42 | 共同门禁/不可变发布 | root | 待发布 | v2.2.3/4/5均未公开产物且标签不移动；当前2.2.6继续走完整门禁。草稿/回读/公开资产不可变mock通过，实际发布待验。 |
 | F43 | 前进式回退/签名验包 | root | 部分验证 | 归档公钥真实 Ed25519 验证与篡改回归通过；A→B→更高 build 回退链待实包演练。 |
 | F44 | 签名/依赖/平台矩阵 | root + providers | 待产物 | 稳定自签名方案保持，未声称 Apple 公证；签名双架构、最低系统和安装/更新矩阵待验。 |
@@ -207,3 +207,9 @@ v2.2.5固定在 `5fdf39b420bf4c3a20fb1106899e47c8df3c8ac9`，Release `4721230298
 `bdb44b04c46f4e31b1579c017f20f425c5651786` 的 [CI 47218441196](https://github.com/NotWizard/Mouthpiece/actions/runs/47218441196) 已 completed/success。macOS15、macOS26、Intel各423/423，failed/skipped/expected均为0；Intel Release编译、静态检查及Qwen真实冻结/依赖检查通过。原停止超时用例在Intel实际通过。日志位于 `.build/stop-deadline-fix/ci-{macos15,macos26,intel,lint}-47218441196.log`，另保留本地重复、延迟反例与交叉复核证据。发布准备只整理CHANGELOG及验收文档，Native、测试、脚本、工作流和项目配置保持该已验提交一致。
 
 按2.2.6/20206进入常规Release，旧标签保持不变。此处仅确认源码门禁，不表示正式签名、最低系统、公开资产或本机安装已完成。
+
+## 2.2.6 正式流水线的容量重试
+
+标签固定于 `5a0b29276e6453c85c69a7e4e7188d78fdc8d843`。Release `47220512917` 第一次attempt的macOS15、macOS26、Intel均423/423，failed/skipped/expected为0，Intel Release编译成功；lint未获得runner而被平台取消，官方annotation明确macOS ARM容量不足。构建、最低系统和发布因此未执行，没有签名产物或本机替换。日志在 `.build/stop-deadline-fix/release-{macos15,macos26,intel}-47220512917.log`，容量诊断在同目录 `release-lint-attempt1-annotations.json`。
+
+已对同一运行执行仅未完成任务重试；第二次attempt保留上述成功验证，等待lint及下游产物门禁。未移动标签、未减少测试或签名要求；后续实际状态以流水线回读为准。

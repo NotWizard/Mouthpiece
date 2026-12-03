@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- 更新审计与执行台账，区分历史问题现场、当前三平台源码验收及尚未完成的正式产物/实机条件；记录2.2.6仅重试未完成的容量受限任务，不改变已验证代码或发布标签。
+- Reconcile audit and execution records with current three-platform validation, retaining separate signed-artifact and real-device requirements. Record the incomplete-job-only capacity retry for 2.2.6 without changing validated code or its release tag.
+
 ## [2.2.6] - 2026-12-04
 
 ### Added
