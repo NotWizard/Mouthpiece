@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 记录2.2.6双架构签名、最低系统、公开资产与实际安装验收；降级说明明确要求恢复升级前数据和设置，不假定所有历史版本都会主动拒绝新数据格式。公开安装包及标签保持不变。
+- Record 2.2.6 signed builds, minimum-system checks, public assets and actual installation. Clarify that downgrades require pre-upgrade data and settings rather than assuming every historical version rejects newer formats; published packages and tags remain unchanged.
 - 更新审计与执行台账，区分历史问题现场、当前三平台源码验收及尚未完成的正式产物/实机条件；记录2.2.6仅重试未完成的容量受限任务，不改变已验证代码或发布标签。
 - Reconcile audit and execution records with current three-platform validation, retaining separate signed-artifact and real-device requirements. Record the incomplete-job-only capacity retry for 2.2.6 without changing validated code or its release tag.
 
