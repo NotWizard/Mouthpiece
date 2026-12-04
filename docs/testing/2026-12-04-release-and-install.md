@@ -38,8 +38,16 @@
 
 个人历史、偏好正文、实际词条、备份路径与进程信息不进入Git或公开产物。机器可读安装证据只在本机ignored artifacts中保存。
 
+## F29 真实卷容量补验
+
+在自有64MiB HFS+稀疏镜像中执行生产安装入口，未填满系统盘。真实卷总容量67,067,904字节，可用65,495,040字节；系统ImportantUsage接口实际返回0，生产查询按既有逻辑回退到filesystem free并取得正确值。Turbo默认需求3,340,000,000字节，安装明确报空间不足，HTTP请求与URLProtocol探测均为0；隔离数据根仅新增空cache，无模型或断点文件。
+
+容量值、阈值、下载闭包及FileManager均未替换，仅URLSession用于拦截和计数网络。复用的DEBUG/enable-testing模块与当前69份生产源码摘要一致，模块未被重编或修改；这证明当前生产源码在真实小卷上的行为，不冒称签名App下载交互或所有文件系统的可清理空间语义。root独立检查了连接方式、摘要及结果。
+
+镜像物理占用约10MiB，执行0.567秒；核对自有device与镜像归属后卸载，临时目录和镜像均已删除。没有访问用户缓存、数据、凭据、麦克风、云账户或正在运行的App。详细证据在本地 `f29-real-capacity/REPORT.md`、`verification.json`、fixture源码及命令日志。
+
 ## 证据与剩余条件
 
-本地证据根为 `artifacts/repair-2026-12-04/`：`v2.2.6-public-verification.json`、`v2.2.6-install-verification.json`、`v2.2.6-candidate/validation-{arm64,x64}/` 与 `legacy-feed-format/`。正式构建、最低系统及publish日志在 `.build/stop-deadline-fix/release-*-47220512917*.log`。验证辅助脚本自身曾遇到临时路径别名及codesign可选参数写法错误；修正后完整验包通过，早期失败记录保留，不能称为包的签名失败。
+本地证据根为 `artifacts/repair-2026-12-04/`：`v2.2.6-public-verification.json`、`v2.2.6-install-verification.json`、`v2.2.6-candidate/validation-{arm64,x64}/`、`legacy-feed-format/` 与 `f29-real-capacity/`。正式构建、最低系统及publish日志在 `.build/stop-deadline-fix/release-*-47220512917*.log`。验证辅助脚本自身曾遇到临时路径别名及codesign可选参数写法错误；修正后完整验包通过，早期失败记录保留，不能称为包的签名失败。
 
 发布和本机安装已完成；实际用户语音、跨应用捕获、VoiceOver/完整键盘流程、硬件/弱音与长期留出样本效果仍按执行台账保留。备份已验证，不等于已在真实用户数据上演练回退；也未用合成语音替代准确率验收。
