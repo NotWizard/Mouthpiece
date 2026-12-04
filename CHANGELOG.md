@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 补齐签名运行时的四项生命周期组件验收，覆盖并发唯一服务、占用端口、停止后的真实迟到健康响应和进程启动身份；保留首轮探测失败与独立补验边界，未改变已发布代码。
+- Complete four signed-runtime component checks covering one-service concurrency, occupied ports, real late health responses after stop and process-start identity. Retain the initial probe failure and independent supplement boundaries without changing released code.
 - 补充真实64MiB临时卷的模型安装容量验收：生产查询在ImportantUsage返回0时正确回退，明确拒绝不足空间且零网络/零模型产物；未修改已发布代码、容量阈值或用户环境。
 - Verify installation capacity on a real isolated 64 MiB volume: the production reader falls back when ImportantUsage is zero and rejects insufficient space without network requests or model artifacts. Released code, thresholds and the user environment are unchanged.
 - 记录2.2.6双架构签名、最低系统、公开资产与实际安装验收；降级说明明确要求恢复升级前数据和设置，不假定所有历史版本都会主动拒绝新数据格式。公开安装包及标签保持不变。

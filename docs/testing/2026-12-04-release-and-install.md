@@ -48,6 +48,19 @@
 
 ## 证据与剩余条件
 
-本地证据根为 `artifacts/repair-2026-12-04/`：`v2.2.6-public-verification.json`、`v2.2.6-install-verification.json`、`v2.2.6-candidate/validation-{arm64,x64}/`、`legacy-feed-format/` 与 `f29-real-capacity/`。正式构建、最低系统及publish日志在 `.build/stop-deadline-fix/release-*-47220512917*.log`。验证辅助脚本自身曾遇到临时路径别名及codesign可选参数写法错误；修正后完整验包通过，早期失败记录保留，不能称为包的签名失败。
+本地证据根为 `artifacts/repair-2026-12-04/`：`v2.2.6-public-verification.json`、`v2.2.6-install-verification.json`、`v2.2.6-candidate/validation-{arm64,x64}/`、`legacy-feed-format/`、`f29-real-capacity/` 与 `f31-signed-lifecycle/`。正式构建、最低系统及publish日志在 `.build/stop-deadline-fix/release-*-47220512917*.log`。验证辅助脚本自身曾遇到临时路径别名及codesign可选参数写法错误；修正后完整验包通过，早期失败记录保留，不能称为包的签名失败。
 
 发布和本机安装已完成；实际用户语音、跨应用捕获、VoiceOver/完整键盘流程、硬件/弱音与长期留出样本效果仍按执行台账保留。备份已验证，不等于已在真实用户数据上演练回退；也未用合成语音替代准确率验收。
+
+## F31 签名组件生命周期补验
+
+复用与69份当前源码匹配的DEBUG模块，在自有Fixture.app中强制开启实际bundle containment与稳定证书SecStaticCode校验，执行从公开ARM ZIP复制且字节/签名未改的Whisper组件。已实际探测的优化Release模块未启用testability，不能用于本fixture；未因此重编生产模块或绕过校验。该验证不等同于正式Release父App、macOS15或主App端到端运行。
+
+- 并发请求：在真实签名服务返回成功健康响应后暂存该响应，第二请求收到生产并发操作错误，仅存在一个服务PID；放行后完成唯一一次合成识别并清理。
+- 端口占用：只占用生产范围中的首个空闲端口，真实服务选择另一端口；独立lsof确认原监听仍由测试父进程持有，未收到连接，没有占满端口段。
+- 停止后迟到成功：保持外层Task未取消，调用生产stopAll，再交付已取得的真实HTTP200/status=ok响应。实际client交付计数为1；Task仍isCancelled=false但以CancellationError结束，未开始推理，服务及状态记录未恢复。
+- 进程身份：owner确已退出，目标为自建且PID/执行路径都正确的sleep进程；只改错start身份时目标存活。将同一记录改回真实start后，同一子进程被正常回收，排除记录本身无效导致的假通过。
+
+首轮Swift fixture退出0，但外层SO_ACCEPTCONN探测在本机返回ENOPROTOOPT，整个首轮未记为成功；其Task.cancel及未计数迟到回调也没有被用作代次守卫的直接证明。原始记录完整保留，随后仅补stop-only路径及lsof监听检查，没有重复识别或进程身份场景。
+
+累计3次Tiny加载、1次合成识别；两个fixture均有180秒、6GiB RSS、至少20%系统可用内存与nice10限制，均未触及限额。自有进程、监听及临时目录已全部清理，用户App、设置、数据与缓存未访问。root从原始事件复核汇总，并重新核对69份源码、模块及公开归档摘要。详细证据见 `f31-signed-lifecycle/assessment.json`、`REPORT.md` 与初始/补验记录。
