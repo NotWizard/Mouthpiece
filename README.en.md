@@ -65,7 +65,7 @@ Starting with Mouthpiece 2.0, only macOS is supported. Windows, Linux, and macOS
 
 1. Open [GitHub Releases](https://github.com/NotWizard/Mouthpiece/releases/latest).
 2. Download the DMG matching your Mac architecture.
-3. Open the DMG and drag `Mouthpiece.app` into the Applications folder.
+3. When updating manually, first choose “Quit Mouthpiece” from its menu bar menu. Open the DMG, drag `Mouthpiece.app` into Applications, and launch it from there. Replacing the app while it’s running can leave the old process active.
 4. Follow the onboarding flow to grant Microphone and Accessibility permissions.
 
 > [!NOTE]

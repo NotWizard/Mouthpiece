@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 中英文安装说明补充手动升级前退出、替换后重新启动的步骤；保存2026-11-19麦克风现场复核，明确旧进程与新安装文件的差异，以及PCM采集检查的验证边界。
+- Clarify quitting before manual upgrades and relaunching afterward in both installation guides. Preserve the November 19 microphone investigation, distinguishing the old running process from the installed version and the limits of PCM capture checks.
 - 补齐签名运行时的四项生命周期组件验收，覆盖并发唯一服务、占用端口、停止后的真实迟到健康响应和进程启动身份；保留首轮探测失败与独立补验边界，未改变已发布代码。
 - Complete four signed-runtime component checks covering one-service concurrency, occupied ports, real late health responses after stop and process-start identity. Retain the initial probe failure and independent supplement boundaries without changing released code.
 - 补充真实64MiB临时卷的模型安装容量验收：生产查询在ImportantUsage返回0时正确回退，明确拒绝不足空间且零网络/零模型产物；未修改已发布代码、容量阈值或用户环境。

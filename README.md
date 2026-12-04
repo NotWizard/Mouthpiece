@@ -65,7 +65,7 @@ Mouthpiece 2.0 起仅提供 macOS 版本，不再维护 Windows、Linux 或 macO
 
 1. 前往 [GitHub Releases](https://github.com/NotWizard/Mouthpiece/releases/latest)。
 2. 根据 Mac 架构下载对应的 DMG。
-3. 打开 DMG，将 `Mouthpiece.app` 拖入“应用程序”文件夹。
+3. 如果是手动升级，先在菜单栏选择“退出 Mouthpiece”。打开 DMG，将 `Mouthpiece.app` 拖入“应用程序”文件夹，然后从该文件夹重新打开。运行中覆盖安装可能让旧进程继续工作。
 4. 首次打开时按照引导授予麦克风和辅助功能权限。
 
 > [!NOTE]

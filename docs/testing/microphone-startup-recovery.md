@@ -66,3 +66,9 @@ xcodebuild -project Mouthpiece.xcodeproj -scheme Mouthpiece \
 按同一 sessionID 和 attempt 核对：`Audio engine started`、`Audio capture ready`、`Audio conversion failed`、`Audio capture diagnostics`、`Audio capture attempt failed`、`Retrying microphone capture`。设备仅记录名称、当次运行 ID 和 UID 摘要，帧统计不包含语音内容。
 
 `inputBuffers=0` 指向采集回调或设备路径；原始帧存在但 `pcmBytes=0` 时继续检查转换错误。引擎返回成功不再单独作为音频可用的依据。
+
+## 2026-11-19 现场复核
+
+23:27:49，CoreAudio 记录系统默认输入切到 MiRemoteV。随后三次失败中，SayAll 分别向虚拟设备送出 38,400、28,560 和 27,360 个样本，Mouthpiece 均以 0 字节结束。比对进程映射的可执行文件与磁盘文件，确认磁盘已安装 v2.2.2，旧进程仍加载覆盖前的文件，未运行首帧检查和重试。
+
+正常退出并重开后，进程映射与 v2.2.2 文件一致。用当前采集服务在本机做了两轮显式选 DJI 接收器、再跟随系统默认 MiRemoteV 的采集，另做一次显式选 MiRemoteV。五次均首试收到 PCM、掉帧为 0。检查只统计帧数，未操作 DJI 发射器电源或验证遥控器发声后的识别结果。
