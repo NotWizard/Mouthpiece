@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-04
+
+### Added
+
+- Deepgram 和 Soniox 的听写设置可浏览、搜索和刷新官方模型列表，按当前实时或批量模式排序，仍可手动输入模型名。
+- Browse, search and refresh the official Deepgram and Soniox model catalogs in dictation settings. Models matching the selected realtime or batch mode appear first, and manual entry remains available.
+
+### Fixed
+
+- 从 Spotlight、Dock 或菜单栏唤醒时，控制面板回到前台。关闭 Dock 显示后，面板打开期间暂时保留 Dock 图标，直到关闭窗口。
+- 控制面板选中的 Deepgram 实时模型不再因为名称不是 `nova-*` 而被替换。
+- 支持临时保存和还原含图片、富文本及应用元数据的常规剪贴板。自动粘贴未完成时改为复制最终转写并短暂提示，安全输入和敏感应用的阻断保持不变。控制面板的运行错误提示会自动消失。
+- 修复隐藏 Dock 图标时冷启动的控制面板激活竞态，以及剪贴板提示收起前短暂闪回默认状态的问题。
+- Bring the Dashboard forward when reopened from Spotlight, the Dock or the menu bar. With Show in Dock off, its Dock icon stays visible only while the Dashboard is open.
+- Preserve configured Deepgram realtime model names outside the `nova-*` family.
+- Preserve and restore ordinary clipboard items with images, rich text and app metadata. If automatic delivery cannot finish, copy the final transcript and briefly show a notice without weakening Secure Input or sensitive-app blocks. Dashboard operation errors now dismiss automatically.
+- Fix a cold-launch Dashboard activation race when the Dock icon is hidden, and keep the clipboard notice stable until the capsule closes.
+
 ## [2.2.3] - 2026-12-04
 
 ### Removed

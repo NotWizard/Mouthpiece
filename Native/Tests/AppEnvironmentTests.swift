@@ -322,7 +322,7 @@ final class AppEnvironmentTests: XCTestCase {
         let service = TextInsertionService()
         service.secureInputActive = { false }
         let target = TextInsertionTarget(processIdentifier: 1, bundleIdentifier: "fixture.terminal", applicationName: "Fixture")
-        try await service.paste("dictation one", into: target, pasteboard: pasteboard, validate: {}, postEvents: {})
+        try await service.paste("dictation one", into: target, pasteboard: pasteboard, validate: {}, prepareEvents: { {} })
         let inherited = try await service.prepareClipboardForPaste("dictation two", pasteboard: pasteboard)
         XCTAssertEqual(inherited.items.first?[.string].flatMap { String(data: $0, encoding: .utf8) }, "user clipboard")
 
@@ -1250,7 +1250,7 @@ final class AppEnvironmentTests: XCTestCase {
     }
 
     // P2-7: `startupError` (fatal init diagnostic; persistent alert/banner)
-    // and `operationError` (recoverable runtime failure; persistent
+    // and `operationError` (recoverable runtime failure; transient
     // toast) are now separate channels. On HEAD every transient failure —
     // a failed history delete, a rejected credential save, a launch-at-login
     // registration error, a hotkey re-registration after a permission
@@ -1293,6 +1293,34 @@ final class AppEnvironmentTests: XCTestCase {
         env.dismissStartupError()
         XCTAssertNil(env.startupError)
         XCTAssertEqual(env.operationError, AppLocalization.error(TransientFailure(), language: env.settings.uiLanguage))
+    }
+
+    func testOperationErrorAutomaticallyClearsBothChannelsForTheOperation() async throws {
+        let suite = "Mouthpiece.OperationError.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let repository = SettingsRepository(defaults: defaults)
+        defer { repository.flush(); defaults.removePersistentDomain(forName: suite) }
+        let env = AppEnvironment(bootstrap: false, settingsRepository: repository, operationErrorDuration: .milliseconds(35))
+        env.reportStartupFailure("startup diagnostic")
+        env.report(TextInsertionError.targetUnavailable)
+        XCTAssertNotNil(env.operationError)
+        for _ in 0..<100 where env.operationError != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(env.operationError)
+        XCTAssertEqual(env.startupError, "startup diagnostic")
+        var settings = env.settings
+        settings.uiLanguage = .traditionalChinese
+        env.saveSettings(settings)
+        XCTAssertNil(env.operationError, "A language change must not bring back the expired error")
+    }
+
+    func testDismissAndNewDictationClearOldOperationErrors() {
+        let env = AppEnvironment(bootstrap: false)
+        env.report(TextInsertionError.clipboardUnavailable)
+        env.dismissOperationError()
+        XCTAssertNil(env.operationError)
+        env.report(TextInsertionError.targetUnavailable)
+        env.startDictation()
+        XCTAssertNil(env.operationError)
     }
 
     // P2-14: `initialize()` ran `isReady = true` on BOTH tails, so an init

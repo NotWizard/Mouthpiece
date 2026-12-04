@@ -70,6 +70,7 @@ actor DictationCoordinator {
     private var reasoningTask: Task<String, Error>?
     private var transcriptionTask: Task<String, Error>?
     private var insertionTask: Task<TextInsertionOutcome, Error>?
+    private var insertionDeadlineSessionID: UUID?
     private var stopWatchdogTask: Task<Void, Never>?
     private var stopTimeout: Duration = .seconds(120)
     #if DEBUG
@@ -374,7 +375,8 @@ actor DictationCoordinator {
                     try await Task.sleep(for: timeout)
                     #endif
                 } catch { return }
-                await self?.fail(DictationSessionError.finalizeTimedOut, sessionID: sessionID)
+                guard !Task.isCancelled else { return }
+                await self?.stopDeadlineExpired(sessionID: sessionID)
             }
             await publish()
             await stopAudioCapture()
@@ -553,28 +555,23 @@ actor DictationCoordinator {
 
             let completionPhase: DictationPhase
             var correctionBefore: CorrectionTextSnapshot?
-            if activeSettings.automaticallyPasteTranscription, let target {
+            var copyReason: String?
+            var deliveredTarget: TextInsertionTarget?
+            if activeSettings.automaticallyPasteTranscription {
                 try machine.transition(to: .inserting, sessionID: sessionID)
                 await publish()
-                if activeSettings.correctionLearningEnabled, !activeSettings.translationEnabled,
-                   !sensitivity.blocksPersistence {
-                    correctionBefore = await TextInsertionService.correctionSnapshot(for: target)
+                do {
+                    correctionBefore = try await deliver(finalText, to: target, sessionID: sessionID)
+                    deliveredTarget = target
+                } catch {
                     guard isCurrent(sessionID, phase: .inserting) else { return }
+                    guard let reason = Self.clipboardFallbackReason(for: error) else { throw error }
+                    copyReason = reason
                 }
                 guard isCurrent(sessionID, phase: .inserting) else { return }
-                let insertion = insertion
-                let settings = activeSettings
-                let permit = privacyPermit
-                let operation = Task {
-                    guard permit?.isValid != false else { throw CancellationError() }
-                    return try await insertion.insert(finalText, into: target, settings: settings)
-                }
-                let bounded = Task { try await Self.reasoningWithTimeout(operation, timeout: .seconds(6)) }
-                insertionTask = bounded
-                let insertionOutcome = try await bounded.value
-                guard isCurrent(sessionID, phase: .inserting) else { return }
-                try machine.recordInsertionOutcome(insertionOutcome, sessionID: sessionID)
                 insertionTask = nil
+                stopWatchdogTask?.cancel()
+                stopWatchdogTask = nil
                 completionPhase = .inserting
             } else {
                 // F1: after reasoning the session is in .processing, not
@@ -583,9 +580,13 @@ actor DictationCoordinator {
                 completionPhase = machine.snapshot.phase
             }
             guard isCurrent(sessionID, phase: completionPhase) else { return }
-            if activeSettings.keepTranscriptionInClipboard {
-                guard await checkPrivacy(sessionID: sessionID) else { return }
-                await insertion.copyToClipboard(finalText)
+            if copyReason != nil || (activeSettings.keepTranscriptionInClipboard && machine.snapshot.insertionOutcome != .pasteEventSent) {
+                let permit = privacyPermit
+                try await insertion.copyToClipboard(finalText, isAuthorized: { permit?.isValid != false })
+                guard isCurrent(sessionID, phase: completionPhase) else { return }
+            }
+            if let copyReason {
+                await logger.write(.info, "Automatic insertion fell back to clipboard", metadata: ["reason": copyReason], sessionID: sessionID)
                 guard isCurrent(sessionID, phase: completionPhase) else { return }
             }
             // P2-10: a sensitive session never reaches SQLite. Pre-fix this only
@@ -595,17 +596,72 @@ actor DictationCoordinator {
             // tied to the insertion policy the user opted into above.
             if let savedRecord, activeSettings.correctionLearningEnabled, !activeSettings.translationEnabled {
                 await onTranscriptionSaved?(
-                    savedRecord, activeSettings.automaticallyPasteTranscription ? target : nil, correctionBefore
+                    savedRecord, deliveredTarget, correctionBefore
                 )
             }
             guard isCurrent(sessionID, phase: completionPhase) else { return }
             try machine.transition(to: .completed, sessionID: sessionID)
             await logger.write(.info, "Dictation session completed", sessionID: sessionID)
+            let duration: Duration = copyReason == nil ? .milliseconds(550) : .seconds(1.6)
+            if copyReason != nil {
+                await capsule.flashStatus(localizedKey: "capsule.copiedToClipboard", duration: duration + .milliseconds(300), sessionID: sessionID)
+            }
+            guard isCurrent(sessionID, phase: .completed) else { return }
             await publish()
-            try? await Task.sleep(for: .milliseconds(550))
+            try? await Task.sleep(for: duration)
             await resetIfCurrent(sessionID)
         } catch {
             await fail(error, sessionID: sessionID)
+        }
+    }
+
+    private func deliver(_ text: String, to target: TextInsertionTarget?, sessionID: UUID) async throws -> CorrectionTextSnapshot? {
+        guard let target else { throw TextInsertionError.targetUnavailable }
+        var correctionBefore: CorrectionTextSnapshot?
+        if activeSettings.correctionLearningEnabled, !activeSettings.translationEnabled, !sensitivity.blocksPersistence {
+            correctionBefore = await TextInsertionService.correctionSnapshot(for: target)
+        }
+        guard isCurrent(sessionID, phase: .inserting) else { throw CancellationError() }
+        guard insertionDeadlineSessionID != sessionID else { throw DictationSessionError.finalizeTimedOut }
+        let insertion = insertion
+        let settings = activeSettings
+        let permit = privacyPermit
+        let operation = Task {
+            guard permit?.isValid != false else { throw CancellationError() }
+            return try await insertion.insert(text, into: target, settings: settings)
+        }
+        let bounded = Task { try await Self.reasoningWithTimeout(operation, timeout: .seconds(6)) }
+        insertionTask = bounded
+        let outcome: TextInsertionOutcome
+        do {
+            outcome = try await bounded.value
+        } catch is CancellationError where insertionDeadlineSessionID == sessionID {
+            throw DictationSessionError.finalizeTimedOut
+        }
+        guard isCurrent(sessionID, phase: .inserting) else { throw CancellationError() }
+        try machine.recordInsertionOutcome(outcome, sessionID: sessionID)
+        return correctionBefore
+    }
+
+    private static func clipboardFallbackReason(for error: Error) -> String? {
+        if (error as? DictationSessionError) == .finalizeTimedOut { return "insertion timeout" }
+        return switch error as? TextInsertionError {
+        case .targetUnavailable: "target unavailable"
+        case .targetBusy: "target busy"
+        case .accessibilityPermissionDenied: "accessibility permission denied"
+        case .insertionFailed: "insertion failed"
+        case .clipboardUnavailable: "clipboard unavailable"
+        case .secureInputActive, .blockedSensitiveApplication, nil: nil
+        }
+    }
+
+    private func stopDeadlineExpired(sessionID: UUID) async {
+        guard !Task.isCancelled else { return }
+        if isCurrent(sessionID, phase: .inserting) {
+            insertionDeadlineSessionID = sessionID
+            insertionTask?.cancel()
+        } else {
+            await fail(DictationSessionError.finalizeTimedOut, sessionID: sessionID)
         }
     }
 
@@ -1060,7 +1116,7 @@ actor DictationCoordinator {
         let permit = privacyPermit
         return RealtimeTranscriptionConfiguration(
             apiKey: apiKey,
-            model: realtimeModel(
+            model: Self.realtimeModel(
                 provider: settings.cloudTranscriptionProvider,
                 configured: settings.cloudTranscriptionModel,
                 fallback: defaultModel
@@ -1071,12 +1127,11 @@ actor DictationCoordinator {
         )
     }
 
-    private func realtimeModel(provider: String, configured: String, fallback: String) -> String {
+    static func realtimeModel(provider: String, configured: String, fallback: String) -> String {
         let value = configured.trimmingCharacters(in: .whitespacesAndNewlines)
         switch provider {
         case "bailian": return BailianASRModel(rawValue: value)?.rawValue ?? fallback
         case "volcengine": return VolcengineRealtimeProvider.model
-        case "deepgram": return value.hasPrefix("nova-") ? value : fallback
         case "soniox": return value.hasPrefix("stt-rt-") ? value : fallback
         case "assemblyai": return value.hasPrefix("universal-") ? value : fallback
         default: return value.isEmpty ? fallback : value
@@ -1166,6 +1221,7 @@ actor DictationCoordinator {
         privacyPermit = nil
         stopWatchdogTask?.cancel()
         stopWatchdogTask = nil
+        insertionDeadlineSessionID = nil
         insertionTask?.cancel()
         insertionTask = nil
         maximumDurationTask?.cancel()

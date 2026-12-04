@@ -165,8 +165,9 @@ enum CapsuleContentKind: Equatable {
     case transcript
     case error
 
-    static func resolve(_ snapshot: DictationSnapshot) -> Self {
+    static func resolve(_ snapshot: DictationSnapshot, transientStatus: String? = nil) -> Self {
         if snapshot.phase == .failed { return .error }
+        if transientStatus != nil { return .status }
         // .processing returns before the transcript check on purpose: the
         // capsule shows "Refining…" even when a partial transcript exists.
         if snapshot.phase == .processing { return .status }
@@ -316,8 +317,9 @@ final class CapsuleController {
         model.language = language
     }
 
-    func flashStatus(localizedKey key: String) {
-        model.flashStatus(AppLocalization.string(key, language: model.language))
+    func flashStatus(localizedKey key: String, duration: Duration = .seconds(1.6), sessionID: UUID? = nil) {
+        guard sessionID == nil || model.snapshot.sessionID == sessionID else { return }
+        model.flashStatus(AppLocalization.string(key, language: model.language), duration: duration)
     }
 
     func setTarget(processIdentifier: pid_t?, applicationName: String?) {
@@ -440,10 +442,7 @@ private struct CapsuleView: View {
     }
 
     private var contentKind: CapsuleContentKind {
-        // Transient notices borrow the status slot; a real error still wins.
-        let resolved = CapsuleContentKind.resolve(model.snapshot)
-        if resolved != .error, model.transientStatus != nil { return .status }
-        return resolved
+        CapsuleContentKind.resolve(model.snapshot, transientStatus: model.transientStatus)
     }
 
     @ViewBuilder
@@ -455,7 +454,7 @@ private struct CapsuleView: View {
             Text(statusText ?? "")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(2)
         case .transcript:
             RollingTranscriptView(text: model.snapshot.partialText)
         case .error:

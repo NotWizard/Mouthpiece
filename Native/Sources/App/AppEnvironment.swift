@@ -40,6 +40,8 @@ final class AppEnvironment: ObservableObject {
     @Published private(set) var startupError: String?
     @Published private(set) var operationError: String?
     private var operationFailure: Error?
+    private let operationErrorDuration: Duration
+    private var operationErrorTask: Task<Void, Never>?
     // P2-14: `initialize()` used to set `isReady = true` on BOTH its
     // success and its failure tail, so an init that never built the
     // DictationCoordinator still reported a live app: the dictation UI
@@ -121,8 +123,9 @@ final class AppEnvironment: ObservableObject {
 
     init(bootstrap: Bool = true, autoMarkReady: Bool = true, settingsRepository: SettingsRepository? = nil,
          credentialStore: (any CredentialStore)? = nil, vocabularyService: BailianVocabularyService? = nil,
-         historyRepository: HistoryRepository? = nil) {
+         historyRepository: HistoryRepository? = nil, operationErrorDuration: Duration = .seconds(5)) {
         self.settingsRepository = settingsRepository ?? SettingsRepository()
+        self.operationErrorDuration = operationErrorDuration
         keychain = credentialStore ?? KeychainStore()
         self.vocabularyService = vocabularyService ?? .shared
         vocabularySyncEnabled = !Self.isTestHost || (credentialStore != nil && vocabularyService != nil)
@@ -570,12 +573,24 @@ final class AppEnvironment: ObservableObject {
     // are shown as an auto-dismissing toast, so they neither overwrite nor
     // get blocked by a fatal `startupError`.
     func report(_ error: Error) {
+        operationErrorTask?.cancel()
         operationFailure = error
         operationError = AppLocalization.error(error, language: settings.uiLanguage)
+        let duration = operationErrorDuration
+        operationErrorTask = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            self?.dismissOperationError()
+        }
     }
 
     func dismissStartupError() { startupError = nil }
-    func dismissOperationError() { operationFailure = nil; operationError = nil }
+    func dismissOperationError() {
+        operationErrorTask?.cancel()
+        operationErrorTask = nil
+        operationFailure = nil
+        operationError = nil
+    }
 
     func checkForUpdates() { updates.checkForUpdates() }
 
@@ -695,6 +710,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     func startDictation(translation: Bool = false) {
+        dismissOperationError()
         guard let coordinator else { return }
         activeActivation = translation ? .translation : .main
         if settings.audioCuesEnabled { audioCues.playStart(preset: settings.soundPreset) }
@@ -882,7 +898,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     private func applySystemSettings() {
-        applyActivationPolicy(settings.showInDock ? .regular : .accessory)
+        ControlPanelWindowAccess.updateDockPreference(settings.showInDock)
         capsule.setLanguage(settings.uiLanguage)
         NotificationCenter.default.post(
             name: .mouthpieceRuntimeSettingsChanged,
@@ -890,7 +906,6 @@ final class AppEnvironment: ObservableObject {
             userInfo: [
                 "language": settings.uiLanguage.rawValue,
                 "showInMenuBar": settings.showInMenuBar,
-                "showInDock": settings.showInDock,
             ]
         )
         do {
@@ -907,21 +922,6 @@ final class AppEnvironment: ObservableObject {
             }
         } catch {
             report(error)
-        }
-    }
-
-    private func applyActivationPolicy(_ policy: NSApplication.ActivationPolicy) {
-        guard NSApp.activationPolicy() != policy else { return }
-        // Switching to .accessory deactivates the app, dropping the control
-        // panel behind the previously frontmost app; restore activation when
-        // the app was active before the switch.
-        let wasActive = NSApp.isActive
-        NSApp.setActivationPolicy(policy)
-        guard wasActive else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow
-            ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) {
-            window.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -1022,6 +1022,7 @@ final class AppEnvironment: ObservableObject {
             stopDictation()
             return
         }
+        dismissOperationError()
         activeActivation = .translation
         if settings.audioCuesEnabled { audioCues.playStart(preset: settings.soundPreset) }
         var sessionSettings = settings

@@ -77,10 +77,13 @@ struct ControlPanelView: View {
                     minWidth: ControlPanelWindowMetrics.minimumContentSize.width,
                     minHeight: ControlPanelWindowMetrics.minimumContentSize.height
                 )
-                .background(ControlPanelWindowConfiguration())
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .background {
+            let isDashboard = environment.isReady && environment.settings.onboardingCompleted
+            ControlPanelWindowConfiguration(isDashboard: isDashboard).id(isDashboard)
+        }
         .background(CorrectionEditorHost(learning: environment.learning))
         .onAppear { ControlPanelWindowAccess.open = openWindow }
         .alert(
@@ -94,7 +97,7 @@ struct ControlPanelView: View {
         } message: {
             Text(environment.startupError ?? "")
         }
-        // Errors remain available until dismissed, including failures the user missed in the capsule.
+        // Recoverable failures can be dismissed immediately or expire automatically.
         .overlay(alignment: .bottom) {
             if let message = environment.operationError {
                 feedbackToast(message, symbol: "exclamationmark.triangle.fill", color: .orange,
@@ -442,26 +445,36 @@ private struct AccessibilityPermissionBanner: View {
 }
 
 private struct ControlPanelWindowConfiguration: NSViewRepresentable {
+    let isDashboard: Bool
+
     final class WindowProbe: NSView {
+        var isDashboard = false
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
-            ControlPanelWindowConfiguration.configure(window)
+            ControlPanelWindowConfiguration.configure(window, isDashboard: isDashboard)
         }
     }
 
     func makeNSView(context: Context) -> WindowProbe {
-        WindowProbe(frame: .zero)
+        let probe = WindowProbe(frame: .zero)
+        probe.isDashboard = isDashboard
+        return probe
     }
 
     func updateNSView(_ nsView: WindowProbe, context: Context) {}
 
     @MainActor
-    private static func configure(_ window: NSWindow) {
+    private static func configure(_ window: NSWindow, isDashboard: Bool) {
+        window.identifier = NSUserInterfaceItemIdentifier(ControlPanelWindowAccess.id)
+        window.collectionBehavior.remove(.canJoinAllSpaces)
+        window.collectionBehavior.formUnion([.moveToActiveSpace, .fullScreenPrimary])
+        ControlPanelWindowAccess.register(window)
+        guard isDashboard else { return }
         let currentSize = window.frame.size
         window.minSize = ControlPanelWindowMetrics.minimumWindowSize
         window.standardWindowButton(.zoomButton)?.isEnabled = true
-        window.collectionBehavior.insert(.fullScreenPrimary)
         window.toolbar?.isVisible = false
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true

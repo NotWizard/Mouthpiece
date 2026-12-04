@@ -953,15 +953,16 @@ struct DeferredSettingTextField: View {
 
     private let placeholder: String
     private let keyPath: WritableKeyPath<AppSettings, String>
-    private let width: CGFloat
+    private let width: CGFloat?
     private let ownerProvider: String?
     @State private var draft: String
+    @State private var baseline: String
 
     init(
         _ placeholder: String,
         value: String,
         keyPath: WritableKeyPath<AppSettings, String>,
-        width: CGFloat,
+        width: CGFloat?,
         ownerProvider: String? = nil
     ) {
         self.placeholder = placeholder
@@ -969,6 +970,7 @@ struct DeferredSettingTextField: View {
         self.width = width
         self.ownerProvider = ownerProvider
         _draft = State(initialValue: value)
+        _baseline = State(initialValue: value)
     }
 
     var body: some View {
@@ -981,7 +983,9 @@ struct DeferredSettingTextField: View {
                 if wasFocused && !focused { commit() }
             }
             .onChange(of: environment.settings[keyPath: keyPath]) { _, value in
-                if !isFocused, Self.canCommit(ownerProvider: ownerProvider, currentProvider: currentProvider) { draft = value }
+                guard Self.canCommit(ownerProvider: ownerProvider, currentProvider: currentProvider) else { return }
+                baseline = value
+                draft = value
             }
             .onDisappear(perform: commit)
     }
@@ -989,7 +993,7 @@ struct DeferredSettingTextField: View {
     private func commit() {
         var settings = environment.settings
         if Self.canCommit(ownerProvider: ownerProvider, currentProvider: currentProvider) {
-            guard draft != settings[keyPath: keyPath] else { return }
+            guard settings[keyPath: keyPath] == baseline, draft != baseline else { return }
             settings[keyPath: keyPath] = draft
         } else if let ownerProvider, keyPath == \AppSettings.cloudTranscriptionModel {
             settings.cloudTranscriptionModelsByProvider[ownerProvider] = draft

@@ -165,15 +165,14 @@ struct CloudTranscriptionRows: View {
                     ModelHelpIcon("speech.volcengineOnly")
                 }
                 .frame(width: SettingsControlMetrics.configurationFieldWidth, alignment: .trailing)
+            } else if let provider = ASRModelDiscoveryService.Provider(rawValue: environment.settings.cloudTranscriptionProvider) {
+                HStack(spacing: 8) {
+                    ASRModelBrowserButton(provider: provider).id(provider)
+                    modelField(width: nil)
+                }
+                .frame(width: SettingsControlMetrics.configurationFieldWidth, alignment: .trailing)
             } else {
-                DeferredSettingTextField(
-                    "speech.model.placeholder",
-                    value: environment.settings.cloudTranscriptionModel,
-                    keyPath: \.cloudTranscriptionModel,
-                    width: SettingsControlMetrics.configurationFieldWidth,
-                    ownerProvider: environment.settings.cloudTranscriptionProvider
-                )
-                .id("asr-model-" + environment.settings.cloudTranscriptionProvider)
+                modelField(width: SettingsControlMetrics.configurationFieldWidth)
             }
         }
         if environment.settings.cloudTranscriptionProvider == "custom" {
@@ -190,6 +189,17 @@ struct CloudTranscriptionRows: View {
         } else {
             realtimeRow
         }
+    }
+
+    private func modelField(width: CGFloat?) -> some View {
+        DeferredSettingTextField(
+            "speech.model.placeholder",
+            value: environment.settings.cloudTranscriptionModel,
+            keyPath: \.cloudTranscriptionModel,
+            width: width,
+            ownerProvider: environment.settings.cloudTranscriptionProvider
+        )
+        .id("asr-model-" + environment.settings.cloudTranscriptionProvider)
     }
 
     private var supportsRealtime: Bool {
@@ -245,6 +255,147 @@ struct CloudTranscriptionRows: View {
         default:
             EmptyView()
         }
+    }
+}
+
+private struct ASRModelBrowserButton: View {
+    let provider: ASRModelDiscoveryService.Provider
+    @State private var isPresented = false
+
+    var body: some View {
+        Button("speech.models.browse") { isPresented = true }
+            .controlSize(.small)
+            .fixedSize()
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                ASRModelBrowser(provider: provider) { isPresented = false }
+            }
+    }
+}
+
+private struct ASRModelBrowser: View {
+    private enum LoadState {
+        case loading, missingKey, failed(String), loaded([ASRModelOption])
+    }
+
+    @EnvironmentObject private var environment: AppEnvironment
+    let provider: ASRModelDiscoveryService.Provider
+    let dismiss: () -> Void
+    @State private var state = LoadState.loading
+    @State private var query = ""
+    @State private var requestID = 0
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                TextField("speech.models.search", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                Button { refresh() } label: {
+                    Label("speech.models.refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                }
+                .help("speech.models.refresh")
+            }
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(12)
+        .frame(width: 356, height: 276)
+        .task(id: requestID) { await load() }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch state {
+        case .loading:
+            ProgressView().controlSize(.small)
+        case .missingKey:
+            Text("speech.models.missingKey").foregroundStyle(.secondary)
+        case .failed(let message):
+            VStack(spacing: 10) {
+                Text(message).foregroundStyle(.secondary)
+                Button("common.retry") { refresh() }
+            }
+            .multilineTextAlignment(.center)
+        case .loaded(let models):
+            let results = models.filter {
+                query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) || $0.displayName.localizedCaseInsensitiveContains(query)
+            }
+            if results.isEmpty {
+                Text("speech.models.empty").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(results) { model in
+                            Button { select(model.id) } label: { modelRow(model) }
+                                .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func modelRow(_ model: ASRModelOption) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.id).font(.callout).monospaced()
+                if model.displayName != model.id {
+                    Text(model.displayName).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            if model.supportsRealtime { capability("speech.models.realtime") }
+            if model.supportsBatch { capability("speech.models.batch") }
+            Image(systemName: "checkmark")
+                .foregroundStyle(Color.accentColor)
+                .opacity(environment.settings.cloudTranscriptionModel == model.id ? 1 : 0)
+                .accessibilityHidden(true)
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 4)
+        .contentShape(Rectangle())
+        .accessibilityAddTraits(environment.settings.cloudTranscriptionModel == model.id ? .isSelected : [])
+    }
+
+    private func capability(_ label: LocalizedStringKey) -> some View {
+        Text(label)
+            .font(.caption2)
+            .fixedSize()
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(.quaternary, in: Capsule())
+    }
+
+    private func refresh() {
+        state = .loading
+        requestID += 1
+    }
+
+    private func load() async {
+        let requested = requestID
+        let next: LoadState
+        do {
+            let key = try await environment.credential(CloudTranscriptionSupport.credential(for: provider.rawValue))
+            let realtime = provider == .deepgram ? environment.settings.deepgramStreamingEnabled : environment.settings.sonioxRealtimeEnabled
+            next = try await .loaded(ASRModelDiscoveryService().models(for: provider, apiKey: key, preferRealtime: realtime))
+        } catch ASRModelDiscoveryService.DiscoveryError.missingAPIKey {
+            next = .missingKey
+        } catch ASRModelDiscoveryService.DiscoveryError.http(let message) {
+            next = .failed(message)
+        } catch {
+            next = .failed(AppLocalization.string("speech.models.loadFailed", language: environment.settings.uiLanguage))
+        }
+        guard !Task.isCancelled, requestID == requested, environment.settings.cloudTranscriptionProvider == provider.rawValue else { return }
+        state = next
+    }
+
+    private func select(_ id: String) {
+        var settings = environment.settings
+        guard settings.cloudTranscriptionProvider == provider.rawValue else { return }
+        settings.cloudTranscriptionModel = id
+        settings.cloudTranscriptionModelsByProvider[provider.rawValue] = id
+        environment.saveSettings(settings)
+        dismiss()
     }
 }
 

@@ -221,6 +221,7 @@ struct SensitivityGate: Sendable {
 @MainActor
 final class TextInsertionService {
     private let clipboardReader: ClipboardSnapshotReader
+    private let transcriptPasteboard: NSPasteboard
     private var clipboardReadGeneration = 0
     private var lastExternalApplication: NSRunningApplication?
     private nonisolated(unsafe) var activationObserver: NSObjectProtocol?
@@ -243,8 +244,9 @@ final class TextInsertionService {
     var insertOverrideOutcome = TextInsertionOutcome.confirmedAccessibility
     #endif
 
-    init(clipboardReader: ClipboardSnapshotReader = .shared) {
+    init(clipboardReader: ClipboardSnapshotReader = .shared, transcriptPasteboard: NSPasteboard = .general) {
         self.clipboardReader = clipboardReader
+        self.transcriptPasteboard = transcriptPasteboard
         rememberExternalApplication(NSWorkspace.shared.frontmostApplication)
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -263,8 +265,12 @@ final class TextInsertionService {
         }
     }
 
-    func copyToClipboard(_ text: String) {
-        NSPasteboard.general.writeTranscriptText(text)
+    func copyToClipboard(_ text: String, isAuthorized: @Sendable () -> Bool) throws {
+        try Task.checkCancellation()
+        guard isAuthorized() else { throw CancellationError() }
+        try retainTranscriptIfSecureInputActive(text, pasteboard: transcriptPasteboard)
+        discardPendingRestore()
+        transcriptPasteboard.writeTranscriptText(text)
     }
 
     func captureTarget() async -> TextInsertionTarget? {
@@ -369,11 +375,11 @@ final class TextInsertionService {
             return insertOverrideOutcome
         }
         #endif
+        try Task.checkCancellation()
+        guard !target.isSecureInput, !secureInputActive() else { throw TextInsertionError.secureInputActive }
         guard let application = NSRunningApplication(processIdentifier: target.processIdentifier) else {
             throw TextInsertionError.targetUnavailable
         }
-        try Task.checkCancellation()
-        guard !secureInputActive() else { throw TextInsertionError.secureInputActive }
         guard AXIsProcessTrusted() else {
             throw TextInsertionError.accessibilityPermissionDenied
         }
@@ -382,7 +388,7 @@ final class TextInsertionService {
         // mutation) on the calling background thread and trips the main-queue
         // assertion; paste is delivered through the main event loop instead.
         if target.processIdentifier == ProcessInfo.processInfo.processIdentifier {
-            try await paste(text, into: target)
+            try await paste(text, into: target, keepTranscript: settings.keepTranscriptionInClipboard)
             return .pasteEventSent
         }
 
@@ -401,7 +407,7 @@ final class TextInsertionService {
             throw TextInsertionError.targetBusy(target.applicationName)
         }
 
-        try await paste(text, into: target)
+        try await paste(text, into: target, keepTranscript: settings.keepTranscriptionInClipboard)
         return .pasteEventSent
     }
 
@@ -626,7 +632,7 @@ final class TextInsertionService {
         return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    private func postPasteEvents(to target: TextInsertionTarget) throws {
+    private func preparePasteEvents(to target: TextInsertionTarget) throws -> () -> Void {
         try validatePasteTarget(target)
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
@@ -635,8 +641,10 @@ final class TextInsertionService {
         }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        down.postToPid(target.processIdentifier)
-        up.postToPid(target.processIdentifier)
+        return {
+            down.postToPid(target.processIdentifier)
+            up.postToPid(target.processIdentifier)
+        }
     }
 
     private func validatePasteTarget(_ target: TextInsertionTarget) throws {
@@ -660,6 +668,12 @@ final class TextInsertionService {
     // Internal (not private) so tests can assert the Secure Input path leaves
     // no restore behind to erase the retained transcript.
     var hasPendingClipboardRestore: Bool { pendingRestore != nil }
+
+    private func discardPendingRestore() {
+        clipboardReadGeneration &+= 1
+        pendingRestore?.task.cancel()
+        pendingRestore = nil
+    }
 
     // P2-14: the delayed restore below lives in a `Task` that simply dies
     // with the process, so quitting inside its ~1.1 s window left the user's
@@ -693,20 +707,32 @@ final class TextInsertionService {
         throw TextInsertionError.secureInputActive
     }
 
-    private func paste(_ text: String, into target: TextInsertionTarget) async throws {
-        try await paste(text, into: target, pasteboard: .general,
+    private func paste(_ text: String, into target: TextInsertionTarget, keepTranscript: Bool) async throws {
+        try await paste(text, into: target, pasteboard: transcriptPasteboard, keepTranscript: keepTranscript,
                         validate: { try self.validatePasteTarget(target) },
-                        postEvents: { try self.postPasteEvents(to: target) })
+                        prepareEvents: { try self.preparePasteEvents(to: target) })
     }
 
-    func paste(_ text: String, into target: TextInsertionTarget, pasteboard: NSPasteboard,
-               validate: () throws -> Void, postEvents: () throws -> Void) async throws {
+    func paste(_ text: String, into target: TextInsertionTarget, pasteboard: NSPasteboard, keepTranscript: Bool = false,
+               validate: () throws -> Void, prepareEvents: () throws -> () -> Void) async throws {
+        let delay = pasteDelay(for: target)
+        if keepTranscript {
+            try retainTranscriptIfSecureInputActive(text, pasteboard: pasteboard)
+            try validate()
+            let postEvents = try prepareEvents()
+            try Task.checkCancellation()
+            discardPendingRestore()
+            pasteboard.writeTranscriptText(text, transient: false)
+            postEvents()
+            try await Task.sleep(for: delay)
+            return
+        }
         let prepared = try await prepareClipboardForPaste(text, pasteboard: pasteboard, validate: validate)
         let oldItems = prepared.items
         let insertedChangeCount = prepared.changeCount
 
         do {
-            try postEvents()
+            try prepareEvents()()
         } catch {
             Self.restore(oldItems, ifUnchanged: insertedChangeCount, expectedText: text, pasteboard: pasteboard)
             throw error
@@ -719,7 +745,6 @@ final class TextInsertionService {
         // copied something new in the meantime. Register it BEFORE the
         // cancellable pacing sleep below: the paste events are already posted,
         // so a cancelled session must still restore the user's clipboard.
-        let delay = pasteDelay(for: target)
         let task = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay + .milliseconds(900))
             guard !Task.isCancelled else { return }
@@ -775,24 +800,34 @@ final class TextInsertionService {
     nonisolated static func boundedSnapshot(of pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]]? {
         let items = pasteboard.pasteboardItems ?? []
         guard items.count <= 16 else { return nil }
-        // Do not resolve file promises or image providers simply to paste text.
-        let allowed: Set<NSPasteboard.PasteboardType> = [
-            .string, .rtf, .html, .URL, .fileURL, NSPasteboard.concealedTranscriptType, NSPasteboard.transientTranscriptType,
-        ]
-        guard items.allSatisfy({ Set($0.types).isSubset(of: allowed) }) else { return nil }
+        // Promises can trigger file materialization. Reject them before reading any payload.
+        let typesByItem = items.map(\.types)
+        // Legacy promises appear as opaque dyn.* UTIs on items, but the board also advertises their original names.
+        guard !(pasteboard.types ?? []).contains(where: isUnsafePromiseType),
+              !typesByItem.joined().contains(where: isUnsafePromiseType) else { return nil }
         var bytes = 0
         var result: [[NSPasteboard.PasteboardType: Data]] = []
-        for item in items {
+        for (item, types) in zip(items, typesByItem) {
             var values: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types {
+            for type in types {
                 guard let data = item.data(forType: type) else { return nil }
                 bytes += data.count
-                guard bytes <= 4 * 1024 * 1024 else { return nil }
+                guard bytes <= 8 * 1024 * 1024 else { return nil }
                 values[type] = data
             }
             result.append(values)
         }
         return result
+    }
+
+    private nonisolated static func isUnsafePromiseType(_ type: NSPasteboard.PasteboardType) -> Bool {
+        let name = type.rawValue.lowercased()
+        switch name {
+        case "nsfilespromisepboardtype", "apple files promise pasteboard type", "nspromisecontentspboardtype", "com.apple.finder.noderef":
+            return true
+        default:
+            return name.contains("promised")
+        }
     }
 
     static func restore(

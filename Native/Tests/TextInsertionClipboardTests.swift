@@ -4,6 +4,88 @@ import XCTest
 
 @MainActor
 final class TextInsertionClipboardTests: XCTestCase {
+    func testSnapshotRestoresRichClipboardWithImageAndAppMetadata() async throws {
+        let board = makeBoard()
+        let image = Data(repeating: 0x41, count: 5 * 1024 * 1024)
+        let representations: [NSPasteboard.PasteboardType: Data] = [
+            .string: Data("example".utf8),
+            .html: Data("<b>example</b>".utf8),
+            .png: image,
+            .init("org.chromium.web-custom-data"): Data([1, 2]),
+            .init("com.microsoft.vscode.copy-metadata"): Data([3, 4]),
+            .init("org.nspasteboard.source"): Data("com.example.app".utf8),
+        ]
+        let item = NSPasteboardItem()
+        for (type, data) in representations { XCTAssertTrue(item.setData(data, forType: type)) }
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+        let service = makeService(ClipboardSnapshotReader())
+        let snapshot = try await service.prepareClipboardForPaste("dictation", pasteboard: board)
+        XCTAssertEqual(snapshot.items, [representations])
+        TextInsertionService.restore(snapshot.items, ifUnchanged: snapshot.changeCount, expectedText: "dictation", pasteboard: board)
+        for (type, data) in representations { XCTAssertEqual(board.pasteboardItems?.first?.data(forType: type), data) }
+    }
+
+    func testSnapshotRejectsPromisesAndOversizedData() async {
+        let board = makeBoard()
+        let reader = ClipboardSnapshotReader()
+        let legacyTypes = ["NSFilesPromisePboardType", "Apple files promise pasteboard type", "NSPromiseContentsPboardType"]
+        let unsafeTypes = ["com.apple.Pasteboard.promised-file-content-type", "com.apple.pasteboard.promised-file-url",
+                           "com.apple.finder.noderef", "com.example.PROMISED"]
+        for type in legacyTypes + unsafeTypes + [NSPasteboard.PasteboardType.png.rawValue] {
+            board.clearContents()
+            let data = type == NSPasteboard.PasteboardType.png.rawValue ? Data(count: 8 * 1024 * 1024) : Data([1])
+            if legacyTypes.contains(type) {
+                board.declareTypes([.string, .init(type)], owner: nil)
+                XCTAssertTrue(board.setString("original", forType: .string))
+                XCTAssertTrue(board.setData(data, forType: .init(type)))
+            } else {
+                let item = NSPasteboardItem()
+                item.setString("original", forType: .string)
+                XCTAssertTrue(item.setData(data, forType: .init(type)))
+                XCTAssertTrue(board.writeObjects([item]))
+            }
+            do {
+                _ = try await reader.snapshot(named: board.name.rawValue)
+                XCTFail("Expected snapshot rejection for \(type)")
+            } catch TextInsertionError.clipboardUnavailable {} catch { XCTFail("Unexpected error: \(error)") }
+            XCTAssertEqual(board.string(forType: .string), "original")
+        }
+    }
+
+    func testKeepTranscriptPastesWithoutReadingAndCancelsPendingRestore() async throws {
+        let board = makeBoard()
+        let reads = ClipboardReadCounter()
+        let reader = ClipboardSnapshotReader { name in
+            guard reads.increment() == 1 else {
+                XCTFail("Retaining the transcript must not read the old clipboard")
+                return nil
+            }
+            return ClipboardSnapshotReader.systemRead(name)
+        }
+        let service = makeService(reader)
+        let target = TextInsertionTarget(processIdentifier: 1, bundleIdentifier: "fixture.terminal", applicationName: "Fixture")
+        try await service.paste("first", into: target, pasteboard: board, validate: {}, prepareEvents: { {} })
+        XCTAssertTrue(service.hasPendingClipboardRestore)
+        let promisedItem = NSPasteboardItem()
+        promisedItem.setData(Data([1]), forType: .init("com.apple.pasteboard.promised-file-url"))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([promisedItem]))
+        var posted = false
+        try await service.paste("keep", into: target, pasteboard: board, keepTranscript: true, validate: {}, prepareEvents: {
+            {
+                posted = true
+                XCTAssertEqual(board.string(forType: .string), "keep")
+            }
+        })
+        XCTAssertTrue(posted)
+        XCTAssertEqual(reads.value, 1)
+        XCTAssertFalse(service.hasPendingClipboardRestore)
+        XCTAssertEqual(board.string(forType: .string), "keep")
+        XCTAssertTrue(board.types?.contains(NSPasteboard.concealedTranscriptType) == true)
+        XCTAssertFalse(board.types?.contains(NSPasteboard.transientTranscriptType) == true)
+    }
+
     func testSlowReadTimeoutDoesNotBlockMainActorOrWriteLate() async {
         let board = makeBoard()
         let snapshot = originalSnapshot(board)
@@ -49,7 +131,7 @@ final class TextInsertionClipboardTests: XCTestCase {
         }
         let service = makeService(reader)
         let target = TextInsertionTarget(processIdentifier: 1, bundleIdentifier: "fixture.terminal", applicationName: "Fixture")
-        try await service.paste("first", into: target, pasteboard: board, validate: {}, postEvents: {})
+        try await service.paste("first", into: target, pasteboard: board, validate: {}, prepareEvents: { {} })
         let operation = Task { try await service.prepareClipboardForPaste("second", pasteboard: board) }
         await fulfillment(of: [started], timeout: 1)
         let began = ContinuousClock.now

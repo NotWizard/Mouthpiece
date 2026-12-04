@@ -1,39 +1,87 @@
+import AppKit
 import SwiftUI
+
+struct ControlPanelActivationState {
+    var showInDock = true
+    var isPresenting = false
+
+    func policy(panelIsVisible: Bool) -> NSApplication.ActivationPolicy {
+        showInDock || isPresenting || panelIsVisible ? .regular : .accessory
+    }
+}
 
 @MainActor
 enum ControlPanelWindowAccess {
     static let id = "control-panel"
     static var open: OpenWindowAction?
-
-    /// Opens (or surfaces) the control panel and guarantees it lands in FRONT
-    /// of the previously focused app. SwiftUI materializes the NSWindow on a
-    /// later runloop pass after `open` is invoked, so an activate-then-open
-    /// sequence loses the layering race and the panel surfaces behind the
-    /// caller's app (Spotlight/dock reopen, hotkeys). The immediate +
-    /// delayed re-assertion covers both the fast path and slow window
-    /// materialization; `orderFrontRegardless` also covers the
-    /// Show-in-Dock-off accessory policy where plain ordering can stay
-    /// layered below the active app.
-    static func present() {
-        if let open {
-            open(id: id)
-        } else if let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.isVisible })
-            ?? NSApp.windows.first(where: { $0.canBecomeMain }) {
-            window.makeKeyAndOrderFront(nil)
-        }
-        Task { @MainActor in
-            assertFrontmost()
-            try? await Task.sleep(for: .milliseconds(60))
-            assertFrontmost()
+    private static weak var window: NSWindow?
+    private static var activation = ControlPanelActivationState()
+    private static var frontmostTask: Task<Void, Never>?
+    private static let closeObserver = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification,
+        object: nil,
+        queue: .main
+    ) { notification in
+        guard let closed = notification.object as? NSWindow else { return }
+        MainActor.assumeIsolated {
+            guard closed === window else { return }
+            frontmostTask?.cancel()
+            frontmostTask = nil
+            activation.isPresenting = false
+            // AppKit sends willClose before the window's visibility changes.
+            if !activation.showInDock { applyPolicy(panelIsVisible: false) }
         }
     }
 
-    private static func assertFrontmost() {
-        NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
+    static func register(_ window: NSWindow) {
+        _ = closeObserver
+        self.window = window
+        applyPolicy(panelIsVisible: panelIsVisible)
+        if activation.isPresenting { assertFrontmost() }
+    }
+
+    static func updateDockPreference(_ showInDock: Bool) {
+        activation.showInDock = showInDock
+        applyPolicy(panelIsVisible: panelIsVisible)
+    }
+
+    static func present() {
+        frontmostTask?.cancel()
+        activation.isPresenting = true
+        applyPolicy(panelIsVisible: panelIsVisible)
+        NSApp.unhide(nil)
+        if let window, window.isMiniaturized {
+            window.deminiaturize(nil)
+        } else if window?.isVisible != true, let open {
+            open(id: id)
         }
+        assertFrontmost()
+        // Spotlight and status-menu dismissal can win the initial focus request.
+        frontmostTask = Task { @MainActor in
+            for delay in [Duration.milliseconds(80), .milliseconds(100)] {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                assertFrontmost()
+            }
+            frontmostTask = nil
+            activation.isPresenting = false
+            applyPolicy(panelIsVisible: panelIsVisible)
+        }
+    }
+
+    private static var panelIsVisible: Bool {
+        window?.isVisible == true && window?.isMiniaturized == false && !NSApp.isHidden
+    }
+
+    private static func applyPolicy(panelIsVisible: Bool) {
+        let policy = activation.policy(panelIsVisible: panelIsVisible)
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+    }
+
+    private static func assertFrontmost() {
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate()
+        window?.makeKeyAndOrderFront(nil)
     }
 }
 

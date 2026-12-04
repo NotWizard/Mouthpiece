@@ -154,6 +154,14 @@
 "provider.custom" = "Custom";
 "speech.apiKey.placeholder" = "Enter API key";
 "speech.model.placeholder" = "Enter model name";
+"speech.models.browse" = "Browse Models";
+"speech.models.search" = "Search models";
+"speech.models.refresh" = "Refresh models";
+"speech.models.missingKey" = "Save an API key for this provider, then try again.";
+"speech.models.empty" = "No matching models.";
+"speech.models.loadFailed" = "Could not load models. Check your connection or API key and try again.";
+"speech.models.realtime" = "Realtime";
+"speech.models.batch" = "Batch";
 "speech.advanced" = "Advanced Options";
 "language.japanese" = "Japanese";
 "language.korean" = "Korean";
@@ -271,6 +279,7 @@
 "capsule.transcribing" = "Transcribing…";
 "capsule.polishing" = "Refining…";
 "capsule.polishingFallback" = "Refining failed, using the raw transcript";
+"capsule.copiedToClipboard" = "Copied to clipboard — paste with ⌘V";
 "capsule.secureInputBlocked" = "Secure Input blocked pasting, text copied to the clipboard";
 "capsule.inserting" = "Inserting text…";
 "capsule.success" = "Ready";

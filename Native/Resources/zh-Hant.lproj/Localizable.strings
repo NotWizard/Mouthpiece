@@ -154,6 +154,14 @@
 "provider.custom" = "自訂";
 "speech.apiKey.placeholder" = "輸入 API 金鑰";
 "speech.model.placeholder" = "輸入模型名稱";
+"speech.models.browse" = "瀏覽模型";
+"speech.models.search" = "搜尋模型";
+"speech.models.refresh" = "重新整理模型";
+"speech.models.missingKey" = "請先儲存此服務商的 API Key，再瀏覽模型。";
+"speech.models.empty" = "沒有符合的模型。";
+"speech.models.loadFailed" = "無法載入模型，請檢查網路或 API Key 後再試。";
+"speech.models.realtime" = "即時";
+"speech.models.batch" = "批次";
 "speech.advanced" = "進階選項";
 "language.japanese" = "日文";
 "language.korean" = "韓文";
@@ -271,6 +279,7 @@
 "capsule.transcribing" = "正在轉錄…";
 "capsule.polishing" = "正在潤色…";
 "capsule.polishingFallback" = "整理失敗，已使用原始轉寫";
+"capsule.copiedToClipboard" = "未自動貼上，已複製到剪貼簿";
 "capsule.secureInputBlocked" = "安全輸入已阻止貼上，文字已複製到剪貼簿";
 "capsule.inserting" = "正在插入文字…";
 "capsule.success" = "準備就緒";

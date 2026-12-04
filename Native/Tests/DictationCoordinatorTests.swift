@@ -258,7 +258,8 @@ final class DictationCoordinatorTests: XCTestCase {
 
         var translationSettings = makeSettings()
         translationSettings.translationEnabled = true
-        async let restart = harness.coordinator.restartForTranslation(settings: translationSettings)
+        let coordinator = harness.coordinator
+        async let restart = coordinator.restartForTranslation(settings: translationSettings)
 
         // Wait for the restart's cancel to land, then steal the freed slot
         // with a competing normal start while the restart is settling.
@@ -1134,17 +1135,9 @@ final class DictationCoordinatorTests: XCTestCase {
         await harness.coordinator.cancel()
     }
 
-    // F1 matrix cell: auto-paste ON but no captured target must behave like
-    // paste-off — complete, save history, and honour keepTranscriptionInClipboard.
-    // The pasteboard is snapshotted and restored so the test never pollutes the
-    // user's real clipboard.
+    // Losing the target still preserves the polished result for manual paste,
+    // even when the normal retention preference is off.
     func testReasoningPasteEnabledWithoutTargetCompletesAndCopiesToClipboard() async throws {
-        let pasteboard = NSPasteboard.general
-        let previousClipboard = pasteboard.string(forType: .string)
-        addTeardownBlock {
-            pasteboard.clearContents()
-            if let previousClipboard { pasteboard.setString(previousClipboard, forType: .string) }
-        }
         ReasoningStubURLProtocol.reset()
         addTeardownBlock { ReasoningStubURLProtocol.reset() }
         ReasoningStubURLProtocol.handler = { _ in
@@ -1161,7 +1154,6 @@ final class DictationCoordinatorTests: XCTestCase {
         settings.useReasoningModel = true
         settings.reasoningProvider = "openai"
         settings.automaticallyPasteTranscription = true
-        settings.keepTranscriptionInClipboard = true
         await harness.coordinator.start(settings: settings)
         harness.audio.emitFrame()
         await harness.coordinator.stop()
@@ -1171,7 +1163,8 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
         XCTAssertEqual(records.first?.text, "cleaned transcript")
         XCTAssertEqual(records.first?.rawText, "raw transcript")
-        XCTAssertEqual(pasteboard.string(forType: .string), "cleaned transcript")
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "cleaned transcript")
+        XCTAssertTrue(harness.recorder.failures.isEmpty)
         await harness.coordinator.cancel()
     }
 
@@ -1385,6 +1378,8 @@ final class DictationCoordinatorTests: XCTestCase {
         let recorder: SnapshotRecorder
         let history: HistoryRepository
         let insertion: TextInsertionService
+        let pasteboard: NSPasteboard
+        let capsule: CapsuleController
         let logDirectory: URL
     }
 
@@ -1451,7 +1446,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
     }
 
-    func testCompleteResultIsSavedBeforeAnInsertionFailure() async throws {
+    func testFocusLossSavesBeforeDeliveryAndShowsNeutralClipboardToast() async throws {
         let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "recoverable output")
         let target = TextInsertionTarget(processIdentifier: ProcessInfo.processInfo.processIdentifier,
                                          bundleIdentifier: "com.example.fixture", applicationName: "Fixture")
@@ -1465,14 +1460,87 @@ final class DictationCoordinatorTests: XCTestCase {
         var settings = makeSettings()
         settings.automaticallyPasteTranscription = true
         settings.correctionLearningEnabled = true
+        let completed = expectation(description: "Fallback completes without a failure")
+        harness.recorder.onSnapshot = { if $0.phase == .completed { completed.fulfill() } }
         await harness.coordinator.start(settings: settings)
         harness.audio.emitFrame()
-        await harness.coordinator.stop()
+        let stop = Task { await harness.coordinator.stop() }
+        await fulfillment(of: [completed], timeout: 5)
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "recoverable output")
+        let notice = try XCTUnwrap(harness.capsule.model.transientStatus)
+        XCTAssertEqual(notice, AppLocalization.string("capsule.copiedToClipboard", language: harness.capsule.model.language))
+        var snapshot = await harness.coordinator.snapshot()
+        XCTAssertEqual(snapshot.phase, .completed)
+        XCTAssertNil(snapshot.insertionOutcome)
+        snapshot.partialText = "partial transcript"
+        XCTAssertEqual(CapsuleContentKind.resolve(snapshot, transientStatus: notice), .status)
+        await stop.value
+        XCTAssertNil(harness.capsule.model.transientStatus)
         let rows = try await harness.history.recent()
         XCTAssertEqual(rows.first?.text, "recoverable output")
         XCTAssertEqual(rows.first?.completion, "complete")
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty, "Unconfirmed insertion must not begin automatic capture")
-        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
+        XCTAssertTrue(harness.recorder.failures.isEmpty)
+        XCTAssertEqual(harness.recorder.savedRecords.count, 1)
+        XCTAssertEqual(harness.recorder.savedTargets, [nil], "Unconfirmed insertion must not begin automatic capture")
+        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .failed })
+    }
+
+    func testRecoverableInsertionErrorsCopyWithoutFailureAndSensitiveErrorsNeverCopy() async throws {
+        let cases: [(TextInsertionError, Bool)] = [
+            (.targetUnavailable, true), (.accessibilityPermissionDenied, true), (.insertionFailed(.failure), true),
+            (.clipboardUnavailable, true), (.secureInputActive, false), (.blockedSensitiveApplication("Fixture"), false),
+        ]
+        for (error, canCopy) in cases {
+            let harness = try await makeHarness(provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "recognized"),
+                                                capturedTarget: privacyTarget(pid: ProcessInfo.processInfo.processIdentifier))
+            harness.pasteboard.setString("original", forType: .string)
+            let originalChangeCount = harness.pasteboard.changeCount
+            harness.insertion.insertOverride = { _, _, _ in throw error }
+            var settings = makeSettings()
+            settings.automaticallyPasteTranscription = true
+            settings.keepTranscriptionInClipboard = !canCopy
+            await harness.coordinator.start(settings: settings)
+            harness.audio.emitFrame()
+            await harness.coordinator.stop()
+            XCTAssertEqual(harness.pasteboard.string(forType: .string), canCopy ? "recognized" : "original")
+            XCTAssertEqual(harness.recorder.failures.count, canCopy ? 0 : 1)
+            XCTAssertEqual(harness.recorder.snapshots.contains { $0.phase == .completed }, canCopy)
+            if !canCopy { XCTAssertEqual(harness.pasteboard.changeCount, originalChangeCount) }
+        }
+    }
+
+    func testStopDeadlineDuringInsertionCopiesCompleteRecordAndCancelsLateDelivery() async throws {
+        let clock = StopDeadlineTestClock()
+        let probe = InsertionProbe()
+        defer { clock.cancel(); probe.release() }
+        let harness = try await makeHarness(provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "before deadline"),
+                                            capturedTarget: privacyTarget(pid: ProcessInfo.processInfo.processIdentifier))
+        let entered = expectation(description: "Insertion started")
+        let returned = expectation(description: "Late insertion returned")
+        harness.insertion.insertOverride = { text, _, _ in
+            defer { returned.fulfill() }
+            entered.fulfill()
+            await probe.waitForRelease()
+            try Task.checkCancellation()
+            probe.record(text)
+        }
+        await harness.coordinator.setTestStopDeadlineSleep { try await clock.sleep(for: $0) }
+        var settings = makeSettings()
+        settings.automaticallyPasteTranscription = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame()
+        let stop = Task { await harness.coordinator.stop() }
+        await fulfillment(of: [clock.armed, entered], timeout: 5)
+        clock.expire()
+        await stop.value
+        probe.release()
+        await fulfillment(of: [returned], timeout: 1)
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "before deadline")
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+        XCTAssertTrue(harness.recorder.failures.isEmpty)
+        XCTAssertNil(probe.insertedText)
+        let rows = try await harness.history.recent()
+        XCTAssertEqual(rows.map(\.completion), ["complete"])
     }
 
     func testDeviceInterruptionRetainsPartialAndDoesNotInsert() async throws {
@@ -1887,7 +1955,9 @@ final class DictationCoordinatorTests: XCTestCase {
 
         let audio = StubAudioCapture()
         let recorder = SnapshotRecorder()
-        let insertion = TextInsertionService()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let insertion = TextInsertionService(transcriptPasteboard: pasteboard)
+        let capsule = CapsuleController(iconResolver: { _ in nil })
         // Unit tests pin the target (including nil) rather than querying the
         // runner's frontmost application or Accessibility tree.
         insertion.capturedTargetOverride = { capturedTarget }
@@ -1899,13 +1969,14 @@ final class DictationCoordinatorTests: XCTestCase {
             keychain: keychain,
             logger: DebugLogStore(enabled: logging, directory: logDirectory),
             insertion: insertion,
-            capsule: CapsuleController(iconResolver: { _ in nil }),
+            capsule: capsule,
             batchClient: batchSession.map { BatchTranscriptionClient(session: $0) }
                 ?? BatchTranscriptionClient(),
             localRuntime: localRuntime,
             reasoningService: ReasoningService(keychain: keychain, session: reasoningSession),
             realtimeProviderOverride: provider,
-            onTranscriptionSaved: { record, _, _ in recorder.recordSaved(record) },
+            onFailure: { recorder.recordFailure($0) },
+            onTranscriptionSaved: { record, target, _ in recorder.recordSaved(record, target: target) },
             onSnapshot: { recorder.append($0) }
         )
         addTeardownBlock {
@@ -1919,6 +1990,8 @@ final class DictationCoordinatorTests: XCTestCase {
             recorder: recorder,
             history: history,
             insertion: insertion,
+            pasteboard: pasteboard,
+            capsule: capsule,
             logDirectory: logDirectory
         )
     }
@@ -1965,9 +2038,15 @@ private final class SnapshotRecorder {
     var onSnapshot: ((DictationSnapshot) -> Void)?
     private(set) var snapshots: [DictationSnapshot] = []
     private(set) var savedRecords: [TranscriptionRecord] = []
+    private(set) var savedTargets: [TextInsertionTarget?] = []
+    private(set) var failures: [Error] = []
 
     func append(_ snapshot: DictationSnapshot) { snapshots.append(snapshot); onSnapshot?(snapshot) }
-    func recordSaved(_ record: TranscriptionRecord) { savedRecords.append(record) }
+    func recordSaved(_ record: TranscriptionRecord, target: TextInsertionTarget?) {
+        savedRecords.append(record)
+        savedTargets.append(target)
+    }
+    func recordFailure(_ error: Error) { failures.append(error) }
 }
 
 // P2-5: records the text delivered to the stubbed insertion path so the
