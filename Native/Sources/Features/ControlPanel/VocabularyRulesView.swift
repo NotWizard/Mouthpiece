@@ -7,7 +7,6 @@ struct VocabularyRulesView: View {
     var body: some View {
         SettingsPage(title: "personalization.title", subtitle: "personalization.subtitle") {
             CorrectionLearningSection(learning: environment.learning)
-            LearningMetricsSection(learning: environment.learning)
             DictionaryEntriesSection()
         }
     }

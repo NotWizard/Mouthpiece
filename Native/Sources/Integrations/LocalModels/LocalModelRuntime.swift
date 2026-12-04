@@ -79,15 +79,10 @@ actor LocalModelRuntime {
         return LocalModelStatus(runtimeAvailable: binary, modelAvailable: downloaded, running: running)
     }
 
-    func transcribe(pcm16: Data, settings: AppSettings, prompt: String?) async throws -> String {
-        try await transcribe(pcm16: pcm16, settings: settings, prompt: prompt, requestTrace: nil)
-    }
-
     func transcribe(
         pcm16: Data,
         settings: AppSettings,
-        prompt: String?,
-        requestTrace: LearningRequestTrace?
+        prompt: String?
     ) async throws -> String {
         guard operationID == nil else { throw LocalModelRuntimeError.launchFailed("A local transcription is already running.") }
         let id = UUID()
@@ -116,23 +111,19 @@ actor LocalModelRuntime {
                 wav: WAVEncoder.pcm16Mono(pcm16),
                 model: settings.whisperModel,
                 language: settings.preferredLanguage,
-                prompt: prompt,
-                onSubmit: Self.traceSubmission(requestTrace, settings: settings, prompt: prompt, model: settings.whisperModel)
+                prompt: prompt
             )
         case .parakeet:
             result = try await transcribeParakeet(
                 pcm16: pcm16,
-                model: settings.parakeetModel.isEmpty ? "parakeet-tdt-0.6b-v3" : settings.parakeetModel,
-                onSubmit: Self.traceSubmission(requestTrace, settings: settings, prompt: nil,
-                    model: settings.parakeetModel.isEmpty ? "parakeet-tdt-0.6b-v3" : settings.parakeetModel)
+                model: settings.parakeetModel.isEmpty ? "parakeet-tdt-0.6b-v3" : settings.parakeetModel
             )
         case .qwen:
             result = try await transcribeQwen(
                 wav: WAVEncoder.pcm16Mono(pcm16),
                 model: settings.qwenASRModel,
                 language: settings.preferredLanguage,
-                prompt: prompt,
-                onSubmit: Self.traceSubmission(requestTrace, settings: settings, prompt: prompt, model: qwenModelID(settings.qwenASRModel))
+                prompt: prompt
             )
         }
         try Task.checkCancellation()
@@ -141,21 +132,6 @@ actor LocalModelRuntime {
         } catch {
             if operationID == id { await stopAll() }
             throw error
-        }
-    }
-
-    private static func traceSubmission(_ trace: LearningRequestTrace?, settings: AppSettings,
-                                        prompt: String?, model: String) -> @Sendable () -> Void {
-        let supportsPrompt = settings.localTranscriptionProvider != .parakeet
-        let terms = supportsPrompt && prompt == settings.terminologyProfile.preferredTerms.joined(separator: ", ")
-            ? settings.terminologyProfile.preferredTerms : []
-        let language = !supportsPrompt || (settings.localTranscriptionProvider == .qwen && settings.preferredLanguage == "auto")
-            ? nil : settings.preferredLanguage
-        return {
-            trace?.submitted(provider: settings.localTranscriptionProvider.rawValue, model: model,
-                language: language, terms: terms, requestedTerms: settings.terminologyProfile.preferredTerms,
-                mechanism: supportsPrompt && prompt?.isEmpty == false ? "prompt" : "none",
-                notCarriedReason: supportsPrompt ? nil : "unsupported")
         }
     }
 
@@ -181,8 +157,7 @@ actor LocalModelRuntime {
         wav: Data,
         model: String,
         language: String,
-        prompt: String?,
-        onSubmit: @escaping @Sendable () -> Void
+        prompt: String?
     ) async throws -> String {
         let server = try await ensureWhisper(model: model, language: language)
         let endpoint = URL(string: "http://127.0.0.1:\(server.port)/inference")!
@@ -194,8 +169,7 @@ actor LocalModelRuntime {
                 "prompt": prompt,
                 "response_format": "json",
             ],
-            bearerToken: server.apiKey,
-            onSubmit: onSubmit
+            bearerToken: server.apiKey
         )
     }
 
@@ -203,8 +177,7 @@ actor LocalModelRuntime {
         wav: Data,
         model: String,
         language: String,
-        prompt: String?,
-        onSubmit: @escaping @Sendable () -> Void
+        prompt: String?
     ) async throws -> String {
         let server = try await ensureQwen(model: model)
         let endpoint = URL(string: "http://127.0.0.1:\(server.port)/v1/audio/transcriptions")!
@@ -217,13 +190,11 @@ actor LocalModelRuntime {
                 "prompt": prompt,
                 "response_format": "json",
             ],
-            bearerToken: server.apiKey,
-            onSubmit: onSubmit
+            bearerToken: server.apiKey
         )
     }
 
-    private func transcribeParakeet(pcm16: Data, model: String,
-                                   onSubmit: @Sendable () -> Void) async throws -> String {
+    private func transcribeParakeet(pcm16: Data, model: String) async throws -> String {
         let server = try await ensureParakeet(model: model)
         guard let channel = server.channel else { throw LocalModelRuntimeError.invalidResponse("Missing private model channel") }
         let segments = pcm16.chunked(maximumBytes: 15 * 16_000 * 2)
@@ -233,7 +204,6 @@ actor LocalModelRuntime {
             message.appendLittleEndian(UInt32(segment.count))
             message.append(segment)
             try Task.checkCancellation()
-            onSubmit()
             try await channel.write(message)
             let response = try await channel.nextLine(timeout: 60)
             guard let payload = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
@@ -499,8 +469,7 @@ actor LocalModelRuntime {
         endpoint: URL,
         wav: Data,
         fields: [String: String?],
-        bearerToken: String? = nil,
-        onSubmit: @Sendable () -> Void = {}
+        bearerToken: String? = nil
     ) async throws -> String {
         let boundary = "Mouthpiece-\(UUID().uuidString)"
         var body = Data()
@@ -523,7 +492,7 @@ actor LocalModelRuntime {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         if let bearerToken { request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization") }
         request.httpBody = body
-        let (data, response) = try await ProviderHTTP.data(for: request, session: session, onSubmit: onSubmit)
+        let (data, response) = try await ProviderHTTP.data(for: request, session: session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw LocalModelRuntimeError.invalidResponse(ProviderErrorSanitizer.message(from: data, statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0))
         }

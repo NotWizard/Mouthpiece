@@ -229,21 +229,15 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
                 }
             }
             try ensureCurrent(socket: socket, generation: expectedGeneration)
-            let payload = Self.runTaskPayload(taskID: taskID, configuration: configuration,
-                                              model: model, vocabularyID: vocabularyID)
-            let parameters = (payload["payload"] as? [String: Any])?["parameters"] as? [String: Any] ?? [:]
-            let hasVocabularyID = parameters["vocabulary_id"] != nil
-            // A mutable remote vocabulary ID has no immutable revision in
-            // this protocol. Do not claim its current contents were carried.
-            let terms = hasVocabularyID ? []
-                : (parameters["vocabulary"] as? [String: Int])?.keys.sorted() ?? []
-            try requestAuthorization?.check()
-            try await sendJSON(payload, over: socket, onSubmit: {
-                configuration.requestTrace?.submitted(provider: "bailian", model: model.rawValue,
-                    language: nil, terms: terms, requestedTerms: configuration.preferredTerms,
-                    mechanism: hasVocabularyID ? "vocabulary_id" : "vocabulary",
-                    notCarriedReason: hasVocabularyID ? "referenced_vocabulary_unverified" : nil)
-            })
+            try await sendJSON(
+                Self.runTaskPayload(
+                    taskID: taskID,
+                    configuration: configuration,
+                    model: model,
+                    vocabularyID: vocabularyID
+                ),
+                over: socket
+            )
 
             let deadline = ContinuousClock.now + .seconds(30)
             while ContinuousClock.now < deadline {
@@ -389,13 +383,12 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         ]
     }
 
-    private func sendJSON(_ payload: [String: Any], over socket: URLSessionWebSocketTask,
-                          onSubmit: @Sendable () -> Void = {}) async throws {
+    private func sendJSON(_ payload: [String: Any], over socket: URLSessionWebSocketTask) async throws {
         let data = try JSONSerialization.data(withJSONObject: payload)
         guard let text = String(data: data, encoding: .utf8) else {
             throw BailianRealtimeError.protocolError("Unable to encode Bailian request")
         }
-        try await socket.send(.string(text), authorization: requestAuthorization, onSubmit: onSubmit)
+        try await socket.send(.string(text), authorization: requestAuthorization)
     }
 
     private func closeSocket() async {

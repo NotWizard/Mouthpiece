@@ -168,8 +168,7 @@ final class CorrectionLearningController: ObservableObject {
                 nextEligibleAt = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now))
             }
         } catch is CancellationError {
-            // Ending capture or clearing learning cancels its refresh too;
-            // cooperative database cancellation is not a user-facing failure.
+            // Ending capture or clearing learning cancels its refresh too.
             return
         } catch {
             if revision == refreshRevision { failure = .error(error) }
@@ -213,8 +212,6 @@ final class CorrectionLearningController: ObservableObject {
             var sample = CorrectionSample(id: record.id, original: record.text, timestamp: record.timestamp,
                                           application: target?.applicationName ?? "")
             sample.applicationBundleIdentifier = target?.bundleIdentifier
-            sample.observation = LearningObservation(startedAt: .now)
-            var finalObservation: LearningObservation?
             guard sample.original.utf16.count <= 16_000 else {
                 self.captureStatus = "learning.capture.unavailable"
                 return
@@ -249,22 +246,18 @@ final class CorrectionLearningController: ObservableObject {
                                   CFEqual(before.element, current.element),
                                   let corrected = anchor.correctedText(in: current.text) else {
                                 sample.captureOutcome = "changed"
-                                finalObservation = nil
                                 break
                             }
-                            let observedAt = Date()
                             if current.hasMarkedText {
                                 sample.corrected = nil
-                                finalObservation = nil
                                 sample.captureOutcome = "composing"
                                 sample.revision = UUID()
                                 try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
                                 break
                             }
-                            finalObservation = nil
                             if corrected != observed {
                                 observed = corrected
-                                changedAt = observedAt
+                                changedAt = Date()
                                 // A new edit (including Undo) invalidates the previous stable correction.
                                 // Do not retain it if the user leaves before the new text settles.
                                 if sample.corrected != nil {
@@ -272,17 +265,12 @@ final class CorrectionLearningController: ObservableObject {
                                     sample.revision = UUID()
                                     try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
                                 }
-                            } else if observedAt.timeIntervalSince(changedAt) >= 2,
+                            } else if Date().timeIntervalSince(changedAt) >= 2,
                                       sample.corrected != (corrected == sample.original ? nil : corrected) {
                                 sample.corrected = corrected == sample.original ? nil : corrected
                                 sample.revision = UUID()
                                 try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
                                 await self.refresh()
-                            }
-                            if observedAt.timeIntervalSince(changedAt) >= 2,
-                               sample.corrected == (corrected == sample.original ? nil : corrected) {
-                                finalObservation = LearningObservation(startedAt: sample.observation?.startedAt ?? record.timestamp,
-                                                                       endedAt: observedAt, complete: true)
                             }
                         }
                         if sample.captureOutcome == "tracking" {
@@ -302,15 +290,12 @@ final class CorrectionLearningController: ObservableObject {
                     self.failure = .error(error)
                 }
                 sample.captureOutcome = "interrupted"
-                finalObservation = nil
             }
             // Cancellation must not import the observer's last, possibly unsettled
             // text. Finish only the stable row already persisted by this capture.
             let outcome = epoch == self.generation ? (sample.captureOutcome ?? "finished") : "interrupted"
             await self.finishCapture(record.id, storageEpoch: storageEpoch,
-                                     outcome: outcome == "tracking" ? "finished" : outcome, history: history,
-                                     finalObservation: !Task.isCancelled && outcome == "expired" ? finalObservation : nil,
-                                     expectedRevision: sample.revision)
+                                     outcome: outcome == "tracking" ? "finished" : outcome, history: history)
             guard epoch == self.generation else { return }
             await self.refresh()
             // Stopping an observer never starts a new cloud batch.
@@ -319,14 +304,11 @@ final class CorrectionLearningController: ObservableObject {
     }
 
     private func finishCapture(_ recordID: Int64, storageEpoch: UUID, outcome: String,
-                               history: HistoryRepository, finalObservation: LearningObservation? = nil,
-                               expectedRevision: UUID? = nil) async {
+                               history: HistoryRepository) async {
         // The bounded wrapper is independent of the cancelled observer. Retaining
         // its handle lets explicit data clearing revoke a queued database update.
         let operation = Task { try await history.finishCorrectionCapture(id: recordID,
-                                                                          expectedEpoch: storageEpoch, outcome: outcome,
-                                                                          finalObservation: finalObservation,
-                                                                          expectedRevision: expectedRevision) }
+                                                                          expectedEpoch: storageEpoch, outcome: outcome) }
         let finalization = Task<Void, Error> {
             _ = try await DictationCoordinator.reasoningWithTimeout(operation, timeout: .milliseconds(500))
         }
@@ -359,7 +341,6 @@ final class CorrectionLearningController: ObservableObject {
             throw CorrectionLearningError.excludedSource
         }
         sample.captureOutcome = "manual"
-        sample.observation = LearningObservation(startedAt: .now, endedAt: .now, complete: true)
         sample.revision = UUID()
         try await history.saveCorrectionSample(sample, expectedEpoch: storageEpoch)
         await refresh()

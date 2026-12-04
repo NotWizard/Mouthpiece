@@ -878,27 +878,22 @@ final class DictationCoordinatorTests: XCTestCase {
         settings.sensitiveAppBlockInsertion = false
         settings.allowSensitiveAppCloudReasoning = false
         settings.useReasoningModel = true
-        let protectedProvider = ScriptedRealtimeProvider(connect: .succeed, finishText: "secret")
         let leaky = try await makeHarness(
-            provider: protectedProvider,
+            provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "secret"),
             capturedTarget: sensitiveTarget,
             logging: true,
             reasoningSession: makeStubbedReasoningSession()
         )
         await leaky.coordinator.start(settings: settings)
         let leakyRecording = await leaky.coordinator.snapshot()
-        XCTAssertEqual(leakyRecording.phase, .idle)
+        XCTAssertEqual(leakyRecording.phase, .recording)
         leaky.audio.emitFrame(rms: 0.02)
         await leaky.coordinator.stop()
 
-        XCTAssertFalse(
+        XCTAssertTrue(
             leaky.recorder.snapshots.contains { $0.phase == .completed },
-            "A protected target must be rejected before recording or cloud connection"
+            "Allowing insertion must still complete the session; only the sinks are gated"
         )
-        XCTAssertTrue(leaky.recorder.snapshots.contains { $0.phase == .failed })
-        XCTAssertEqual(leaky.audio.startCallCount, 0)
-        let protectedConnections = await protectedProvider.connectCallCount
-        XCTAssertEqual(protectedConnections, 0)
         let leakyRows = try await leaky.history.recent(limit: 10)
         XCTAssertTrue(
             leakyRows.isEmpty,
@@ -911,7 +906,10 @@ final class DictationCoordinatorTests: XCTestCase {
         )
         let leakyLog = try logContents(leaky.logDirectory)
         XCTAssertFalse(leakyLog.contains("secret"), "The debug log must not carry a sensitive transcript")
-        XCTAssertTrue(leakyLog.contains("Dictation session failed"))
+        XCTAssertTrue(
+            leakyLog.contains("sensitiveApp"),
+            "The log sink must record that the gate closed, so the skip is auditable"
+        )
 
         // The pre-existing insertion gate is unchanged: with the block policy on
         // the session fails with blockedSensitiveApplication and saves nothing.
@@ -929,7 +927,7 @@ final class DictationCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(
             blocking.recorder.snapshots.first { $0.phase == .failed }?.errorMessage,
-            AppLocalization.error(TextInsertionError.blockedSensitiveApplication("1Password"), language: settings.uiLanguage)
+            AppLocalization.error(TextInsertionError.blockedSensitiveApplication("1Password"), language: blockingSettings.uiLanguage)
         )
         let blockedRows = try await blocking.history.recent(limit: 10)
         XCTAssertTrue(blockedRows.isEmpty)
@@ -1461,8 +1459,8 @@ final class DictationCoordinatorTests: XCTestCase {
         let history = harness.history
         harness.insertion.insertOverride = { text, _, _ in
             let persisted = try await history.recent()
-            XCTAssertEqual(persisted.first?.text, text, "History must commit before an uncertain editor write")
-            throw TextInsertionError.insertionUncertain
+            XCTAssertEqual(persisted.first?.text, text, "History must commit before a failed editor write")
+            throw TextInsertionError.targetBusy("Fixture")
         }
         var settings = makeSettings()
         settings.automaticallyPasteTranscription = true
@@ -1635,122 +1633,20 @@ final class DictationCoordinatorTests: XCTestCase {
         }
     }
 
-    func testPrivacyChangeStopsQueuedAudioAndDoesNotFallback() async throws {
-        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "must not be saved")
-        let runtime = StubLocalRuntime(text: "must not recover")
-        let target = privacyTarget(pid: 400)
-        let state = PrivacyTargetFixture(target)
-        let harness = try await makeHarness(provider: provider, localRuntime: runtime, capturedTarget: target)
+    func testFocusChangesDoNotCancelDictation() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "recognized")
+        let original = privacyTarget(pid: 400)
+        let state = PrivacyTargetFixture(original)
+        let harness = try await makeHarness(provider: provider, capturedTarget: original)
         harness.insertion.capturedTargetOverride = { state.target }
-        var settings = makeSettings()
-        settings.allowLocalFallback = true
-        await harness.coordinator.start(settings: settings)
+        await harness.coordinator.start(settings: makeSettings())
+        state.target = privacyTarget(pid: 401)
         harness.audio.emitFrame()
         try await waitForSentBytes(640, provider: provider)
-        await provider.setSendDelay(.seconds(2))
-        for _ in 0..<30 { harness.audio.emitFrame() }
-        for _ in 0..<200 {
-            if await provider.sendStartedCount >= 2 { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        state.target = privacyTarget(pid: 401)
-        try await waitForPrivacyIdle(harness.coordinator)
-        harness.audio.emitFrame()
-        await provider.emit(.final("late text"))
         await harness.coordinator.stop()
-        let sent = await provider.sentByteCount
-        let starts = await provider.sendStartedCount
-        let localCalls = await runtime.transcribeCallCount
-        XCTAssertEqual(sent, 640)
-        XCTAssertEqual(starts, 2, "Only the already-started send may exist; no queued chunk may start after revocation")
-        XCTAssertEqual(localCalls, 0)
-        let rows = try await harness.history.recent()
-        XCTAssertTrue(rows.isEmpty)
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
-        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
-    }
-
-    func testSecureInputAndClosedTargetRevokeBeforeAnotherSend() async throws {
-        for secureInput in [true, false] {
-            let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "discard")
-            let target = privacyTarget(pid: 400)
-            let state = PrivacyTargetFixture(target)
-            let harness = try await makeHarness(provider: provider, capturedTarget: target)
-            harness.insertion.capturedTargetOverride = { state.target }
-            harness.insertion.secureInputActive = { state.secureInput }
-            await harness.coordinator.start(settings: makeSettings())
-            harness.audio.emitFrame()
-            try await waitForSentBytes(640, provider: provider)
-            if secureInput { state.secureInput = true } else { state.target = nil }
-            harness.audio.emitFrame()
-            try await waitForPrivacyIdle(harness.coordinator)
-            let bytes = await provider.sentByteCount
-            XCTAssertEqual(bytes, 640)
-            let rows = try await harness.history.recent()
-            XCTAssertTrue(rows.isEmpty)
-        }
-    }
-
-    func testSameApplicationFocusChangeRevokesButUnknownTerminalStillWorks() async throws {
-        let first = AXUIElementCreateApplication(800)
-        let second = AXUIElementCreateApplication(801)
-        let target = privacyTarget(pid: 400, element: first)
-        let state = PrivacyTargetFixture(target)
-        let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "discard")
-        let harness = try await makeHarness(provider: provider, capturedTarget: target)
-        harness.insertion.capturedTargetOverride = { state.target }
-        await harness.coordinator.start(settings: makeSettings())
-        state.target = privacyTarget(pid: 400, element: second)
-        try await waitForPrivacyIdle(harness.coordinator)
-        XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .completed })
-        XCTAssertFalse(TextInsertionService.privacyContextMatches(target, privacyTarget(pid: 400)))
-
-        let terminal = TextInsertionTarget(processIdentifier: 500, bundleIdentifier: "com.apple.Terminal", applicationName: "Terminal")
-        let unknownProvider = ScriptedRealtimeProvider(connect: .succeed, finishText: "terminal dictation")
-        let unknown = try await makeHarness(provider: unknownProvider, capturedTarget: terminal)
-        await unknown.coordinator.start(settings: makeSettings())
-        unknown.audio.emitFrame()
-        await unknown.coordinator.stop()
-        XCTAssertTrue(unknown.recorder.snapshots.contains { $0.phase == .completed })
-        let rows = try await unknown.history.recent()
-        XCTAssertEqual(rows.first?.text, "terminal dictation")
-    }
-
-    func testPrivacyBaselineChangePreventsCaptureAndConnection() async throws {
-        let provider = ScriptedRealtimeProvider(connect: .succeed)
-        let ordinary = privacyTarget(pid: 400)
-        let protected = TextInsertionTarget(processIdentifier: 400, bundleIdentifier: "com.example.fixture",
-                                             applicationName: "Fixture", isSecureInput: true)
-        let state = PrivacyTargetFixture(ordinary)
-        let harness = try await makeHarness(provider: provider, capturedTarget: ordinary)
-        harness.insertion.capturedTargetOverride = {
-            state.reads += 1
-            return state.reads == 1 ? ordinary : protected
-        }
-        await harness.coordinator.start(settings: makeSettings())
-        try await waitForPrivacyIdle(harness.coordinator)
-        XCTAssertGreaterThanOrEqual(state.reads, 2)
-        XCTAssertEqual(harness.audio.startCallCount, 0)
-        let connections = await provider.connectCallCount
-        XCTAssertEqual(connections, 0)
-    }
-
-    func testTightenedPrivacyPolicyCancelsAndDoesNotSilentlyRestart() async throws {
-        let provider = ScriptedRealtimeProvider(connect: .succeed)
-        let target = privacyTarget(pid: 400)
-        let harness = try await makeHarness(provider: provider, capturedTarget: target)
-        var settings = makeSettings()
-        await harness.coordinator.start(settings: settings, privacyRevision: 0)
-        settings.correctionExcludedApplications = ["com.example.fixture"]
-        await harness.coordinator.updatePrivacyPolicy(settings, revision: 1)
-        harness.audio.emitFrame()
-        try await waitForPrivacyIdle(harness.coordinator)
-        settings.correctionExcludedApplications = []
-        await harness.coordinator.updatePrivacyPolicy(settings, revision: 2)
-        let snapshot = await harness.coordinator.snapshot()
-        XCTAssertEqual(snapshot.phase, .idle)
-        let bytes = await provider.sentByteCount
-        XCTAssertEqual(bytes, 0)
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
+        let records = try await harness.history.recent()
+        XCTAssertEqual(records.first?.text, "recognized")
     }
 
     func testHistoryPermissionAndOldPrivacyEventsCannotAffectNextSession() async throws {
@@ -1921,419 +1817,6 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertTrue(rows.isEmpty)
     }
 
-    func testRecoveryRetainsOneRecordingInMemoryWithFixedLifetime() async throws {
-        let (harness, snapshot) = try await makeFailedRecovery()
-        XCTAssertEqual(snapshot.expiresAt.timeIntervalSince(snapshot.createdAt), 300, accuracy: 0.001)
-        XCTAssertEqual(snapshot.durationSeconds, 1, accuracy: 0.001)
-        XCTAssertEqual(snapshot.phase, .available)
-        XCTAssertFalse(snapshot.isPartial)
-        let byteCount = await harness.coordinator.retainedRecoveryByteCountForTesting()
-        XCTAssertEqual(byteCount, 32_000)
-        XCTAssertTrue(harness.recorder.snapshots.contains { $0.sessionID == snapshot.originSessionID })
-        let history = try await harness.history.recent()
-        XCTAssertTrue(history.isEmpty)
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
-        let directory = harness.logDirectory.deletingLastPathComponent()
-        let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
-        XCTAssertFalse(files.contains { ["wav", "pcm", "m4a"].contains($0.pathExtension) })
-    }
-
-    func testRecoveryLocalPreviewHasNoImplicitOutputAndExplicitSaveIsIdempotent() async throws {
-        let runtime = StubLocalRuntime(text: "review this recovered text")
-        let (harness, snapshot) = try await makeFailedRecovery(runtime: runtime)
-        var settings = makeSettings()
-        settings.useReasoningModel = true
-        settings.automaticallyPasteTranscription = true
-        settings.keepTranscriptionInClipboard = true
-        let probe = InsertionProbe()
-        harness.insertion.insertOverride = { text, _, _ in probe.record(text) }
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 1)
-        let route = try XCTUnwrap(routes.first { $0.kind == .local })
-        try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 1)
-        let result = await harness.coordinator.recoverySnapshot()
-        XCTAssertEqual(result?.previewText, "review this recovered text")
-        XCTAssertEqual(result?.phase, .preview)
-        XCTAssertEqual(result?.originSessionID, snapshot.originSessionID)
-        XCTAssertNil(probe.insertedText)
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty, "Recovery must not start correction learning")
-        let beforeSave = try await harness.history.recent()
-        XCTAssertTrue(beforeSave.isEmpty)
-        let retained = await harness.coordinator.retainedRecoveryByteCountForTesting()
-        XCTAssertEqual(retained, 0, "Successful recovery releases the recording, keeping only the preview")
-        let first = try await harness.coordinator.saveRecoveryPreview(id: snapshot.id, settings: settings, privacyRevision: 1)
-        let second = try await harness.coordinator.saveRecoveryPreview(id: snapshot.id, settings: settings, privacyRevision: 1)
-        XCTAssertEqual(first.id, second.id)
-        XCTAssertEqual(first.completion, "complete")
-        let records = try await harness.history.recent()
-        XCTAssertEqual(records.count, 1)
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
-    }
-
-    func testRecoveryFailedAttemptsDoNotExtendDeadlineOrChangeOrigin() async throws {
-        let runtime = StubLocalRuntime(text: "unused", failure: PrivacyFixtureFailure.localUnavailable)
-        let (harness, snapshot) = try await makeFailedRecovery(runtime: runtime)
-        let settings = makeSettings()
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 0)
-        let route = try XCTUnwrap(routes.first)
-        var attempts = Set<UUID>()
-        for _ in 0..<2 {
-            do {
-                try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 0)
-                XCTFail("The failing runtime must surface its failure")
-            } catch PrivacyFixtureFailure.localUnavailable {} catch { XCTFail("Unexpected error: \(error)") }
-            let current = await harness.coordinator.recoverySnapshot()
-            let next = try XCTUnwrap(current)
-            XCTAssertEqual(next.phase, .available)
-            XCTAssertEqual(next.expiresAt, snapshot.expiresAt)
-            XCTAssertEqual(next.originSessionID, snapshot.originSessionID)
-            attempts.insert(try XCTUnwrap(next.attemptID))
-        }
-        XCTAssertEqual(attempts.count, 2)
-    }
-
-    func testRecoveryDiscardCancelsBusyAttemptAndRejectsDuplicateRetry() async throws {
-        let runtime = DeferredRecoveryRuntime()
-        let (harness, snapshot) = try await makeFailedRecovery(runtime: runtime)
-        let settings = makeSettings()
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 0)
-        let route = try XCTUnwrap(routes.first)
-        let retry = Task { try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 0) }
-        try await waitForRecoveryRuntime(runtime)
-        do {
-            try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 0)
-            XCTFail("A duplicate retry must not dispatch another request")
-        } catch RecoveryError.busy {} catch { XCTFail("Unexpected error: \(error)") }
-        await harness.coordinator.discardRecovery(id: snapshot.id)
-        await runtime.release("late recovery")
-        do { try await retry.value; XCTFail("Discarded recovery must not succeed") } catch {}
-        let current = await harness.coordinator.recoverySnapshot()
-        XCTAssertNil(current)
-        let calls = await runtime.calls
-        XCTAssertEqual(calls, 1)
-        let records = try await harness.history.recent()
-        XCTAssertTrue(records.isEmpty)
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
-    }
-
-    func testRecoveryLateResultCannotAffectNewDictation() async throws {
-        let runtime = DeferredRecoveryRuntime()
-        let (harness, snapshot) = try await makeFailedRecovery(runtime: runtime)
-        let settings = makeSettings()
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 0)
-        let route = try XCTUnwrap(routes.first)
-        let retry = Task { try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 0) }
-        try await waitForRecoveryRuntime(runtime)
-        await harness.coordinator.start(settings: settings)
-        let newSession = await harness.coordinator.snapshot()
-        XCTAssertEqual(newSession.phase, .recording)
-        XCTAssertNotEqual(newSession.sessionID, snapshot.originSessionID)
-        await runtime.release("must not enter the new session")
-        _ = try? await retry.value
-        let after = await harness.coordinator.snapshot()
-        XCTAssertEqual(after.sessionID, newSession.sessionID)
-        XCTAssertEqual(after.phase, .recording)
-        XCTAssertEqual(after.partialText, "")
-        let recovery = await harness.coordinator.recoverySnapshot()
-        XCTAssertNil(recovery)
-        await harness.coordinator.cancel()
-    }
-
-    func testRecoveryExpiryCancelsBusyAttemptAndPublishesRemoval() async throws {
-        let runtime = DeferredRecoveryRuntime()
-        let provider = ScriptedRealtimeProvider(connect: .succeed)
-        await provider.setFinishError(.connectionLost("fixture failure"))
-        let harness = try await makeHarness(provider: provider, localRuntime: runtime)
-        await harness.coordinator.setTestRecoveryLifetime(0.25)
-        let settings = makeSettings()
-        await harness.coordinator.start(settings: settings)
-        harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
-        let stopping = Task { await harness.coordinator.stop() }
-        let snapshot = try await waitForRecovery(harness.coordinator)
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 0)
-        let route = try XCTUnwrap(routes.first)
-        let retry = Task { try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 0) }
-        try await waitForRecoveryRuntime(runtime)
-        try await Task.sleep(for: .milliseconds(300))
-        let current = await harness.coordinator.recoverySnapshot()
-        XCTAssertNil(current)
-        XCTAssertTrue(harness.recorder.recoveries.last.map { $0 == nil } == true)
-        await runtime.release("expired result")
-        _ = try? await retry.value
-        await stopping.value
-        let bytes = await harness.coordinator.retainedRecoveryByteCountForTesting()
-        XCTAssertEqual(bytes, 0)
-    }
-
-    func testRecoveryPrivacyTighteningWhileIdlePermanentlyClearsRecording() async throws {
-        for policy in 0..<3 {
-            let (harness, snapshot) = try await makeFailedRecovery()
-            var settings = makeSettings()
-            switch policy {
-            case 0: settings.historyEnabled = false
-            case 1: settings.correctionExcludedApplications = ["com.fixture.editor"]
-            default: settings.useLocalTranscription = true
-            }
-            await harness.coordinator.updatePrivacyPolicy(settings, revision: 1)
-            let cleared = await harness.coordinator.recoverySnapshot()
-            XCTAssertNil(cleared)
-            await harness.coordinator.updatePrivacyPolicy(makeSettings(), revision: 2)
-            do {
-                _ = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: makeSettings(), privacyRevision: 2)
-                XCTFail("Broader policy cannot resurrect cleared audio")
-            } catch RecoveryError.unavailable {} catch { XCTFail("Unexpected error: \(error)") }
-        }
-    }
-
-    func testRecoveryInterruptedRecordingRemainsPartialAfterSuccessfulRetry() async throws {
-        let runtime = StubLocalRuntime(text: "only the captured part")
-        let provider = ScriptedRealtimeProvider(connect: .succeed)
-        await provider.setFinishError(.connectionLost("fixture disconnect"))
-        let harness = try await makeHarness(provider: provider, localRuntime: runtime)
-        let settings = makeSettings()
-        await harness.coordinator.start(settings: settings)
-        harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
-        harness.audio.interrupt()
-        let snapshot = try await waitForRecovery(harness.coordinator)
-        XCTAssertTrue(snapshot.isPartial)
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 0)
-        let route = try XCTUnwrap(routes.first)
-        try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 0)
-        let record = try await harness.coordinator.saveRecoveryPreview(id: snapshot.id, settings: settings, privacyRevision: 0)
-        XCTAssertEqual(record.completion, "partial")
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
-    }
-
-    func testRecoveryRevalidatesCloudDestinationAndReadsFreshCredential() async throws {
-        let credentials = InMemoryCredentialStore(seed: [.volcengine: "fixture-realtime", .customTranscription: "old-key"])
-        let session = makeStubbedBatchSession(text: "unused")
-        BatchStubURLProtocol.handler = { _ in (200, #"{"text":"explicit cloud retry"}"#) }
-        let (harness, snapshot) = try await makeFailedRecovery(batchSession: session, credentials: credentials)
-        var settings = makeSettings(provider: "custom")
-        settings.cloudTranscriptionBaseURL = "https://first.example.test/v1"
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 1)
-        let oldRoute = try XCTUnwrap(routes.first { $0.kind == .cloud })
-        XCTAssertEqual(oldRoute.host, "first.example.test")
-        settings.cloudTranscriptionBaseURL = "https://second.example.test/v1"
-        await harness.coordinator.updatePrivacyPolicy(settings, revision: 2)
-        do {
-            try await harness.coordinator.retryRecovery(id: snapshot.id, route: oldRoute, settings: settings, privacyRevision: 2)
-            XCTFail("A stale reviewed destination must not dispatch")
-        } catch RecoveryError.routeChanged {} catch { XCTFail("Unexpected error: \(error)") }
-        XCTAssertTrue(BatchStubURLProtocol.requests.isEmpty)
-        let refreshed = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 2)
-        let route = try XCTUnwrap(refreshed.first { $0.kind == .cloud })
-        try await credentials.write("fresh-key", for: .customTranscription)
-        try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 2)
-        XCTAssertEqual(BatchStubURLProtocol.requests.count, 1)
-        XCTAssertEqual(BatchStubURLProtocol.requests.first?.url?.host, "second.example.test")
-        XCTAssertEqual(BatchStubURLProtocol.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer fresh-key")
-        let result = await harness.coordinator.recoverySnapshot()
-        XCTAssertEqual(result?.previewText, "explicit cloud retry")
-    }
-
-    func testRecoveryCancelAndShutdownClearAvailableSlot() async throws {
-        for shutdown in [false, true] {
-            let (harness, _) = try await makeFailedRecovery()
-            if shutdown { await harness.coordinator.shutdown() }
-            else { await harness.coordinator.cancel() }
-            let state = await harness.coordinator.recoverySnapshot()
-            XCTAssertNil(state)
-            let retained = await harness.coordinator.retainedRecoveryByteCountForTesting()
-            XCTAssertEqual(retained, 0)
-        }
-    }
-
-    func testRecoveryRevocationDuringCredentialReadPreventsCloudUpload() async throws {
-        let credentials = RecoveryCredentialStore()
-        let session = makeStubbedBatchSession(text: "must not upload")
-        let (harness, snapshot) = try await makeFailedRecovery(batchSession: session, credentials: credentials)
-        var settings = makeSettings(provider: "custom")
-        settings.cloudTranscriptionBaseURL = "https://retry.example.test/v1"
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 1)
-        let route = try XCTUnwrap(routes.first { $0.kind == .cloud })
-        await credentials.suspendNextRead()
-        let retrySettings = settings
-        let retry = Task { try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: retrySettings, privacyRevision: 1) }
-        for _ in 0..<400 {
-            if await credentials.isWaiting { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        let waiting = await credentials.isWaiting
-        XCTAssertTrue(waiting)
-        settings.useLocalTranscription = true
-        await harness.coordinator.updatePrivacyPolicy(settings, revision: 2)
-        await credentials.release()
-        do { try await retry.value; XCTFail("Revoked retry must fail") } catch {}
-        XCTAssertTrue(BatchStubURLProtocol.requests.isEmpty)
-        let current = await harness.coordinator.recoverySnapshot()
-        XCTAssertNil(current)
-    }
-
-    func testRecoveryQueuedSaveCannotWriteAfterHistoryPermissionCloses() async throws {
-        let (harness, snapshot) = try await makeFailedRecovery()
-        var settings = makeSettings()
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 0)
-        let route = try XCTUnwrap(routes.first)
-        try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 0)
-        let entered = expectation(description: "History actor is occupied")
-        let release = DispatchSemaphore(value: 0)
-        let blocker = Task { await harness.history.blockForPrivacyTest(release) { entered.fulfill() } }
-        await fulfillment(of: [entered], timeout: 1)
-        let saveSettings = settings
-        let saving = Task { try await harness.coordinator.saveRecoveryPreview(id: snapshot.id, settings: saveSettings, privacyRevision: 0) }
-        for _ in 0..<400 {
-            if await harness.coordinator.hasPendingRecoverySaveForTesting() { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        let pending = await harness.coordinator.hasPendingRecoverySaveForTesting()
-        XCTAssertTrue(pending)
-        settings.historyEnabled = false
-        await harness.coordinator.updatePrivacyPolicy(settings, revision: 1)
-        release.signal()
-        await blocker.value
-        do { _ = try await saving.value; XCTFail("A queued recovery save must respect revocation") } catch {}
-        let records = try await harness.history.recent()
-        XCTAssertTrue(records.isEmpty)
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
-    }
-
-    func testRecoverySecureInputRejectsPreviewAndClearsSource() async throws {
-        let (harness, snapshot) = try await makeFailedRecovery()
-        harness.insertion.secureInputActive = { true }
-        do {
-            _ = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: makeSettings(), privacyRevision: 0)
-            XCTFail("Secure Input must revoke recovery")
-        } catch SessionPrivacyError.contextChanged {} catch { XCTFail("Unexpected error: \(error)") }
-        let current = await harness.coordinator.recoverySnapshot()
-        XCTAssertNil(current)
-    }
-
-    func testRecoveryNeverRetainsSilenceOrExplicitlyCancelledAudio() async throws {
-        for cancel in [false, true] {
-            let provider = ScriptedRealtimeProvider(connect: .succeed)
-            await provider.setFinishError(.connectionLost("fixture failure"))
-            let harness = try await makeHarness(provider: provider, localRuntime: StubLocalRuntime(text: "unused"))
-            await harness.coordinator.start(settings: makeSettings())
-            harness.audio.emitFrame(byteCount: 32_000, rms: cancel ? 0.03 : 0)
-            if cancel { await harness.coordinator.cancel() }
-            else { await harness.coordinator.stop() }
-            let state = await harness.coordinator.recoverySnapshot()
-            XCTAssertNil(state)
-            let retained = await harness.coordinator.retainedRecoveryByteCountForTesting()
-            XCTAssertEqual(retained, 0)
-        }
-    }
-
-    func testRecoveryRequestAttributionKeepsOriginalCohortAndAdoptsOnlySuccessfulAttempt() async throws {
-        var originalSettings = makeSettings()
-        originalSettings.correctionLearningEnabled = true
-        originalSettings.useReasoningModel = true
-        originalSettings.translationEnabled = true
-        originalSettings.terminologyProfile.replacementRules = ["FixtureTerm": "Should not replace recovery"]
-        originalSettings.terminologyProfile.preferredTerms = ["FixtureTerm"]
-        let session = makeStubbedBatchSession(status: 500, text: "first attempt fails")
-        let credentials = InMemoryCredentialStore(seed: [.volcengine: "fixture-key", .customTranscription: "fixture-key"])
-        let (harness, snapshot) = try await makeFailedRecovery(batchSession: session, credentials: credentials,
-                                                              initialSettings: originalSettings)
-        let originalValue = await harness.coordinator.recoveryLearningContextForTesting()
-        let original = try XCTUnwrap(originalValue)
-        let epoch = await harness.history.correctionEpoch()
-        XCTAssertEqual(original.originSessionID, snapshot.originSessionID)
-        XCTAssertEqual(original.learningEpoch, epoch)
-        XCTAssertLessThanOrEqual(original.startedAt, snapshot.createdAt)
-        var settings = originalSettings
-        settings.cloudTranscriptionProvider = "custom"
-        settings.cloudTranscriptionBaseURL = "https://attribution.example.test/v1"
-        let routes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 1)
-        let route = try XCTUnwrap(routes.first { $0.kind == .cloud })
-        do {
-            try await harness.coordinator.retryRecovery(id: snapshot.id, route: route, settings: settings, privacyRevision: 1)
-            XCTFail("The first fixture HTTP response is a failure")
-        } catch {}
-        let failedValue = await harness.coordinator.recoveryLearningContextForTesting()
-        let failed = try XCTUnwrap(failedValue)
-        XCTAssertEqual(failed.requests.count, 1)
-        XCTAssertFalse(failed.requests[0].adopted)
-        settings.cloudTranscriptionBaseURL = "https://second-attribution.example.test/v1"
-        settings.customPrompt = "Unused recovery cleanup prompt"
-        let currentRoutes = try await harness.coordinator.recoveryRoutes(id: snapshot.id, settings: settings, privacyRevision: 2)
-        let currentRoute = try XCTUnwrap(currentRoutes.first { $0.kind == .cloud })
-        BatchStubURLProtocol.handler = { request in
-            XCTAssertEqual(request.url?.host, "second-attribution.example.test")
-            return (200, #"{"text":"FixtureTerm recovered"}"#)
-        }
-        try await harness.coordinator.retryRecovery(id: snapshot.id, route: currentRoute, settings: settings, privacyRevision: 2)
-        let finalValue = await harness.coordinator.recoveryLearningContextForTesting()
-        let final = try XCTUnwrap(finalValue)
-        XCTAssertEqual(final.originSessionID, original.originSessionID)
-        XCTAssertEqual(final.startedAt, original.startedAt)
-        XCTAssertEqual(final.learningEpoch, original.learningEpoch)
-        XCTAssertTrue(original.reasoningConfiguration.hasPrefix("cleanup=true;translation=true;"))
-        XCTAssertTrue(final.reasoningConfiguration.hasPrefix("cleanup=false;translation=false;"))
-        XCTAssertNotEqual(final.reasoningConfiguration, original.reasoningConfiguration)
-        XCTAssertNotEqual(final.reasoningConfiguration, failed.reasoningConfiguration, "Changed recovery destinations remain separate groups")
-        XCTAssertEqual(final.requests.count, 2)
-        XCTAssertNotEqual(final.requests[0].attemptID, final.requests[1].attemptID)
-        XCTAssertFalse(final.requests[0].adopted)
-        XCTAssertTrue(final.requests[1].adopted)
-        XCTAssertTrue(final.requests[1].completed)
-        XCTAssertEqual(final.requests[1].vocabulary.terms, ["FixtureTerm"])
-        let before = try await harness.history.recent()
-        XCTAssertTrue(before.isEmpty)
-        let record = try await harness.coordinator.saveRecoveryPreview(id: snapshot.id, settings: settings, privacyRevision: 2)
-        XCTAssertEqual(record.text, "FixtureTerm recovered")
-        let persisted = try await harness.history.learningContext(historyID: record.id)
-        XCTAssertEqual(persisted?.reasoningConfiguration, final.reasoningConfiguration)
-        XCTAssertTrue(harness.recorder.savedRecords.isEmpty, "Retries never synthesize user correction evidence")
-    }
-
-    func testRecoveryPublicationRevisionSurvivesDiscardAndNewSession() async throws {
-        let (harness, snapshot) = try await makeFailedRecovery()
-        let before = try XCTUnwrap(harness.recorder.recoveryRevisions.last)
-        await harness.coordinator.discardRecovery(id: snapshot.id)
-        await harness.coordinator.start(settings: makeSettings())
-        await harness.coordinator.cancel()
-        let revisions = harness.recorder.recoveryRevisions
-        XCTAssertGreaterThan(try XCTUnwrap(revisions.last), before)
-        XCTAssertEqual(Set(revisions).count, revisions.count)
-        XCTAssertTrue(zip(revisions, revisions.dropFirst()).allSatisfy { pair in pair.0 < pair.1 },
-                      "The publisher must never reset its revision when a slot or session ends")
-        XCTAssertTrue(harness.recorder.recoveries.last.map { $0 == nil } == true)
-    }
-
-    private func makeFailedRecovery(
-        runtime: any LocalTranscriptionRuntime = StubLocalRuntime(text: "recovered fixture"),
-        batchSession: URLSession? = nil, credentials: (any CredentialStore)? = nil,
-        initialSettings: AppSettings? = nil
-    ) async throws -> (Harness, RecoverySnapshot) {
-        let provider = ScriptedRealtimeProvider(connect: .succeed)
-        await provider.setFinishError(.connectionLost("fixture failure"))
-        let target = TextInsertionTarget(processIdentifier: 400, bundleIdentifier: "com.fixture.editor", applicationName: "Fixture")
-        let harness = try await makeHarness(provider: provider, localRuntime: runtime, capturedTarget: target,
-                                            batchSession: batchSession, credentials: credentials)
-        await harness.coordinator.start(settings: initialSettings ?? makeSettings())
-        harness.audio.emitFrame(Data(repeating: 7, count: 32_000), rms: 0.03)
-        await harness.coordinator.stop()
-        let snapshot = await harness.coordinator.recoverySnapshot()
-        return (harness, try XCTUnwrap(snapshot))
-    }
-
-    private func waitForRecovery(_ coordinator: DictationCoordinator) async throws -> RecoverySnapshot {
-        for _ in 0..<600 {
-            if let snapshot = await coordinator.recoverySnapshot() { return snapshot }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        throw RecoveryError.unavailable
-    }
-
-    private func waitForRecoveryRuntime(_ runtime: DeferredRecoveryRuntime) async throws {
-        for _ in 0..<400 {
-            if await runtime.isWaiting { return }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        XCTFail("The controlled recovery runtime did not receive the request")
-    }
-
     private func privacyTarget(pid: pid_t, element: AXUIElement? = nil) -> TextInsertionTarget {
         TextInsertionTarget(processIdentifier: pid, bundleIdentifier: "com.example.fixture", applicationName: "Fixture", focusedElement: element)
     }
@@ -2422,7 +1905,6 @@ final class DictationCoordinatorTests: XCTestCase {
             localRuntime: localRuntime,
             reasoningService: ReasoningService(keychain: keychain, session: reasoningSession),
             realtimeProviderOverride: provider,
-            onRecovery: { recorder.recordRecovery($0, revision: $1) },
             onTranscriptionSaved: { record, _, _ in recorder.recordSaved(record) },
             onSnapshot: { recorder.append($0) }
         )
@@ -2483,15 +1965,9 @@ private final class SnapshotRecorder {
     var onSnapshot: ((DictationSnapshot) -> Void)?
     private(set) var snapshots: [DictationSnapshot] = []
     private(set) var savedRecords: [TranscriptionRecord] = []
-    private(set) var recoveries: [RecoverySnapshot?] = []
-    private(set) var recoveryRevisions: [UInt64] = []
 
     func append(_ snapshot: DictationSnapshot) { snapshots.append(snapshot); onSnapshot?(snapshot) }
     func recordSaved(_ record: TranscriptionRecord) { savedRecords.append(record) }
-    func recordRecovery(_ snapshot: RecoverySnapshot?, revision: UInt64) {
-        recoveries.append(snapshot)
-        recoveryRevisions.append(revision)
-    }
 }
 
 // P2-5: records the text delivered to the stubbed insertion path so the
@@ -2531,26 +2007,6 @@ private actor SuspendedPrivacyCredentials: CredentialStore {
     func delete(_ account: CredentialAccount) {}
     func release() {
         waiter?.resume(returning: "unit-test-key")
-        waiter = nil
-    }
-}
-
-private actor RecoveryCredentialStore: CredentialStore {
-    private var shouldSuspend = false
-    private var waiter: CheckedContinuation<String?, Never>?
-    var isWaiting: Bool { waiter != nil }
-    func suspendNextRead() { shouldSuspend = true }
-    func read(_ account: CredentialAccount) async throws -> String? {
-        if shouldSuspend {
-            shouldSuspend = false
-            return await withCheckedContinuation { waiter = $0 }
-        }
-        return "fixture-key"
-    }
-    func write(_ value: String, for account: CredentialAccount) {}
-    func delete(_ account: CredentialAccount) {}
-    func release() {
-        waiter?.resume(returning: "fixture-key")
         waiter = nil
     }
 }
@@ -2730,24 +2186,6 @@ private actor ScriptedRealtimeProvider: RealtimeTranscriptionProvider {
 // P1-2: the local transcription edge is an out-of-process whisper server in
 // production, so the realtime-only local fallback is only testable through the
 // LocalTranscriptionRuntime seam.
-private actor DeferredRecoveryRuntime: LocalTranscriptionRuntime {
-    private var waiter: CheckedContinuation<String, Never>?
-    private(set) var calls = 0
-    var isWaiting: Bool { waiter != nil }
-    func status(provider: LocalTranscriptionProvider, model: String) -> LocalModelStatus {
-        LocalModelStatus(runtimeAvailable: true, modelAvailable: true, running: false)
-    }
-    func transcribe(pcm16: Data, settings: AppSettings, prompt: String?) async throws -> String {
-        calls += 1
-        return await withCheckedContinuation { waiter = $0 }
-    }
-    func release(_ text: String) {
-        waiter?.resume(returning: text)
-        waiter = nil
-    }
-    func stopAll() { release("released on teardown") }
-}
-
 private actor StubLocalRuntime: LocalTranscriptionRuntime {
     private let text: String
     private let failure: Error?

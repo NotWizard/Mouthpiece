@@ -8,7 +8,6 @@ struct HistoryView: View {
     @State private var query = ""
     @State private var dateFilter = HistoryDateFilter.all
     @State private var showingClearConfirmation = false
-    @State private var reviewRecord: TranscriptionRecord?
 
     var body: some View {
         let records = filteredRecords
@@ -47,9 +46,7 @@ struct HistoryView: View {
                                 onCopyOriginal: { rawText in copy(rawText) },
                                 onDelete: { delete(item) },
                                 onCorrect: environment.settings.correctionLearningEnabled && environment.settings.historyEnabled && item.completion == "complete"
-                                    ? { environment.learning.editCorrection(item) } : nil,
-                                onReview: environment.settings.correctionLearningEnabled && environment.settings.historyEnabled && item.completion == "complete"
-                                    ? { reviewRecord = item } : nil
+                                    ? { environment.learning.editCorrection(item) } : nil
                             )
                         }
                         if environment.hasMoreHistory {
@@ -102,7 +99,6 @@ struct HistoryView: View {
         .onAppear {
             environment.refreshHistory()
         }
-        .sheet(item: $reviewRecord) { record in LearningReviewSheet(recordID: record.id) }
     }
 
     private var filteredRecords: [TranscriptionRecord] {
@@ -137,7 +133,6 @@ struct HistoryCard: View {
     let onCopyOriginal: (String) -> Void
     let onDelete: () -> Void
     var onCorrect: (() -> Void)? = nil
-    var onReview: (() -> Void)? = nil
 
     private var originalText: String? {
         guard let rawText = item.rawText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -147,16 +142,25 @@ struct HistoryCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    timestamp
-                    Spacer()
-                    actions
+            HStack {
+                Image(systemName: "clock")
+                Text(AppLocalization.date(item.timestamp, language: environment.settings.uiLanguage))
+                Spacer()
+                if let onCorrect {
+                    Button("learning.correct", action: onCorrect)
+                        .buttonStyle(.bordered)
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    timestamp
-                    actions.frame(maxWidth: .infinity, alignment: .trailing)
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "trash")
+                        .frame(
+                            minWidth: SettingsControlMetrics.minIconHitTarget,
+                            minHeight: SettingsControlMetrics.minIconHitTarget
+                        )
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("common.delete")
+                .accessibilityLabel("common.delete")
             }
 
             Divider()
@@ -192,28 +196,6 @@ struct HistoryCard: View {
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(cardBorder, lineWidth: 0.5)
-        }
-    }
-
-    private var timestamp: some View {
-        HStack {
-            Image(systemName: "clock")
-            Text(AppLocalization.date(item.timestamp, language: environment.settings.uiLanguage))
-        }
-    }
-
-    private var actions: some View {
-        HStack {
-            if let onCorrect { Button("learning.correct", action: onCorrect).buttonStyle(.bordered) }
-            if let onReview { Button("metrics.review.open", action: onReview).buttonStyle(.bordered) }
-            Button(role: .destructive, action: onDelete) {
-                Image(systemName: "trash")
-                    .frame(minWidth: SettingsControlMetrics.minIconHitTarget, minHeight: SettingsControlMetrics.minIconHitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("common.delete")
-            .accessibilityLabel("common.delete")
         }
     }
 

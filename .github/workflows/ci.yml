@@ -108,7 +108,7 @@ jobs:
           set -euo pipefail
           BUNDLE=.build/test-results/Mouthpiece.xcresult
           SUMMARY=.build/test-results/summary.json
-          FLOOR=423
+          FLOOR=357
           xcrun xcresulttool get test-results summary --path "$BUNDLE" > "$SUMMARY"
           python3 scripts/verify-test-results.py "$SUMMARY" "$FLOOR"
 

@@ -42,26 +42,6 @@ final class UISettingsRegressionTests: XCTestCase {
         }
     }
 
-    func testUnconfirmedPasteNoticeSurvivesCapsuleAndClearsForNextSession() {
-        let environment = AppEnvironment(bootstrap: false)
-        var completed = DictationSnapshot(sessionID: UUID(), phase: .completed, partialText: "finished text",
-                                           audioLevel: 0, errorMessage: nil, isTranslation: false,
-                                           insertionOutcome: .pasteEventSent)
-        environment.updateInsertionNotice(from: completed)
-        environment.updateInsertionNotice(from: .idle)
-        XCTAssertEqual(environment.lastInsertionOutcome, .pasteEventSent)
-        XCTAssertEqual(CapsuleContentKind.resolve(completed), .status, "Completion must show the delivery status instead of hiding it behind transcript text")
-        XCTAssertTrue(AppLocalization.string(TextInsertionOutcome.pasteEventSent.detailKey, language: .english).contains("not confirmed"))
-        environment.dismissInsertionNotice()
-        XCTAssertNil(environment.lastInsertionOutcome)
-        completed.insertionOutcome = .confirmedAccessibility
-        environment.updateInsertionNotice(from: completed)
-        XCTAssertEqual(environment.lastInsertionOutcome, .confirmedAccessibility)
-        completed.phase = .preparing
-        environment.updateInsertionNotice(from: completed)
-        XCTAssertNil(environment.lastInsertionOutcome)
-    }
-
     func testInsertionTimeoutWrapperPreservesOutcomeAndCancelsExpiredWork() async throws {
         let result = try await DictationCoordinator.reasoningWithTimeout(Task<TextInsertionOutcome, Error> { .pasteEventSent })
         XCTAssertEqual(result, .pasteEventSent)
@@ -144,13 +124,6 @@ final class UISettingsRegressionTests: XCTestCase {
         XCTAssertTrue(DeferredSettingTextField.canCommit(ownerProvider: "openai", currentProvider: "openai"))
         XCTAssertFalse(DeferredSettingTextField.canCommit(ownerProvider: "openai", currentProvider: "custom"))
         XCTAssertTrue(DeferredSettingTextField.canCommit(ownerProvider: nil, currentProvider: nil))
-    }
-
-    func testApplicationExclusionsRequireExactBundleIdentifiers() {
-        XCTAssertTrue(PrivacyDiagnosticsView.validBundleID(" com.example.my-app "))
-        for value in ["", "com.*", "com..app", "com.example/app", "https://example.com", "app"] {
-            XCTAssertFalse(PrivacyDiagnosticsView.validBundleID(value), value)
-        }
     }
 
     func testRetiredModelWarningDoesNotFlagCustomOrCurrentModels() {

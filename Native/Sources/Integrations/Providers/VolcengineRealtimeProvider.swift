@@ -56,12 +56,7 @@ actor VolcengineRealtimeProvider: RealtimeTranscriptionProvider {
 
         do {
             let frame = try VolcengineFrameCodec.fullRequest(configuration: configuration)
-            try requestAuthorization?.check()
-            try await socket.send(.data(frame), authorization: requestAuthorization, onSubmit: {
-                configuration.requestTrace?.submitted(provider: "volcengine", model: Self.model,
-                    language: nil, terms: VolcengineFrameCodec.contextTerms(configuration),
-                    requestedTerms: configuration.preferredTerms, mechanism: "context.hotwords")
-            })
+            try await socket.send(.data(frame), authorization: requestAuthorization)
             try ensureCurrent(socket: socket, generation: generation)
             // Audit C6: the protocol acknowledges the full client request
             // with a first response frame; wait for it so a bad key fails
@@ -191,10 +186,6 @@ actor VolcengineRealtimeProvider: RealtimeTranscriptionProvider {
 }
 
 enum VolcengineFrameCodec {
-    static func contextTerms(_ configuration: RealtimeTranscriptionConfiguration) -> [String] {
-        ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 2_000)
-    }
-
     static func fullRequest(configuration: RealtimeTranscriptionConfiguration) throws -> Data {
         var parameters: [String: Any] = [
             "model_name": VolcengineRealtimeProvider.model,
@@ -206,7 +197,7 @@ enum VolcengineFrameCodec {
             "result_type": "full",
             "end_window_size": configuration.silenceDurationMilliseconds,
         ]
-        let terms = contextTerms(configuration)
+        let terms = ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 2_000)
         if !terms.isEmpty {
             let context = try JSONSerialization.data(withJSONObject: ["hotwords": terms.map { ["word": $0] }])
             parameters["context"] = String(decoding: context, as: UTF8.self)

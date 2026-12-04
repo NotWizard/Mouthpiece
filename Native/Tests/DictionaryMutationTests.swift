@@ -111,10 +111,8 @@ final class DictionaryMutationTests: XCTestCase {
         let stored = try await history.learnedTerm(id: term.id)
         let untouched = try await history.learnedTerm(id: other.id)
         let words = try await history.dictionary()
-        let events = try await history.learningTermEvents(stableTermID: XCTUnwrap(term.stableID))
         XCTAssertEqual(stored?.status, "disabled")
         XCTAssertEqual(untouched?.status, "accepted")
         XCTAssertEqual(Set(words), ["Existing", "Other"])
-        XCTAssertEqual(events.filter { $0.kind == .disabled }.count, 1)
     }
 }

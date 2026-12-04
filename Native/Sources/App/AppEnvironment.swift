@@ -39,22 +39,6 @@ final class AppEnvironment: ObservableObject {
     // hide an operation failure by occupying the only slot.
     @Published private(set) var startupError: String?
     @Published private(set) var operationError: String?
-    @Published private(set) var lastInsertionOutcome: TextInsertionOutcome?
-    @Published private(set) var recovery: RecoverySnapshot?
-    @Published private(set) var recoveryRoutes: [RecoveryRoute] = []
-    @Published private(set) var recoveryError: String?
-    @Published private(set) var recoveryBusy = false
-    @Published private(set) var learningMetrics = LearningMetricsReport()
-    @Published private(set) var learningMetricsBusy = false
-    @Published private(set) var learningMetricsError: String?
-    private var recoveryRevision: UInt64 = 0
-    private var recoveryPublisherID = UUID()
-    private var recoveryFailure: Error?
-    private var recoveryOperation: Task<Void, Never>?
-    private var recoveryOperationID = UUID()
-    private var metricsTask: Task<Void, Never>?
-    private var metricsRevision = 0
-    private var learningReviewPermit = SessionPrivacyPermit(onRevoked: {})
     private var operationFailure: Error?
     // P2-14: `initialize()` used to set `isReady = true` on BOTH its
     // success and its failure tail, so an init that never built the
@@ -190,17 +174,12 @@ final class AppEnvironment: ObservableObject {
             settings = try settingsRepository.update { $0 = next }
             learning.settings = settings
             privacyRevision += 1
-            learningReviewPermit.invalidate()
-            learningReviewPermit = SessionPrivacyPermit(onRevoked: {})
             let privacySettings = settings
             let revision = privacyRevision
             Task { [weak self] in
                 await self?.coordinator?.updatePrivacyPolicy(privacySettings, revision: revision)
             }
             if let operationFailure { operationError = AppLocalization.error(operationFailure, language: settings.uiLanguage) }
-            if let recoveryFailure { recoveryError = AppLocalization.error(recoveryFailure, language: settings.uiLanguage) }
-            if recovery?.phase == .available { loadRecoveryRoutes() }
-            refreshLearningMetrics()
             if previous.cloudTranscriptionProvider != settings.cloudTranscriptionProvider
                 || previous.cloudTranscriptionModel != settings.cloudTranscriptionModel
                 || previous.useLocalTranscription != settings.useLocalTranscription {
@@ -376,7 +355,6 @@ final class AppEnvironment: ObservableObject {
         // SQLite is authoritative. A cache-write failure must not undo an approved term.
         do { try settingsRepository.save(settings) } catch { report(error) }
         synchronizeVocabularyIfNeeded()
-        refreshLearningMetrics()
     }
 
     private func synchronizeVocabularyIfNeeded() {
@@ -438,11 +416,6 @@ final class AppEnvironment: ObservableObject {
         } catch { report(error) }
     }
 
-    func backupHistory(to destination: URL) async throws {
-        guard let history else { throw HistoryRepositoryError.sqlite(message: "History is not ready.") }
-        try await history.exportBackup(to: destination)
-    }
-
     func credential(_ account: CredentialAccount) async throws -> String {
         if ProcessInfo.processInfo.environment["MOUTHPIECE_UI_FIXTURE"] == "1" { return "" }
         return try await keychain.read(account) ?? ""
@@ -501,9 +474,6 @@ final class AppEnvironment: ObservableObject {
         vocabularySyncRevision += 1
         vocabularySyncTask?.cancel()
         vocabularySyncStatus = nil
-        learningReviewPermit.invalidate()
-        recoveryOperation?.cancel()
-        metricsTask?.cancel()
         let cleanup = Task { await self.finishShutdown() }
         await Self.awaitStopWithTimeout(cleanup, timeout: .seconds(8))
         insertion.flushPendingRestore()
@@ -607,15 +577,6 @@ final class AppEnvironment: ObservableObject {
     func dismissStartupError() { startupError = nil }
     func dismissOperationError() { operationFailure = nil; operationError = nil }
 
-    func updateInsertionNotice(from snapshot: DictationSnapshot) {
-        switch snapshot.phase {
-        case .completed: lastInsertionOutcome = snapshot.insertionOutcome
-        case .preparing, .failed, .cancelled: lastInsertionOutcome = nil
-        default: break // Retain the result after the transient capsule returns to idle.
-        }
-    }
-
-    func dismissInsertionNotice() { lastInsertionOutcome = nil }
     func checkForUpdates() { updates.checkForUpdates() }
 
     func suspendHotkeysForCapture() {
@@ -837,9 +798,6 @@ final class AppEnvironment: ObservableObject {
             microphones = audio.availableInputDevices()
             permissions = permissionsService.current()
 
-            let publisherID = UUID()
-            recoveryPublisherID = publisherID
-            recoveryRevision = 0
             let coordinator = DictationCoordinator(
                 audio: audio,
                 history: history,
@@ -848,10 +806,6 @@ final class AppEnvironment: ObservableObject {
                 insertion: insertion,
                 capsule: capsule,
                 onFailure: { [weak self] error in self?.report(error) },
-                onRecovery: { [weak self] snapshot, revision in
-                    guard let self, self.recoveryPublisherID == publisherID else { return }
-                    self.applyRecoverySnapshot(snapshot, revision: revision)
-                },
                 onTranscriptionSaved: { [weak self] record, target, before in
                     guard let self, !self.isShuttingDown else { return }
                     self.learning.receive(record, target: target, before: before)
@@ -864,7 +818,6 @@ final class AppEnvironment: ObservableObject {
                 // real phase/session transitions.
                 let phaseChanged = self?.session.phase != snapshot.phase
                 self?.session.apply(snapshot)
-                if phaseChanged { self?.updateInsertionNotice(from: snapshot) }
                 if phaseChanged, snapshot.phase == .completed || snapshot.phase == .failed {
                     self?.refreshHistory()
                 }
@@ -908,7 +861,6 @@ final class AppEnvironment: ObservableObject {
         guard revision == historyLoadRevision else { return }
         transcriptions = page
         hasMoreHistory = page.count == Self.historyPageSize
-        refreshLearningMetrics()
     }
 
     private static func fetchHistoryPage(
@@ -1401,142 +1353,4 @@ extension AppEnvironment {
         history = repository
     }
     #endif
-
-    func applyRecoverySnapshot(_ snapshot: RecoverySnapshot?, revision: UInt64) {
-        guard revision > recoveryRevision else { return }
-        recoveryRevision = revision
-        let changed = recovery?.id != snapshot?.id
-        recovery = snapshot
-        if changed {
-            recoveryOperation?.cancel()
-            recoveryOperationID = UUID()
-            recoveryBusy = false
-            recoveryFailure = nil
-            recoveryError = nil
-            recoveryRoutes = []
-        }
-        if changed, snapshot?.phase == .available { loadRecoveryRoutes() }
-    }
-
-    func loadRecoveryRoutes() {
-        guard let coordinator, let id = recovery?.id, recovery?.phase == .available, !isShuttingDown else { return }
-        beginRecoveryOperation(id: id) { environment, settings, revision in
-            let routes = try await coordinator.recoveryRoutes(id: id, settings: settings, privacyRevision: revision)
-            try Task.checkCancellation()
-            guard environment.recovery?.id == id else { return }
-            environment.recoveryRoutes = routes
-        }
-    }
-
-    func retryRecovery(route: RecoveryRoute) {
-        guard let coordinator, let id = recovery?.id, !recoveryBusy, !isShuttingDown else { return }
-        beginRecoveryOperation(id: id) { _, settings, revision in
-            try await coordinator.retryRecovery(id: id, route: route, settings: settings, privacyRevision: revision)
-        }
-    }
-
-    func discardRecovery() {
-        guard let coordinator, let id = recovery?.id else { return }
-        recoveryOperation?.cancel()
-        recoveryOperationID = UUID()
-        recoveryBusy = false
-        recoveryError = nil
-        recoveryFailure = nil
-        Task { await coordinator.discardRecovery(id: id) }
-    }
-
-    func saveRecoveryPreview() {
-        guard let coordinator, let id = recovery?.id, !recoveryBusy, !isShuttingDown else { return }
-        beginRecoveryOperation(id: id) { environment, settings, revision in
-            _ = try await coordinator.saveRecoveryPreview(id: id, settings: settings, privacyRevision: revision)
-            environment.refreshHistory()
-        }
-    }
-
-    func copyRecoveryPreview() {
-        guard let coordinator, let id = recovery?.id, !recoveryBusy, !isShuttingDown else { return }
-        beginRecoveryOperation(id: id) { _, settings, revision in
-            try await coordinator.copyRecoveryPreview(id: id, settings: settings, privacyRevision: revision)
-        }
-    }
-
-    private func beginRecoveryOperation(id: UUID,
-        operation: @escaping @MainActor (AppEnvironment, AppSettings, Int) async throws -> Void) {
-        recoveryOperation?.cancel()
-        let token = UUID()
-        recoveryOperationID = token
-        recoveryBusy = true
-        recoveryError = nil
-        recoveryFailure = nil
-        let settings = settings
-        let revision = privacyRevision
-        recoveryOperation = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.recoveryOperationID == token {
-                    self.recoveryBusy = false
-                    self.recoveryOperation = nil
-                }
-            }
-            do { try await operation(self, settings, revision) }
-            catch is CancellationError { return }
-            catch {
-                guard self.recoveryOperationID == token, self.recovery?.id == id, !self.isShuttingDown else { return }
-                self.recoveryFailure = error
-                self.recoveryError = AppLocalization.error(error, language: self.settings.uiLanguage)
-            }
-        }
-    }
-
-    func refreshLearningMetrics() {
-        guard let history, !isShuttingDown else { return }
-        metricsTask?.cancel()
-        metricsRevision += 1
-        let revision = metricsRevision
-        let excluded = settings.correctionExcludedApplications
-        learningMetricsBusy = true
-        learningMetricsError = nil
-        metricsTask = Task { [weak self] in
-            do {
-                let report = try await history.learningMetrics(excludedApplications: excluded)
-                guard let self, self.metricsRevision == revision, !Task.isCancelled, !self.isShuttingDown else { return }
-                self.learningMetrics = report
-                self.learningMetricsBusy = false
-                self.metricsTask = nil
-            } catch is CancellationError {
-                // A changed/cleared history invalidates an in-flight snapshot.
-                // Keep the last result until a fresh request; this is not a failure.
-                guard let self, self.metricsRevision == revision, !self.isShuttingDown else { return }
-                self.learningMetricsBusy = false
-                self.metricsTask = nil
-            } catch {
-                guard let self, self.metricsRevision == revision, !Task.isCancelled, !self.isShuttingDown else { return }
-                self.learningMetricsBusy = false
-                self.metricsTask = nil
-                self.learningMetricsError = AppLocalization.error(error, language: self.settings.uiLanguage)
-            }
-        }
-    }
-
-    func clearLearningAndRefreshMetrics() async {
-        guard !isShuttingDown else { return }
-        await learning.clear()
-        refreshLearningMetrics()
-    }
-
-    func loadLearningReview(recordID: Int64) async throws -> LearningReviewDraft {
-        guard let history, !isShuttingDown else { throw CorrectionLearningError.historyMissing }
-        return try await history.loadLearningReview(recordID: recordID,
-                                                   excludedApplications: settings.correctionExcludedApplications)
-    }
-
-    func saveLearningReview(recordID: Int64, review: LearningTermReview) async throws {
-        guard let history, !isShuttingDown else { throw CorrectionLearningError.historyMissing }
-        guard settings.correctionLearningEnabled, settings.historyEnabled else { throw CancellationError() }
-        let permit = learningReviewPermit
-        try await history.saveLearningReview(recordID: recordID, review: review,
-            excludedApplications: settings.correctionExcludedApplications, canSave: { permit.isValid })
-        await learning.refresh()
-        refreshLearningMetrics()
-    }
 }

@@ -12,8 +12,6 @@ struct CorrectionSample: Codable, Equatable, Identifiable, Sendable {
     var source = "automatic"
     var ready = true
     var captureOutcome: String?
-    var observation: LearningObservation?
-    var termReviews: [LearningTermReview]?
 
     var hasCorrection: Bool {
         guard let corrected else { return false }
@@ -40,7 +38,6 @@ struct CorrectionSample: Codable, Equatable, Identifiable, Sendable {
 
 struct LearnedTerm: Codable, Equatable, Identifiable, Sendable {
     var id: String { term.lowercased() }
-    var stableID: UUID? = UUID()
     var term: String
     var category: String
     var evidence: [Evidence]
@@ -58,7 +55,7 @@ struct LearnedTerm: Codable, Equatable, Identifiable, Sendable {
 }
 
 enum CorrectionLearningError: LocalizedError {
-    case invalidResponse, tooMuchText, invalidCorrection, historyMissing, excludedSource, insufficientContext, invalidReview, staleReview
+    case invalidResponse, tooMuchText, invalidCorrection, historyMissing, excludedSource, insufficientContext
 
     var errorDescription: String? {
         switch self {
@@ -68,8 +65,6 @@ enum CorrectionLearningError: LocalizedError {
         case .historyMissing: String(localized: "learning.error.historyMissing")
         case .excludedSource: String(localized: "learning.error.excludedSource")
         case .insufficientContext: String(localized: "learning.error.context")
-        case .invalidReview: String(localized: "learning.error.reviewRange")
-        case .staleReview: String(localized: "learning.error.reviewStale")
         }
     }
 }

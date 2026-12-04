@@ -51,8 +51,8 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
         if let language = configuration.language, !language.isEmpty {
             query.append(URLQueryItem(name: "language", value: language))
         }
-        let terms = ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 450)
-        query += terms.map { URLQueryItem(name: "keyterm", value: $0) }
+        query += ProviderCatalog.terms(configuration.preferredTerms, maximumBytes: 450)
+            .map { URLQueryItem(name: "keyterm", value: $0) }
         query.append(URLQueryItem(name: "redact_usage", value: "true"))
         components.queryItems = query
         var request = URLRequest(url: components.url!)
@@ -61,8 +61,6 @@ actor DeepgramRealtimeProvider: RealtimeTranscriptionProvider {
         let socket = session.webSocketTask(with: request)
         self.socket = socket
         try requestAuthorization?.check()
-        configuration.requestTrace?.submitted(provider: "deepgram", model: configuration.model.isEmpty ? "nova-3" : configuration.model,
-            language: configuration.language, terms: terms, requestedTerms: configuration.preferredTerms, mechanism: "keyterm")
         socket.resume()
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(socket, generation: generation)

@@ -17,7 +17,7 @@ struct UIRenderingFixtures {
         let output = URL(fileURLWithPath: root).appendingPathComponent("renders", isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let application = NSApplication.shared
-        let visibleWindowOnly = variables["MOUTHPIECE_VISIBLE_UI_FIXTURE"] == "1" || variables["MOUTHPIECE_MODAL_FIXTURE"] == "1"
+        let visibleWindowOnly = variables["MOUTHPIECE_VISIBLE_UI_FIXTURE"] == "1"
         application.setActivationPolicy(visibleWindowOnly ? .accessory : .prohibited)
         LocalModelRuntime.testForceBundleOnly = true
         let history = try HistoryRepository(databaseURL: URL(fileURLWithPath: root).appendingPathComponent("fixture-\(UUID()).sqlite"))
@@ -66,31 +66,6 @@ struct UIRenderingFixtures {
                 defaults.removePersistentDomain(forName: suite)
                 continue
             }
-            if variables["MOUTHPIECE_MODAL_FIXTURE"] == "1" {
-                environment.useHistoryForTesting(history)
-                let reviewID = try await seedReviewFixture(history)
-                try await renderModal(AnyView(LearningReviewSheet(recordID: reviewID)), environment: environment,
-                    defaults: defaults, name: "en-review-sheet-real", output: output)
-                var recovery = RecoverySnapshot(id: UUID(), originSessionID: UUID(), createdAt: .now,
-                    expiresAt: .now.addingTimeInterval(240), durationSeconds: 38, isPartial: true,
-                    failureMessage: AppLocalization.error(URLError(.timedOut), language: language))
-                recovery.phase = .preview
-                recovery.previewText = String(repeating: "This is synthetic retained text for a recovery preview. Review it before copying or saving. ", count: 12)
-                environment.applyRecoverySnapshot(recovery, revision: 1)
-                try await renderModal(AnyView(RecordingRecoverySheet()), environment: environment,
-                    defaults: defaults, name: "en-recovery-sheet-real", output: output)
-                await environment.learning.shutdown()
-                repository.flush()
-                defaults.removePersistentDomain(forName: suite)
-                continue
-            }
-            if variables["MOUTHPIECE_RECOVERY_METRICS_FIXTURE"] == "1" {
-                try await renderRecoveryAndMetrics(environment: environment, language: language, output: output)
-                await environment.learning.shutdown()
-                repository.flush()
-                defaults.removePersistentDomain(forName: suite)
-                continue
-            }
             if visibleWindowOnly {
                 try await renderVisibleWindow(environment: environment, defaults: defaults, output: output)
                 await environment.learning.shutdown()
@@ -100,13 +75,6 @@ struct UIRenderingFixtures {
             }
             try await render(AnyView(ControlPanelView().defaultAppStorage(defaults)), environment: environment,
                              name: "\(prefix)-window-860", scheme: .light, width: 860, height: 640, output: output)
-            environment.updateInsertionNotice(from: DictationSnapshot(
-                sessionID: UUID(), phase: .completed, partialText: "Fixture result", audioLevel: 0,
-                errorMessage: nil, isTranslation: false, insertionOutcome: .pasteEventSent
-            ))
-            try await render(AnyView(ControlPanelView().defaultAppStorage(defaults)), environment: environment,
-                             name: "\(prefix)-paste-sent-notice", scheme: .light, width: 860, height: 640, output: output)
-            environment.dismissInsertionNotice()
 
             for scheme in [ColorScheme.light, .dark] {
                 let suffix = scheme == .light ? "light" : "dark"
@@ -129,113 +97,7 @@ struct UIRenderingFixtures {
             defaults.removePersistentDomain(forName: suite)
         }
         try await history.close()
-        let count = variables["MOUTHPIECE_VOCABULARY_STATUS_FIXTURE"] == "1" ? "three vocabulary status fixtures"
-            : variables["MOUTHPIECE_MODAL_FIXTURE"] == "1" ? "two real modal sheets"
-            : variables["MOUTHPIECE_RECOVERY_METRICS_FIXTURE"] == "1" ? "21 recovery and metrics fixtures"
-            : visibleWindowOnly ? "one visible window" : "33 isolated native fixtures"
-        print("Rendered \(count) at \(output.path)")
-    }
-
-    @MainActor
-    private static func seedReviewFixture(_ history: HistoryRepository) async throws -> Int64 {
-        let term = LearnedTerm(term: "Mouthpiece", category: "product", evidence: [])
-        try await history.saveLearnedTerm(term)
-        let started = Date()
-        _ = try await history.updateLearnedTerms(ids: [term.id], status: "accepted", now: started.addingTimeInterval(-60))
-        let origin = UUID()
-        let request = LearningRequestRecord(originSessionID: origin, attemptID: UUID(), stage: "asr", provider: "fixture",
-            requestedModel: "fixture-model", language: "en", requestedAt: started,
-            vocabulary: LearningVocabularySnapshot(terms: [term.term], mechanism: "fixture-request"), completed: true, adopted: true)
-        let context = LearningSessionContext(originSessionID: origin, startedAt: started, learningEnabled: true,
-            reasoningConfiguration: "off", application: "Fixture Editor", applicationBundleIdentifier: "com.fixture.editor",
-            learningEpoch: await history.correctionEpoch(), requests: [request])
-        let record = try await history.save(text: "Open Mouthpiece today.", rawText: nil, learningContext: context)
-        var sample = CorrectionSample(id: record.id, original: record.text, timestamp: started, application: "Fixture Editor")
-        sample.applicationBundleIdentifier = "com.fixture.editor"
-        try await history.saveCorrectionSample(sample)
-        return record.id
-    }
-
-    @MainActor
-    private static func renderModal(_ content: AnyView, environment: AppEnvironment, defaults: UserDefaults,
-                                    name: String, output: URL) async throws {
-        let root = FixtureModalHost(content: content).defaultAppStorage(defaults)
-            .environmentObject(environment).environment(\.locale, environment.settings.uiLanguage.locale)
-        let host = NSHostingController(rootView: root)
-        let window = NSWindow(contentViewController: host)
-        window.isReleasedWhenClosed = false
-        window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
-        window.setContentSize(NSSize(width: 860, height: 640))
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        defer {
-            if let sheet = window.attachedSheet { window.endSheet(sheet) }
-            window.close()
-        }
-        let deadline = Date().addingTimeInterval(3)
-        while window.attachedSheet == nil, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        guard let sheet = window.attachedSheet else { fatalError("Fixture did not present its real sheet") }
-        try await Task.sleep(for: .seconds(2))
-        sheet.displayIfNeeded()
-        print("\(name): parent=\(window.frame), sheet=\(sheet.frame), content=\(sheet.contentView?.bounds ?? .zero), screen=\(sheet.screen?.visibleFrame ?? .zero)")
-        let capture = Process()
-        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        capture.arguments = ["-x", "-l", String(sheet.windowNumber), output.appendingPathComponent(name + ".png").path]
-        try capture.run()
-        capture.waitUntilExit()
-        print("\(name): own-sheet screenshot exit=\(capture.terminationStatus)")
-    }
-
-    @MainActor
-    private static func renderRecoveryAndMetrics(environment: AppEnvironment, language: UILanguage, output: URL) async throws {
-        let route = RecoveryRoute(kind: .cloud, provider: "Fixture Cloud", model: "fixture-model",
-                                  host: "speech.example.com", endpoint: "https://speech.example.com/v1/audio")
-        let local = RecoveryRoute(kind: .local, provider: "Whisper", model: "fixture-local-model", host: "", endpoint: "")
-        var snapshot = RecoverySnapshot(id: UUID(), originSessionID: UUID(), createdAt: .now,
-            expiresAt: .now.addingTimeInterval(240), durationSeconds: 38, isPartial: true,
-            failureMessage: AppLocalization.error(URLError(.timedOut), language: language))
-        let prefix = language.localizationIdentifier!
-        func recovery(_ snapshot: RecoverySnapshot, busy: Bool) -> AnyView {
-            AnyView(RecordingRecoveryContent(snapshot: snapshot, routes: [local, route], error: nil, busy: busy,
-                historyEnabled: true, language: language, loadRoutes: {}, retry: { _ in }, save: {}, copy: {}, discard: {}, close: {}))
-        }
-        try await render(recovery(snapshot, busy: false), environment: environment, name: "\(prefix)-recovery-available",
-                         scheme: .light, width: 620, height: 620, output: output)
-        snapshot.phase = .transcribing
-        snapshot.route = route
-        try await render(recovery(snapshot, busy: true), environment: environment, name: "\(prefix)-recovery-transcribing",
-                         scheme: .light, width: 620, height: 620, output: output)
-        snapshot.phase = .preview
-        snapshot.previewText = "The Mouthpiece recording is a synthetic acceptance fixture. Its last sentence may be incomplete…"
-        try await render(recovery(snapshot, busy: false), environment: environment, name: "\(prefix)-recovery-preview",
-                         scheme: .light, width: 620, height: 620, output: output)
-        let termID = UUID()
-        let group = LearningMetricGroup(stage: "asr", provider: "Fixture Cloud", requestedModel: "fixture-model",
-                                        language: "unspecified", reasoningConfiguration: "cleanup=true;translation=false;profile=" + String(repeating: "a", count: 64))
-        var metrics = LearningTermMetrics(stableTermID: termID, term: "Mouthpiece", group: group,
-            recurrence: LearningMetricCount(numerator: 1, denominator: 2),
-            suspectedMisuse: LearningMetricCount(numerator: 1, denominator: 3), observedSessions: 4, unknownSessions: 1)
-        metrics.unknownAlignmentSessions = 1
-        let report = LearningMetricsReport(coverage: LearningMetricCount(numerator: 4, denominator: 5),
-            unknownSessions: 1, legacyHistoryCount: 7, terms: [metrics])
-        try await render(AnyView(LearningMetricsContent(report: report, busy: false, error: nil, language: language,
-            visibleTerms: .constant(50), refresh: {}, review: {}).padding(24)), environment: environment,
-            name: "\(prefix)-learning-metrics", scheme: .light, width: 680, height: 620, output: output)
-        let draft = LearningReviewDraft(recordID: 1, sampleRevision: UUID(), original: "Open Mouth peace today.",
-            final: "Open Mouthpiece today.", eligibleTerms: [LearningReviewTerm(stableID: termID, spelling: "Mouthpiece")])
-        try await render(AnyView(LearningReviewFields(draft: draft, selection: .constant(LearningReviewSelection())).padding(24)),
-            environment: environment, name: "\(prefix)-learning-review-ranges", scheme: .light, width: 680, height: 560, output: output)
-        let deletion = LearningReviewDraft(recordID: 2, sampleRevision: UUID(), original: "Open Mouthpiece today.",
-            final: "Open  today.", eligibleTerms: draft.eligibleTerms)
-        let caret = LearningReviewSelection(termID: deletion.eligibleTerms[0].id, outcome: "intentionalRewrite",
-            originalRange: LearningTextRange(location: 5, length: 10), finalRange: LearningTextRange(location: 5, length: 0))
-        try await render(AnyView(LearningReviewFields(draft: deletion, selection: .constant(caret)).padding(24)),
-            environment: environment, name: "\(prefix)-learning-review-deletion", scheme: .light, width: 680, height: 620, output: output)
-        let record = TranscriptionRecord(id: 1, text: draft.original, rawText: nil, timestamp: .now)
-        try await render(AnyView(HistoryCard(item: record, onCopyProcessed: {}, onCopyOriginal: { _ in },
-            onDelete: {}, onCorrect: {}, onReview: {}).padding(24)), environment: environment,
-            name: "\(prefix)-history-review-compact", scheme: .light, width: 560, height: 360, output: output)
+        print("Rendered \(visibleWindowOnly ? "one visible window" : "33 isolated native fixtures") at \(output.path)")
     }
 
     @MainActor
@@ -355,14 +217,6 @@ struct UIRenderingFixtures {
         }
         visit(root, depth: 0)
         return result
-    }
-}
-
-private struct FixtureModalHost: View {
-    let content: AnyView
-    @State private var showing = true
-    var body: some View {
-        ControlPanelView().sheet(isPresented: $showing) { content }
     }
 }
 #endif

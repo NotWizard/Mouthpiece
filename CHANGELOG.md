@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-04
+
+### Removed
+
+- 在历史审计、计划和安装记录顶部标明目标已收窄，避免将旧方案继续视为实施任务。
+- Mark the historical audit, plan and installation records as superseded scope, rather than ongoing implementation tasks.
+- 按用户确认的范围撤回 2.2.6 为草稿，移除失败录音五分钟恢复、词库效果观测及逐词核对、隐私数据流/保留策略/备份/排除应用的新管理界面。
+- Withdraw 2.2.6 to draft and remove failed-recording recovery, vocabulary-effect metrics and per-word review, and the added privacy/data-management surfaces.
+
+### Fixed
+
+- 恢复 2.2.2 的 AX/粘贴兜底、目标应用切换与敏感应用选项语义，取消持续焦点监视自动中断及严格全文回读确认；保留后台有界剪贴板读取、AX 任务上限及超时后禁止迟到写入。
+- 保留原有真实纠错按数量/按日批量学习，以及异步图标、本地模型空闲释放、SQL 聚合索引分页、音频完整性、取消隔离、词库事务及失败草稿、学习重试预算、服务商/模型下载和界面正确性修复。
+- 兼容已使用 2.2.6 的版本 4 数据库并保持其版本标记；历史记录、词库和原有学习数据继续可读写，不覆盖或还原旧数据库。已保存的保留策略与学习排除项仅作兼容，不再提供新增管理界面。
+- 删除对应新功能测试，保留词库同步及其他既有功能回归，新增版本 4 兼容与焦点切换不中断回归；测试门槛对应剩余的 357 项，独立的 live AX 检查保持。
+- Restore the 2.2.2 insertion fallback, app activation and sensitive-app options, removing continuous focus-triggered cancellation and exact full-text confirmation. Retain bounded background clipboard/AX work and prevention of late writes after timeout.
+- Retain original count/daily correction learning and performance, resource, audio, cancellation, transactional dictionary, failed-draft, retry-budget, provider, download and UI correctness fixes.
+- Read and write version 4 databases from 2.2.6 without replacing user data or downgrading their schema marker. Preserve stored retention/exclusion settings for compatibility while removing their added management UI.
+- Remove obsolete feature tests, retain synchronization and existing-function coverage, and add schema-4/focus-switch regressions. Set the execution gate to the remaining 357 tests; keep live AX separate.
+
 ### Changed
 
 - 中英文安装说明补充手动升级前退出、替换后重新启动的步骤；保存2026-11-19麦克风现场复核，明确旧进程与新安装文件的差异，以及PCM采集检查的验证边界。
@@ -20,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 更新审计与执行台账，区分历史问题现场、当前三平台源码验收及尚未完成的正式产物/实机条件；记录2.2.6仅重试未完成的容量受限任务，不改变已验证代码或发布标签。
 - Reconcile audit and execution records with current three-platform validation, retaining separate signed-artifact and real-device requirements. Record the incomplete-job-only capacity retry for 2.2.6 without changing validated code or its release tag.
 
-## [2.2.6] - 2026-12-04
+## [2.2.6] - 2026-12-04 — 已撤回 / Withdrawn
 
 ### Added
 
@@ -117,11 +137,11 @@ All three source suites passed 423 tests, but release verification exposed an un
 
 All three source and release-verification suites passed 390 tests, but macOS setup-python could not supply the pinned interpreter. Builds stopped before signing and no installer was published. The tag is unchanged; its changes are included in the 2.2.6 release scope.
 
-## [2.2.3] - 2026-12-02 — 未发布候选 / Unpublished candidate
+## 2026-12-02 的旧 2.2.3 候选 / Previous 2.2.3 candidate
 
-此标签仅保留开发候选历史，没有公开发布产物；相关变更归入 2.2.6 的公开发行范围，标签指向不变。
+旧候选 `fcd039f067105243724faf04319ec1515f66e55f` 未公开发布安装包。经用户明确要求，2.2.3 版本号将用于精简回滚后的正式发行；旧候选代码仍保留在 Git 历史中。
 
-This tag retains the development candidate without public release assets. Its changes are included in the 2.2.6 release scope; the tag remains unchanged.
+Candidate `fcd039f067105243724faf04319ec1515f66e55f` had no public release assets. The user explicitly requested reusing 2.2.3 for the scoped rollback release; the previous candidate remains in Git history.
 
 ### Changed
 

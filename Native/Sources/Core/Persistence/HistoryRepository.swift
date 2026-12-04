@@ -1,6 +1,5 @@
 import Foundation
 import SQLite3
-import Darwin
 
 struct TranscriptionRecord: Identifiable, Equatable, Sendable {
     let id: Int64
@@ -115,8 +114,6 @@ actor HistoryRepository {
     }
 
     func save(text: String, rawText: String?, completion: String = "complete",
-              learningContext: LearningSessionContext? = nil,
-              canSaveLearning: @Sendable () -> Bool = { true },
               canSave: @Sendable () -> Bool = { true }) throws -> TranscriptionRecord {
         try Task.checkCancellation()
         guard canSave() else { throw CancellationError() }
@@ -137,24 +134,10 @@ actor HistoryRepository {
             sqlite3_bind_null(statement, 2)
         }
         sqlite3_bind_text(statement, 3, completion, -1, Self.transient)
-        let saved: TranscriptionRecord
-        try execute("BEGIN IMMEDIATE TRANSACTION")
-        do {
-            try Task.checkCancellation()
-            guard canSave() else { throw CancellationError() }
-            try stepDone(statement)
-            saved = try record(id: sqlite3_last_insert_rowid(database))
-            if let learningContext, learningContext.learningEpoch == learningEpoch, canSaveLearning() {
-                try LearningMetricsStore(database: database).save(learningContext, historyID: saved.id)
-            }
-            try Task.checkCancellation()
-            guard canSave() else { throw CancellationError() }
-            if !canSaveLearning() { try LearningMetricsStore(database: database).removeContext(historyID: saved.id) }
-            try execute("COMMIT")
-        } catch {
-            try? execute("ROLLBACK")
-            throw error
-        }
+        try Task.checkCancellation()
+        guard canSave() else { throw CancellationError() }
+        try stepDone(statement)
+        let saved = try record(id: sqlite3_last_insert_rowid(database))
         // P2-17: 攒够 pruneEveryNWrites 次写入才跑一次保留清理——避免每条 save() 都做
         // self-anti-join，同时保证长期运行的会话最终仍会收敛到保留窗口内。
         // 冷启动的一次由 init() 负责；此处失败不影响本次保存结果。
@@ -343,10 +326,6 @@ actor HistoryRepository {
             for var term in try learnedTerms() where term.status == "accepted" && !canonical.contains(term.id) {
                 term.status = "disabled"
                 try saveLearnedTerm(term)
-                if let id = term.stableID {
-                    try LearningMetricsStore(database: database).add(
-                        LearnedTermEvent(stableTermID: id, kind: .disabled, timestamp: now, spelling: term.term))
-                }
             }
             try execute("INSERT OR REPLACE INTO app_metadata(key, value) VALUES ('dictionary_migrated', '1')")
             try Task.checkCancellation()
@@ -384,36 +363,6 @@ actor HistoryRepository {
     func configureRetention(days: Int, maximumRecords: Int) {
         configuredRetentionDays = max(1, min(365, days))
         configuredMaximumRecords = max(100, min(10_000, maximumRecords))
-    }
-
-    /// SQLite's backup API includes committed WAL pages in one consistent copy.
-    /// The destination must be new, so an export cannot overwrite user files.
-    func exportBackup(to destination: URL) throws {
-        guard let database else { throw HistoryRepositoryError.closed }
-        guard !FileManager.default.fileExists(atPath: destination.path) else {
-            throw HistoryRepositoryError.sqlite(message: "Choose a new backup file.")
-        }
-        let descriptor = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-        guard descriptor >= 0 else {
-            throw HistoryRepositoryError.sqlite(message: "The backup file could not be created.")
-        }
-        Darwin.close(descriptor)
-        var output: OpaquePointer?
-        var completed = false
-        defer {
-            if let output { sqlite3_close(output) }
-            if !completed { try? FileManager.default.removeItem(at: destination) }
-        }
-        guard sqlite3_open_v2(destination.path, &output, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let backup = sqlite3_backup_init(output, "main", database, "main") else {
-            throw HistoryRepositoryError.sqlite(message: "The history backup could not be opened.")
-        }
-        let step = sqlite3_backup_step(backup, -1)
-        let finish = sqlite3_backup_finish(backup)
-        guard step == SQLITE_DONE, finish == SQLITE_OK else {
-            throw HistoryRepositoryError.sqlite(message: "The history backup did not complete. Try again.")
-        }
-        completed = true
     }
 
     private func record(id: Int64) throws -> TranscriptionRecord {
@@ -464,6 +413,7 @@ actor HistoryRepository {
             throw HistoryRepositoryError.sqlite(message: "The database version could not be read.")
         }
         let versionRead = sqlite3_step(version)
+        let schemaVersion = sqlite3_column_int(version, 0)
         let supported = versionRead == SQLITE_ROW && sqlite3_column_int(version, 0) <= 4
         sqlite3_finalize(version)
         guard supported else {
@@ -531,7 +481,7 @@ actor HistoryRepository {
                 try execute(database, "ALTER TABLE correction_samples ADD COLUMN \(name) \(type)")
             }
             let termColumns = try columnNames(database, table: "learned_terms")
-            for (name, type) in [("status", "TEXT NOT NULL DEFAULT 'pending'"), ("quarantined", "INTEGER NOT NULL DEFAULT 0"), ("stable_id", "TEXT")]
+            for (name, type) in [("status", "TEXT NOT NULL DEFAULT 'pending'"), ("quarantined", "INTEGER NOT NULL DEFAULT 0")]
                 where !termColumns.contains(name) {
                 try execute(database, "ALTER TABLE learned_terms ADD COLUMN \(name) \(type)")
             }
@@ -541,10 +491,11 @@ actor HistoryRepository {
             if !Set(["source_name", "source_bundle", "reviewed_exclusions"]).isSubset(of: sampleColumns) {
                 try backfillLearningSources(database)
             }
-            try LearningMetricsStore(database: database).migrate(backfillIdentities: !termColumns.contains("stable_id"))
             try execute(database, "CREATE INDEX IF NOT EXISTS idx_correction_queue ON correction_samples(processed, quarantined, ready, history_id)")
             try execute(database, "CREATE INDEX IF NOT EXISTS idx_learned_status ON learned_terms(quarantined, status, term_key)")
-            try execute(database, "PRAGMA user_version=4")
+            // Version 4 stores remain readable after removing the optional metrics feature.
+            // Keep their schema marker and legacy tables; never downgrade or recreate user data.
+            try execute(database, "PRAGMA user_version=\(max(3, schemaVersion))")
             try execute(database, "COMMIT")
         } catch {
             try? execute(database, "ROLLBACK")
@@ -738,8 +689,7 @@ extension HistoryRepository {
     }
 
     func correctionSamples(pendingOnly: Bool = true, limit: Int = 10_000) throws -> [CorrectionSample] {
-        let count = limit == .max ? -1 : max(1, min(10_000, limit))
-        return try learningPayloads("SELECT rowid, payload FROM correction_samples WHERE quarantined=0 \(pendingOnly ? "AND processed=0" : "") ORDER BY history_id LIMIT \(count)",
+        try learningPayloads("SELECT rowid, payload FROM correction_samples WHERE quarantined=0 \(pendingOnly ? "AND processed=0" : "") ORDER BY history_id LIMIT \(max(1, min(10_000, limit)))",
                              table: "correction_samples", as: CorrectionSample.self)
     }
 
@@ -858,8 +808,7 @@ extension HistoryRepository {
     /// Finish only this observer's persisted capture, without importing text
     /// from its cancelled task or recreating a row removed by privacy cleanup.
     @discardableResult
-    func finishCorrectionCapture(id: Int64, expectedEpoch: UUID, outcome: String = "finished",
-                                 finalObservation: LearningObservation? = nil, expectedRevision: UUID? = nil) throws -> Bool {
+    func finishCorrectionCapture(id: Int64, expectedEpoch: UUID, outcome: String = "finished") throws -> Bool {
         try Task.checkCancellation()
         guard expectedEpoch == learningEpoch else { return false }
         let stored: [CorrectionSample] = try learningPayloads(
@@ -870,7 +819,6 @@ extension HistoryRepository {
         sample.ready = true
         sample.revision = UUID()
         sample.captureOutcome = outcome
-        if let finalObservation, expectedRevision == priorRevision { sample.observation = finalObservation }
         let statement = try prepare("""
             UPDATE correction_samples SET payload=?, ready=1, revision=?, capture_outcome=?
             WHERE history_id=? AND revision=? AND processed=0 AND quarantined=0 AND ready=0
@@ -925,29 +873,22 @@ extension HistoryRepository {
 
     func saveLearnedTerm(_ term: LearnedTerm) throws {
         guard ["pending", "accepted", "ignored", "disabled"].contains(term.status) else { throw CorrectionLearningError.invalidResponse }
-        var term = term
-        if let existingID = try learnedTerm(id: term.id)?.stableID { term.stableID = existingID }
-        if term.stableID == nil { term.stableID = UUID() }
-        let statement = try prepare("INSERT OR REPLACE INTO learned_terms (term_key, payload, status, stable_id) VALUES (?, ?, ?, ?)")
+        let statement = try prepare("INSERT OR REPLACE INTO learned_terms (term_key, payload, status) VALUES (?, ?, ?)")
         defer { sqlite3_finalize(statement) }
         let json = String(decoding: try JSONEncoder().encode(term), as: UTF8.self)
         sqlite3_bind_text(statement, 1, term.id, -1, Self.transient)
         sqlite3_bind_text(statement, 2, json, -1, Self.transient)
         sqlite3_bind_text(statement, 3, term.status, -1, Self.transient)
-        sqlite3_bind_text(statement, 4, term.stableID?.uuidString, -1, Self.transient)
         try stepDone(statement)
     }
 
-    func updateLearnedTerms(ids: [String], status: String, spelling: String? = nil, now: Date = .now) throws -> [String] {
+    func updateLearnedTerms(ids: [String], status: String, spelling: String? = nil) throws -> [String] {
         guard ["pending", "accepted", "ignored", "disabled"].contains(status) else { throw CorrectionLearningError.invalidResponse }
         try execute("BEGIN IMMEDIATE TRANSACTION")
         do {
             var words = try dictionary()
             for id in ids {
                 guard var term = try learnedTerm(id: id) else { throw CorrectionLearningError.historyMissing }
-                if term.stableID == nil { term.stableID = UUID() }
-                let original = term
-                var statusBeforeTransition = term.status
                 if status == "accepted" {
                     let clean = (spelling ?? term.term).trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !clean.isEmpty, clean.count <= 60, !clean.contains(where: \.isNewline) else {
@@ -965,8 +906,6 @@ extension HistoryRepository {
                             term.evidence = Array((term.evidence + existing.evidence.filter { !evidenceIDs.contains($0.sampleID) }).prefix(5))
                             term.dictionaryOwned = existing.status == "accepted" ? existing.dictionaryOwned : nil
                             term.status = existing.status
-                            term.stableID = existing.stableID ?? UUID()
-                            statusBeforeTransition = existing.status
                         } else {
                             term.status = "pending"
                             term.dictionaryOwned = nil
@@ -984,22 +923,6 @@ extension HistoryRepository {
                 }
                 term.status = status
                 try saveLearnedTerm(term)
-                let metrics = try LearningMetricsStore(database: database)
-                if original.term != term.term, let identity = original.stableID {
-                    if let destination = term.stableID, destination != identity {
-                        try metrics.mergeTrainingSources(from: identity, into: destination)
-                    }
-                    try metrics.add(LearnedTermEvent(stableTermID: identity, kind: .renamed, timestamp: now,
-                        spelling: term.term, previousSpelling: original.term,
-                        relatedStableTermID: identity == term.stableID ? nil : term.stableID))
-                }
-                if statusBeforeTransition != status, let identity = term.stableID {
-                    let previouslyAccepted = try metrics.events(stableTermID: identity).contains { $0.kind == .accepted || $0.kind == .reenabled }
-                    let kind: LearnedTermEvent.Kind = status == "accepted"
-                        ? (statusBeforeTransition == "disabled" || previouslyAccepted ? .reenabled : .accepted)
-                        : (status == "disabled" ? .disabled : .ignored)
-                    try metrics.add(LearnedTermEvent(stableTermID: identity, kind: kind, timestamp: now, spelling: term.term))
-                }
             }
             try writeDictionary(words)
             try execute("INSERT OR REPLACE INTO app_metadata(key, value) VALUES ('dictionary_migrated', '1')")
@@ -1034,13 +957,8 @@ extension HistoryRepository {
                     guard prior.status == "pending" else { continue }
                     let ids = Set(prior.evidence.map(\.sampleID))
                     term.evidence = Array((prior.evidence + term.evidence.filter { !ids.contains($0.sampleID) }).prefix(5))
-                    term.stableID = prior.stableID ?? term.stableID
                 }
-                if term.stableID == nil { term.stableID = UUID() }
                 try saveLearnedTerm(term)
-                if let identity = term.stableID {
-                    try LearningMetricsStore(database: database).addTrainingSources(termID: identity, historyIDs: samples.map(\.id))
-                }
             }
             let statement = try prepare("UPDATE correction_samples SET processed=1, cohort=NULL WHERE history_id=?")
             defer { sqlite3_finalize(statement) }
@@ -1076,7 +994,6 @@ extension HistoryRepository {
     func clearCorrectionLearning() throws {
         try execute("BEGIN IMMEDIATE TRANSACTION")
         do {
-            try LearningMetricsStore(database: database).clear()
             try execute("DELETE FROM correction_samples")
             try execute("DELETE FROM learned_terms")
             try execute("DELETE FROM app_metadata WHERE key='learning_retry_state'")
@@ -1114,7 +1031,6 @@ extension HistoryRepository {
         } else {
             try execute("DELETE FROM app_metadata WHERE key='learning_retry_state'")
         }
-        try LearningMetricsStore(database: database).pruneOrphans()
     }
 
     func correctionSummary(excludedApplications: [String] = []) throws -> CorrectionLearningSummary {
@@ -1167,118 +1083,12 @@ extension HistoryRepository {
         return result
     }
 
-    func learningContext(historyID: Int64) throws -> LearningSessionContext? {
-        try LearningMetricsStore(database: database).contexts(historyID: historyID)[historyID]
-    }
-
-    func learningTermEvents(stableTermID: UUID) throws -> [LearnedTermEvent] {
-        try LearningMetricsStore(database: database).events(stableTermID: stableTermID)
-    }
-
-    func learningMetrics(excludedApplications: [String] = []) async throws -> LearningMetricsReport {
-        try Task.checkCancellation()
-        let epoch = learningEpoch
-        let metrics = try LearningMetricsStore(database: database)
-        let contexts = try metrics.contexts()
-        let terms = try learnedTerms()
-        let samples = Dictionary(uniqueKeysWithValues: try correctionSamples(pendingOnly: false, limit: .max).map { ($0.id, $0) })
-        let training = try learningTrainingSources(contexts: contexts, terms: terms)
-        var sessions: [LearningMetricsSession] = []
-        do {
-            let rows = try prepare("SELECT id,completion FROM transcriptions ORDER BY id")
-            defer { sqlite3_finalize(rows) }
-            while true {
-                try Task.checkCancellation()
-                let status = sqlite3_step(rows)
-                if status == SQLITE_DONE { break }
-                guard status == SQLITE_ROW else { throw currentError() }
-                let id = sqlite3_column_int64(rows, 0)
-                let completion = sqlite3_column_text(rows, 1).map { String(cString: $0) } ?? "partial"
-                sessions.append(LearningMetricsSession(historyID: id, completion: completion, context: contexts[id], sample: samples[id]))
-            }
-        }
-        let events = try metrics.events()
-        let changes = sqlite3_total_changes64(database)
-        let input = sessions
-        let worker = Task.detached(priority: .utility) {
-            try LearningMetricsAnalyzer.report(sessions: input, events: events,
-                                               trainingSources: training, excludedApplications: excludedApplications)
-        }
-        let report = try await withTaskCancellationHandler {
-            try await worker.value
-        } onCancel: {
-            worker.cancel()
-        }
-        try Task.checkCancellation()
-        guard let database else { throw HistoryRepositoryError.closed }
-        guard epoch == learningEpoch, changes == sqlite3_total_changes64(database) else { throw CancellationError() }
-        return report
-    }
-
-    func loadLearningReview(recordID: Int64, excludedApplications: [String] = []) throws -> LearningReviewDraft {
-        guard let sample = try correctionSample(id: recordID) else { throw CorrectionLearningError.historyMissing }
-        let metrics = try LearningMetricsStore(database: database)
-        let contexts = try metrics.contexts()
-        let context = contexts[recordID]
-        let allowed = context.map { LearningMetricsAnalyzer.sourceAllowed(sample: sample, context: $0, excludedApplications: excludedApplications) }
-            ?? sample.isEligibleForLearning(excludedApplications: excludedApplications)
-        guard allowed else { throw CorrectionLearningError.excludedSource }
-        let terms = try learnedTerms()
-        var eligible: [LearningReviewTerm] = []
-        if let context, try record(id: recordID).completion == "complete",
-           contexts.filter({ $0.value.originSessionID == context.originSessionID }).keys.max() == recordID {
-            let training = try learningTrainingSources(contexts: contexts, terms: terms)
-            eligible = LearningMetricsAnalyzer.exposures(context: context, events: try metrics.events(), trainingSources: training).map(\.term)
-        }
-        return LearningReviewDraft(recordID: recordID, sampleRevision: sample.revision, original: sample.original,
-            final: sample.corrected ?? sample.original,
-            eligibleTerms: eligible.sorted { $0.spelling < $1.spelling })
-    }
-
-    private func learningTrainingSources(contexts: [Int64: LearningSessionContext], terms: [LearnedTerm]) throws -> [UUID: Set<UUID>] {
-        var training = try LearningMetricsStore(database: database).trainingSources()
-        for term in terms {
-            try Task.checkCancellation()
-            guard let identity = term.stableID else { continue }
-            for evidence in term.evidence {
-                if let origin = contexts[evidence.sampleID]?.originSessionID { training[identity, default: []].insert(origin) }
-            }
-        }
-        return training
-    }
-
-    func saveLearningReview(recordID: Int64, review: LearningTermReview, excludedApplications: [String] = [],
-                            canSave: @Sendable () -> Bool = { true }) throws {
-        try Task.checkCancellation()
-        guard canSave() else { throw CancellationError() }
-        let draft = try loadLearningReview(recordID: recordID, excludedApplications: excludedApplications)
-        guard draft.sampleRevision == review.sampleRevision else { throw CorrectionLearningError.staleReview }
-        guard var sample = try correctionSample(id: recordID) else { throw CorrectionLearningError.historyMissing }
-        let spellings = draft.eligibleTerms.filter { $0.stableID == review.stableTermID }.map(\.spelling)
-        guard LearningReviewValidator.isValid(review, sample: sample, spellings: spellings) else { throw CorrectionLearningError.invalidReview }
-        var reviews = sample.termReviews ?? []
-        reviews.removeAll { $0.sampleRevision != sample.revision || ($0.stableTermID == review.stableTermID && $0.originalRange == review.originalRange) }
-        reviews.append(review)
-        sample.termReviews = reviews
-        let statement = try prepare("UPDATE correction_samples SET payload=? WHERE history_id=? AND revision=? AND quarantined=0")
-        defer { sqlite3_finalize(statement) }
-        let payload = String(bytes: try JSONEncoder().encode(sample), encoding: .utf8)!
-        sqlite3_bind_text(statement, 1, payload, -1, Self.transient)
-        sqlite3_bind_int64(statement, 2, recordID)
-        sqlite3_bind_text(statement, 3, review.sampleRevision.uuidString, -1, Self.transient)
-        try Task.checkCancellation()
-        guard canSave() else { throw CancellationError() }
-        try stepDone(statement)
-        guard sqlite3_changes(database) == 1 else { throw CorrectionLearningError.staleReview }
-    }
-
     private func learningPayloads<T: Decodable>(_ sql: String, table: String, as: T.Type) throws -> [T] {
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         var values: [T] = []
         var corruptIDs: [Int64] = []
         while true {
-            try Task.checkCancellation()
             switch sqlite3_step(statement) {
             case SQLITE_ROW:
                 guard let text = sqlite3_column_text(statement, 1) else { throw currentError() }

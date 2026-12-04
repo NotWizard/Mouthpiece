@@ -23,7 +23,6 @@ enum AppLocalization {
         }
         if let key = dataOperationErrorKey(error) { return message(key) }
         switch error {
-        case let error as RecoveryError: return message(error.localizationKey)
         case is SessionPrivacyError: return message("error.privacyContextChanged")
         case is SettingsValidationError: return message("error.invalidEndpoint")
         case is SettingsRepositoryError: return message("error.settingsStore")
@@ -42,8 +41,6 @@ enum AppLocalization {
             case .historyMissing: return message("learning.error.historyMissing")
             case .excludedSource: return message("learning.error.excludedSource")
             case .insufficientContext: return message("learning.error.context")
-            case .invalidReview: return message("learning.error.reviewRange")
-            case .staleReview: return message("learning.error.reviewStale")
             }
         case let error as AudioCaptureError:
             switch error {
@@ -61,7 +58,6 @@ enum AppLocalization {
             case .targetBusy(let name): return detail("error.targetBusy", name)
             case .secureInputActive: return message("error.secureInput")
             case .insertionFailed: return message("error.insertionFailed")
-            case .insertionUncertain: return message("error.insertionUncertain")
             case .clipboardUnavailable: return message("error.clipboardUnavailable")
             }
         case let error as ReasoningServiceError:

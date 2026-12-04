@@ -989,7 +989,7 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertTrue(insertedIntoLiveField)
         XCTAssertEqual(liveFocusWrites, ["live"])
 
-        // A failed live read cannot authorize writing to the stale capture.
+        // A failed live read uses the original captured field as in 2.2.2.
         var failedReadWrites: [String] = []
         let insertedIntoCapturedField = try await service.insertViaAccessibilityPreferringLiveFocus(
             "transcript",
@@ -1000,8 +1000,8 @@ final class AppEnvironmentTests: XCTestCase {
                 return box == nil ? .notInserted : .inserted
             }
         )
-        XCTAssertFalse(insertedIntoCapturedField)
-        XCTAssertEqual(failedReadWrites, ["none"])
+        XCTAssertTrue(insertedIntoCapturedField)
+        XCTAssertEqual(failedReadWrites, ["none", "captured"])
 
         // A live element that refuses the write (GPU terminals report AXGroup)
         // must fall through to the paste path, never to the stale element.
@@ -1032,20 +1032,9 @@ final class AppEnvironmentTests: XCTestCase {
             )
             XCTFail("Expected .apiDisabled to map to accessibilityPermissionDenied")
         } catch TextInsertionError.accessibilityPermissionDenied {
-            XCTAssertEqual(disabledWrites, ["none"])
+            XCTAssertEqual(disabledWrites, ["none", "captured"])
         }
 
-        var uncertainWrites = 0
-        do {
-            _ = try await service.insertViaAccessibilityPreferringLiveFocus(
-                "transcript", into: target,
-                readFocusedElement: { _ in (liveElement, .success) },
-                write: { _, _ in uncertainWrites += 1; return .uncertain }
-            )
-            XCTFail("An unconfirmed write must not continue to another insertion strategy")
-        } catch TextInsertionError.insertionUncertain {
-            XCTAssertEqual(uncertainWrites, 1)
-        }
     }
 
     // Protected input must not leak dictated text to clipboard managers.

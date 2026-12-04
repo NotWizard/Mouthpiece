@@ -334,7 +334,7 @@ final class LearningStorageRegressionTests: XCTestCase {
             let (url, corrections) = try legacySourceDatabase(version: version)
             let repository = try HistoryRepository(databaseURL: url)
             addTeardownBlock { try await repository.close() }
-            XCTAssertEqual(try integerQuery("PRAGMA user_version", at: url), 4)
+            XCTAssertEqual(try integerQuery("PRAGMA user_version", at: url), 3)
             let stored = try await repository.correctionSamples(pendingOnly: false)
             XCTAssertEqual(stored, corrections)
             let summary = try await repository.correctionSummary(excludedApplications: ["com.synthetic.blocked"])
@@ -372,6 +372,26 @@ final class LearningStorageRegressionTests: XCTestCase {
         addTeardownBlock { try await repository.close() }
         let stored = try await repository.correctionSamples(pendingOnly: false)
         XCTAssertEqual(stored, corrections)
+    }
+
+    func testVersionFourHistorySurvivesRollbackAndKeepsBatchLearning() async throws {
+        let (repository, url) = try database()
+        let record = try await repository.save(text: "打开 Mouth peace", rawText: nil)
+        try await repository.saveCorrectionSample(sample(record.id))
+        try await repository.addDictionaryWord("Mouthpiece")
+        try await repository.close()
+        try sql("PRAGMA user_version=4", at: url)
+        let reopened = try HistoryRepository(databaseURL: url)
+        let records = try await reopened.recent()
+        let words = try await reopened.dictionary()
+        let samples = try await reopened.correctionSamples(pendingOnly: false)
+        XCTAssertEqual(records, [record])
+        XCTAssertEqual(words, ["Mouthpiece"])
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.first?.corrected, "打开 Mouthpiece")
+        XCTAssertEqual(try integerQuery("PRAGMA user_version", at: url), 4)
+        _ = try await reopened.save(text: "still writable", rawText: nil)
+        try await reopened.close()
     }
 
     func testNewerHistoryVersionIsRejectedWithoutChangingDatabase() async throws {
@@ -592,25 +612,6 @@ final class LearningStorageRegressionTests: XCTestCase {
         XCTAssertEqual(words, ["MouthpieceApp"])
     }
 
-    func testBackupIncludesCommittedWALAndRefusesOverwrite() async throws {
-        let (repository, url) = try database()
-        _ = try await repository.save(text: "WAL fixture", rawText: nil)
-        let output = url.deletingLastPathComponent().appendingPathComponent("export.sqlite")
-        try await repository.exportBackup(to: output)
-        let copy = try HistoryRepository(databaseURL: output)
-        addTeardownBlock { try await copy.close() }
-        let records = try await copy.recent()
-        XCTAssertEqual(records.map(\.text), ["WAL fixture"])
-        let bytes = try Data(contentsOf: output)
-        do {
-            try await repository.exportBackup(to: output)
-            XCTFail("Exports must never overwrite an existing path")
-        } catch { }
-        XCTAssertEqual(try Data(contentsOf: output), bytes)
-        let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
-        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
-    }
-
     func testLegacyMigrationPreservesReadinessAndIsRestartSafe() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -656,7 +657,7 @@ final class LearningStorageRegressionTests: XCTestCase {
         XCTAssertEqual(summary.quarantinedCount, 1)
     }
 
-    func testHistoryRemovalPurgesCorruptLearningEvidenceFromDatabaseAndBackup() async throws {
+    func testHistoryRemovalPurgesCorruptLearningEvidenceFromDatabase() async throws {
         for removal in ["clear", "delete", "retentionDays", "retentionCount"] {
             let (repository, url) = try database()
             let marker = "SYNTHETIC-F35-PRIVACY-\(UUID().uuidString)"
@@ -706,10 +707,6 @@ final class LearningStorageRegressionTests: XCTestCase {
             XCTAssertEqual(summary.quarantinedCount, 0, removal)
             let retainedWords = try await repository.dictionary()
             XCTAssertEqual(retainedWords, words, "Corrupt ownership metadata must not delete dictionary words")
-            let output = url.deletingLastPathComponent().appendingPathComponent("purged-export.sqlite")
-            try await repository.exportBackup(to: output)
-            XCTAssertEqual(try storedMarkerCount(marker, at: output), 0, removal)
-            XCTAssertNil(try Data(contentsOf: output).range(of: Data(marker.utf8)), removal)
             try await repository.replaceDictionary([])
             let editedWords = try await repository.dictionary()
             XCTAssertTrue(editedWords.isEmpty, "Preserved words must remain removable from the dictionary")
@@ -783,12 +780,6 @@ final class LearningStorageRegressionTests: XCTestCase {
             _ = try await repository.save(text: "late write", rawText: nil)
             XCTFail("A closed connection must reject writes explicitly")
         } catch HistoryRepositoryError.closed { }
-        let destination = url.deletingLastPathComponent().appendingPathComponent("closed-export.sqlite")
-        do {
-            try await repository.exportBackup(to: destination)
-            XCTFail("A closed connection must reject export before creating a file")
-        } catch HistoryRepositoryError.closed { }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
         let reopened = try HistoryRepository(databaseURL: url)
         addTeardownBlock { try await reopened.close() }
         let rows = try await reopened.recent()
