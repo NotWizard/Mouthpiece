@@ -1383,6 +1383,37 @@ final class DictationCoordinatorTests: XCTestCase {
         let logDirectory: URL
     }
 
+    func testWaveformTracksSpeechAndPauseDuringSuspendedNetworkSend() async throws {
+        let provider = ScriptedRealtimeProvider(connect: .succeed)
+        await provider.setSendDelay(.seconds(4))
+        let harness = try await makeHarness(provider: provider)
+        await harness.coordinator.start(settings: makeSettings())
+        let waveform = harness.capsule.model.waveform
+        let idle = waveform.levels
+        harness.audio.emitFrame(rms: 0)
+        for _ in 0..<200 {
+            if await provider.sendStartedCount > 0 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let started = await provider.sendStartedCount
+        XCTAssertEqual(started, 1)
+        for _ in 0..<16 { harness.audio.emitFrame(rms: 0.4) }
+        for _ in 0..<200 {
+            if (waveform.levels.last ?? 0) > 0.7 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThan(waveform.levels.last ?? 0, 0.7)
+        for _ in 0..<30 { harness.audio.emitFrame(rms: 0) }
+        for _ in 0..<200 {
+            if waveform.levels == idle { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(waveform.levels, idle)
+        let sent = await provider.sentByteCount
+        XCTAssertEqual(sent, 0, "The first send must still be pending during the entire waveform change")
+        await harness.coordinator.cancel()
+    }
+
     func testSlowSenderReceivesEveryPCMByteDespiteCoalescedNotifications() async throws {
         let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "all audio retained")
         await provider.setSendDelay(.milliseconds(2))

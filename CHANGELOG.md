@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 听写胶囊的波形为重音留出空间，更快跟随连续说话时的音量变化。停顿后旧波峰逐渐消退，恢复静止圆点。网络发送变慢时，波形仍随麦克风更新。语音检测和录音裁剪规则保持不变。
+- The dictation waveform leaves room for louder syllables and follows changes in volume during continuous speech. Peaks fade back to stationary dots during pauses, even when network sends stall. Speech detection and audio trimming are unchanged.
+
 ## [2.2.4] - 2026-12-04
 
 ### Added

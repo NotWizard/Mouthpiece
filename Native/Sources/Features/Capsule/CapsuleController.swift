@@ -43,22 +43,14 @@ final class CapsuleWaveformModel: ObservableObject {
     private var levelHistory = CapsuleLevelHistory()
 
     func update(_ level: Float) {
-        levelHistory.append(max(level, Self.idleBreathingLevel()))
+        levelHistory.append(level)
+        guard levels != levelHistory.samples else { return }
         levels = levelHistory.samples
     }
 
     func reset() {
         levelHistory.reset()
         levels = levelHistory.samples
-    }
-
-    // A gentle, mic-independent pulse shown when only background noise is present,
-    // so the capsule reads as "listening" without reacting to ambient sound.
-    private static func idleBreathingLevel() -> Float {
-        let period = 2.5
-        let phase = CACurrentMediaTime().truncatingRemainder(dividingBy: period) / period
-        let wave = 0.5 - 0.5 * cos(2 * Double.pi * phase)
-        return Float(0.03 + 0.05 * wave)
     }
 }
 
@@ -135,13 +127,22 @@ final class CapsuleViewModel: ObservableObject {
 }
 
 struct CapsuleLevelHistory: Equatable {
+    static let defaultCount = 36
     private(set) var samples: [Float]
 
-    init(sampleCount: Int = 36) {
+    init(sampleCount: Int = Self.defaultCount) {
         samples = Array(repeating: 0, count: max(1, sampleCount))
     }
 
     mutating func append(_ level: Float) {
+        // After the meter settles, fade the remaining history instead of
+        // holding old peaks for the full 36-frame (720 ms) scroll.
+        if level <= 0 && samples.last == 0 {
+            guard samples.contains(where: { $0 > 0 }) else { return }
+            for index in samples.indices {
+                samples[index] = samples[index] < 0.015 ? 0 : samples[index] * 0.75
+            }
+        }
         samples.removeFirst()
         samples.append(min(max(level, 0), 1))
     }

@@ -15,11 +15,7 @@ struct SpeechActivityGate: Sendable {
     private static let minimumSpeechMilliseconds = 220
     private static let hangoverMilliseconds = 320
     private static let preRollMilliseconds = 300
-    // Capsule waveform: absolute loudness window and ballistics (20ms frames).
-    private static let visualFloorDBFS = -50.0
-    private static let visualTopDBFS = -6.0
-    private static let visualAttackAlpha: Float = 0.39
-    private static let visualReleaseAlpha: Float = 0.087
+    private static let visualFloorDBFS = -44.0
 
     private let sampleRate: Int
     private var stage = Stage.idle
@@ -35,6 +31,7 @@ struct SpeechActivityGate: Sendable {
     private var sessionFirstSpeechByte: Int?
     private var lastSpeechByte: Int?
     private var visualLevel: Float = 0
+    private var visualPeakDBFS = visualFloorDBFS
     private(set) var speechDetectedEver = false
     private(set) var peakRMS = 0.0
 
@@ -104,21 +101,7 @@ struct SpeechActivityGate: Sendable {
             let alpha = activeForNoise ? 0.015 : 0.08
             noiseFloor += (max(Self.minimumNoiseFloor, rms) - noiseFloor) * alpha
         }
-        // Capsule waveform level: gate on speech activity so ambient noise stays
-        // flat, then map absolute loudness (dBFS) onto a fixed [-50, -6] window,
-        // independent of the adaptive floor. Fast attack / slow release keeps it
-        // responsive rising and smooth ("breathing") falling.
-        let gateOpen = aboveOpen || stage == .speaking || stage == .hangover
-        let visualTarget: Float
-        if gateOpen {
-            let dbfs = 20 * log10(max(rms, 1e-7))
-            let normalized = (dbfs - Self.visualFloorDBFS) / (Self.visualTopDBFS - Self.visualFloorDBFS)
-            visualTarget = Float(min(max(normalized, 0), 1))
-        } else {
-            visualTarget = 0
-        }
-        let visualAlpha = visualTarget > visualLevel ? Self.visualAttackAlpha : Self.visualReleaseAlpha
-        visualLevel += (visualTarget - visualLevel) * visualAlpha
+        updateWaveform(rms: rms, active: aboveOpen, milliseconds: frameMilliseconds)
         speechDetectedEver = speechDetectedEver || speechDetected
         return Result(
             rms: rms,
@@ -126,6 +109,28 @@ struct SpeechActivityGate: Sendable {
             speechDetected: speechDetected,
             speechDetectedEver: speechDetectedEver
         )
+    }
+
+    // The 320 ms speech hangover protects word endings, but should not keep
+    // the meter up. Only the display tracks the recent peak, never the PCM gate.
+    private mutating func updateWaveform(rms: Double, active: Bool, milliseconds: Int) {
+        let seconds = Double(milliseconds) / 1_000
+        var target: Float = 0
+        if active {
+            let db = min(0, 20 * log10(rms))
+            // Keep absolute headroom up to 0 dBFS. Emphasize softer syllables
+            // following a peak without amplifying the first sound to full scale.
+            visualPeakDBFS = max(db, visualPeakDBFS - 9 * seconds)
+            let absolute = (db - Self.visualFloorDBFS) / -Self.visualFloorDBFS
+            let contrast = min(1, (visualPeakDBFS - db) / 18)
+            target = Float(absolute * (1 - 0.5 * contrast))
+        }
+        let timeConstant = target > visualLevel ? 0.035 : (active ? 0.055 : 0.040)
+        visualLevel += (target - visualLevel) * Float(1 - exp(-seconds / timeConstant))
+        if !active && visualLevel < 0.015 {
+            visualLevel = 0
+            visualPeakDBFS = Self.visualFloorDBFS
+        }
     }
 
     func trimmed(_ pcm16: Data) -> Data {

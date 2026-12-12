@@ -241,6 +241,43 @@ final class AudioTests: XCTestCase {
         XCTAssertGreaterThan(result.visualLevel, ambientLevel + 0.3)
     }
 
+    func testWaveformShowsSyllableDynamicsWithoutWaitingForSilence() {
+        var gate = SpeechActivityGate()
+        let loud = pcmFrame(amplitude: 13_000, milliseconds: 20)
+        let softer = pcmFrame(amplitude: 6_500, milliseconds: 20)
+        for _ in 0..<15 { _ = gate.consume(loud) }
+        let peak = gate.consume(loud)
+        XCTAssertTrue(peak.speechDetected)
+        XCTAssertLessThan(peak.visualLevel, 0.9, "Keep headroom for accents")
+        for _ in 0..<5 { _ = gate.consume(softer) }
+        let dip = gate.consume(softer)
+        XCTAssertTrue(dip.speechDetected)
+        XCTAssertGreaterThan(peak.visualLevel - dip.visualLevel, 0.18, "A 6 dB dip should be visible within 120 ms")
+        for _ in 0..<4 { _ = gate.consume(loud) }
+        XCTAssertGreaterThan(gate.consume(loud).visualLevel, peak.visualLevel - 0.04)
+    }
+
+    @MainActor
+    func testWaveformReturnsToInitialDotsWhileSpeechGateProtectsWordEnding() {
+        var gate = SpeechActivityGate()
+        let model = CapsuleWaveformModel()
+        let idle = model.levels
+        let voice = pcmFrame(amplitude: 16_000, milliseconds: 20)
+        let background = pcmFrame(amplitude: 200, milliseconds: 20)
+        for _ in 0..<40 { model.update(gate.consume(voice).visualLevel) }
+        XCTAssertTrue(model.levels.allSatisfy { $0 > 0.7 })
+        for _ in 0..<14 { model.update(gate.consume(background).visualLevel) }
+        let pause = gate.consume(background)
+        model.update(pause.visualLevel)
+        XCTAssertTrue(pause.speechDetected, "Keep the existing recognition hangover")
+        XCTAssertEqual(pause.visualLevel, 0)
+        XCTAssertLessThan(model.levels.max() ?? 1, 0.25)
+        for _ in 0..<12 { model.update(gate.consume(background).visualLevel) }
+        XCTAssertEqual(model.levels, idle)
+        for _ in 0..<50 { model.update(gate.consume(background).visualLevel) }
+        XCTAssertEqual(model.levels, idle)
+    }
+
     func testSpeechActivityGateDetectsSpeechAndKeepsPreRoll() {
         var gate = SpeechActivityGate()
         let silence = pcmFrame(amplitude: 0, milliseconds: 20)

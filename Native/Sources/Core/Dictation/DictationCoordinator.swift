@@ -227,12 +227,24 @@ actor DictationCoordinator {
             guard await audio.requestPermission() else { throw AudioCaptureError.permissionDenied }
             await Self.logPreparingStep("audioPermission.end", logger: logger, sessionID: sessionID)
             guard isCurrent(sessionID, phase: .preparing) else { return }
-            // One consumer task per session instead of one unstructured Task
-            // per 20ms frame (50/s, ~90k per half-hour session). The stream
-            // finishes when audio tear-down releases the onFrame closure.
+            // Keep the meter independent of suspended network sends. Buffer at
+            // most one visible window when conversion delivers frames in bursts.
             let (frames, frameContinuation) = AsyncStream<Void>.makeStream(
                 bufferingPolicy: .bufferingNewest(1)
             )
+            let (levels, levelContinuation) = AsyncStream<Float>.makeStream(
+                bufferingPolicy: .bufferingNewest(CapsuleLevelHistory.defaultCount)
+            )
+            let meterTask = Task { [weak self] in
+                for await level in levels {
+                    guard !Task.isCancelled else { break }
+                    await self?.consume(level: level, sessionID: sessionID)
+                }
+            }
+            frameContinuation.onTermination = { _ in
+                levelContinuation.finish()
+                meterTask.cancel()
+            }
             frameTask?.cancel()
             self.frameContinuation?.finish()
             self.frameContinuation = frameContinuation
@@ -247,7 +259,9 @@ actor DictationCoordinator {
                 selectedDeviceUID: settings.selectedMicrophoneUID,
                 onFrame: { frame, rms in
                     guard permit.isValid else { return }
-                    capture.append(frame, rms: rms)
+                    if capture.append(frame, rms: rms) {
+                        levelContinuation.yield(capture.visualLevel)
+                    }
                     frameContinuation.yield(())
                 },
                 onLevel: nil,
@@ -817,7 +831,6 @@ actor DictationCoordinator {
         default: return
         }
         let buffer = capture
-        await consume(level: buffer.visualLevel, sessionID: sessionID)
         if buffer.overflowed {
             Task { await self.stopForMaximumDuration(sessionID) }
         }
@@ -879,6 +892,7 @@ actor DictationCoordinator {
     }
 
     private func consume(level: Float, sessionID: UUID) async {
+        guard machine.snapshot.phase == .preparing || machine.snapshot.phase == .recording else { return }
         guard (try? machine.updateAudioLevel(level, sessionID: sessionID)) != nil else { return }
         await capsule.updateAudioLevel(level, sessionID: sessionID)
     }
