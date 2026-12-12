@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.5] - 2026-12-12
+
 ### Fixed
 
 - 听写胶囊的波形为重音留出空间，更快跟随连续说话时的音量变化。停顿后旧波峰逐渐消退，恢复静止圆点。网络发送变慢时，波形仍随麦克风更新。语音检测和录音裁剪规则保持不变。
@@ -148,11 +150,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 补充 F04 失败录音恢复与 F26 纠错效果观测的待实施规格；基线证据链接固定到原提交，记录三平台各 307 项完整 CI 通过及仍未完成的实机/发布边界。
 - Specify the remaining recovery and learning-effect measurement work, pin baseline evidence links to their original commit, and record the successful 307-test platform matrix with outstanding device and release verification.
 
-## [2.2.5] - 2026-12-04 — 未发布候选 / Unpublished candidate
+## 2026-12-04 的旧 2.2.5 候选 / Previous unpublished 2.2.5 candidate (`5fdf39b4`)
 
-源码三平台423项验证通过；正式发布中的Intel出现停止超时测试的阶段前提失败。隔离反例确认总预算可在进入LLM之前合法耗尽，文本保留等业务断言仍通过。候选未构建或公开安装包，标签保持不变；以可控测试时钟修正验收后纳入2.2.6。
+源码三平台423项验证通过；正式发布中的Intel出现停止超时测试的阶段前提失败。隔离反例确认总预算可在进入LLM之前合法耗尽，文本保留等业务断言仍通过。旧候选未构建或公开安装包，以可控测试时钟修正验收后纳入2.2.6。
 
-All three source suites passed 423 tests, but release verification exposed an unstated phase assumption in the Intel stop-deadline test. An isolated case confirmed that the total deadline can legitimately expire before LLM processing while text-retention invariants hold. No installer was built or published; the tag is unchanged, and deterministic acceptance is included in 2.2.6.
+All three source suites passed 423 tests, but release verification exposed an unstated phase assumption in the Intel stop-deadline test. An isolated case confirmed that the total deadline can legitimately expire before LLM processing while text-retention invariants hold. No installer was built or published for that candidate. Deterministic acceptance was included in 2.2.6.
 
 ## [2.2.4] - 2026-12-04 — 未发布候选 / Unpublished candidate
 
