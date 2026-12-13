@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- CI 和发版统一使用 XcodeGen 2.49.1。需要 CMake 的任务固定使用 4.4.3。优先复用匹配的预装版本，缺失时校验官方预编译包的 SHA-256 后在临时目录使用。
+- 两种架构按摘要共享 Whisper 和 Parakeet 测试模型，只有 Apple Silicon 读取和保存按版本固定的 Qwen 缓存。默认分支的上游检查负责预热。
+- 发布流程分别限制工具安装、依赖准备、签名打包和安装包验证的耗时。保留本地一键打包、签名校验和最低系统验证，新增离线脚本回归测试。
+- Pin XcodeGen 2.49.1 and CMake 4.4.3 in CI and release jobs that need them. Reuse matching installations or verify official binary archives by SHA-256 before extracting to runner-local storage.
+- Share Whisper and Parakeet smoke fixtures by digest across architectures. Cache the pinned Qwen snapshot only on Apple Silicon. Warm both caches in the default branch's upstream check.
+- Bound tool installation, dependency preparation, signed packaging and artifact verification separately. Preserve the local build command, signing and minimum-system checks, and add offline pipeline regression tests.
+
 ## [2.2.6] - 2026-12-13
 
 ### Fixed

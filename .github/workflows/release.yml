@@ -63,20 +63,26 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Install build tools
-        run: brew install xcodegen cmake
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .build/runtime-smoke-models
-          key: runtime-smoke-models-v1-${{ matrix.arch }}
-          restore-keys: runtime-smoke-models-v1-
+      - name: Install pinned XcodeGen and CMake
+        timeout-minutes: 5
+        run: scripts/install-ci-tools.sh xcodegen cmake
 
       - name: Install pinned build Python
+        timeout-minutes: 5
         run: |
           BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "${{ matrix.arch }}")
           dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
           echo "QWEN_BUILD_PYTHON=$BUILD_PYTHON_BIN" >> "$GITHUB_ENV"
+
+      - name: Prepare native dependencies for ${{ matrix.arch }}
+        timeout-minutes: 10
+        run: scripts/download-native-binaries.sh "${{ matrix.arch }}"
+
+      - name: Restore pinned smoke models for ${{ matrix.arch }}
+        timeout-minutes: 10
+        uses: ./.github/actions/runtime-smoke-models
+        with:
+          arch: ${{ matrix.arch }}
 
       - name: Import stable self-signing identity
         env:
@@ -102,10 +108,17 @@ jobs:
           # outcome. Trusting the cert system-wide polluted the shared runner.
 
       - name: Build, sign, and package ${{ matrix.arch }}
+        timeout-minutes: 25
         # Identity and certificate fingerprints intentionally come from the
         # defaults in scripts/sign-native-app.sh / verify-native-artifact.sh,
         # so a rotation only touches the scripts, not this workflow.
-        run: scripts/build-native-release.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}"
+        run: scripts/build-native-release.sh --package-only "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Verify signed package for ${{ matrix.arch }}
+        timeout-minutes: 15
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: scripts/verify-native-artifact.sh "artifacts/Mouthpiece-$VERSION-${{ matrix.arch }}.dmg" "${{ matrix.arch }}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -135,6 +148,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install pinned build Python
+        timeout-minutes: 5
         run: |
           BUILD_PYTHON_BIN=$(scripts/install-build-python.sh "$RUNNER_TEMP/mouthpiece-build-python" "${{ matrix.arch }}")
           dirname "$BUILD_PYTHON_BIN" >> "$GITHUB_PATH"
@@ -143,11 +157,13 @@ jobs:
         with:
           name: Mouthpiece-${{ matrix.arch }}
           path: release-assets
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned smoke models for ${{ matrix.arch }}
+        timeout-minutes: 10
+        uses: ./.github/actions/runtime-smoke-models
         with:
-          path: .build/runtime-smoke-models
-          key: runtime-smoke-models-v1-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
       - name: Verify signed candidate on minimum macOS
+        timeout-minutes: 15
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: scripts/verify-native-artifact.sh "release-assets/Mouthpiece-$VERSION-${{ matrix.arch }}.dmg" "${{ matrix.arch }}"

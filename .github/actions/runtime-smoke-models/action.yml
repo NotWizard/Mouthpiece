@@ -1,0 +1,41 @@
+name: Cache pinned runtime smoke models
+description: Restore only public fixtures for this architecture. Save verified models on job success.
+inputs:
+  arch:
+    required: true
+    description: arm64 or x64
+runs:
+  using: composite
+  steps:
+    - id: pins
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        [[ "$ARCH" == arm64 || "$ARCH" == x64 ]] || exit 1
+        python3 scripts/smoke-native-runtimes.py --cache-keys >> "$GITHUB_OUTPUT"
+
+    # Both architectures verify cold downloads. Only arm64 publishes the
+    # shared files so parallel jobs cannot race to upload the same key.
+    - name: Cache Whisper and Parakeet
+      if: inputs.arch == 'arm64'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.pins.outputs.shared }}
+        path: |
+          .build/runtime-smoke-models/ggml-tiny.bin
+          .build/runtime-smoke-models/parakeet-model.tar.bz2
+    - name: Restore Whisper and Parakeet on Intel
+      if: inputs.arch == 'x64'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.pins.outputs.shared }}
+        path: |
+          .build/runtime-smoke-models/ggml-tiny.bin
+          .build/runtime-smoke-models/parakeet-model.tar.bz2
+    - name: Cache pinned Qwen snapshot on Apple Silicon
+      if: inputs.arch == 'arm64'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        key: ${{ steps.pins.outputs.qwen }}
+        path: .build/runtime-smoke-models/qwen/models--Qwen--Qwen3-ASR-0.6B

@@ -1,6 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
+# A local invocation prepares, packages and verifies. CI gives each stage
+# its own deadline and imports the signing identity only after preparation.
+PACKAGE_ONLY=false
+if [[ ${1:-} == --package-only ]]; then
+  PACKAGE_ONLY=true
+  shift
+fi
 VERSION=${1#v}
 ARCH=${2:-arm64}
 OUTPUT=${3:-artifacts}
@@ -14,7 +21,20 @@ esac
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 scripts/validate-release-version.sh "$VERSION" >/dev/null
-scripts/download-native-binaries.sh "$ARCH"
+if [[ "$PACKAGE_ONLY" == true ]]; then
+  runtimes=(
+    "whisper/whisper-server-darwin-$ARCH"
+    "parakeet/sherpa-onnx-ipc-darwin-$ARCH"
+    "mediaremote/MediaRemoteAdapter.framework/MediaRemoteAdapter"
+  )
+  if [[ "$ARCH" == arm64 ]]; then runtimes+=("qwen/mlx-qwen3-asr"); fi
+  for runtime in "${runtimes[@]}"; do
+    test -x "Native/Binaries/$runtime" || { echo "Missing prepared runtime: $runtime" >&2; exit 1; }
+    lipo "Native/Binaries/$runtime" -verify_arch "$XCODE_ARCH"
+  done
+else
+  scripts/download-native-binaries.sh "$ARCH"
+fi
 xcodegen generate
 
 BUILD_NUMBER=$(awk -F. '{ print ($1 * 10000) + ($2 * 100) + $3 }' <<<"$VERSION")
@@ -165,5 +185,7 @@ rm "$STAGING/Applications"
     "Mouthpiece-$VERSION-$ARCH.dmg" \
     > "Mouthpiece-$VERSION-$ARCH.sha256"
 )
-scripts/verify-native-artifact.sh "$DMG" "$ARCH"
+if [[ "$PACKAGE_ONLY" == false ]]; then
+  scripts/verify-native-artifact.sh "$DMG" "$ARCH"
+fi
 echo "Created native $ARCH release artifacts in $OUTPUT"

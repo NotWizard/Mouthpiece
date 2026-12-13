@@ -110,7 +110,7 @@ clang -O2 -arch "$XCODE_ARCH" -mmacosx-version-min=15.0 \
   -L "$SHERPA_ROOT/lib" -lsherpa-onnx-c-api -Wl,-rpath,@executable_path \
   -o "$OUTPUT/parakeet/sherpa-onnx-ipc-darwin-${ARCH/x86_64/x64}"
 copy_libraries "$WORK/sherpa" "$OUTPUT/parakeet"
-curl -fsSL --retry 3 "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v$SHERPA_VERSION/LICENSE" -o "$OUTPUT/parakeet/LICENSE"
+curl -fsSL --retry 3 --connect-timeout 20 --max-time 60 "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v$SHERPA_VERSION/LICENSE" -o "$OUTPUT/parakeet/LICENSE"
 curl -fsSL --retry 3 --connect-timeout 30 --max-time 600 \
   'https://huggingface.co/csukuangfj/onnxruntime-libs/resolve/main/1.23.2/onnxruntime-osx-universal2-1.23.2.tgz' \
   -o "$WORK/onnxruntime.tgz"

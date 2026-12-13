@@ -25,10 +25,21 @@ import urllib.request
 import uuid
 import wave
 
+WHISPER_SHA = "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"
+PARAKEET_SHA = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9"
+QWEN_REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+
+# Cache keys and verification must use exactly the same pins.
+if sys.argv[1:] == ["--cache-keys"]:
+    print(f"shared=smoke-shared-v2-{WHISPER_SHA}-{PARAKEET_SHA}")
+    print(f"qwen=smoke-qwen-0.6b-v2-{QWEN_REVISION}")
+    sys.exit(0)
+
 parser = argparse.ArgumentParser()
 if sys.version_info < (3, 12):
     raise SystemExit("Runtime smoke tests require Python 3.12 or newer for safe archive extraction.")
 parser.add_argument("binaries", type=Path)
+parser.add_argument("--prefetch", action="store_true", help="Warm verified model caches in the upstream smoke job")
 parser.add_argument("--arch", choices=["arm64", "x64", "x86_64"], default=platform.machine())
 parser.add_argument("--cache", type=Path, default=Path(os.environ.get("MOUTHPIECE_SMOKE_MODEL_CACHE", ".build/runtime-smoke-models")))
 args = parser.parse_args()
@@ -49,13 +60,15 @@ def sha256(path):
 
 def asset(url, name, digest):
     destination = cache / name
-    if destination.exists() and sha256(destination) == digest:
+    if destination.exists():
+        if sha256(destination) != digest:
+            raise RuntimeError("Cached fixture model checksum mismatch: " + name)
+        print("Verified cached fixture:", name, flush=True)
         return destination
     temporary = destination.with_suffix(destination.suffix + ".partial")
     try:
-        with urllib.request.urlopen(url, timeout=120) as source, temporary.open("wb") as output:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                output.write(chunk)
+        print("Downloading fixture:", name, flush=True)
+        subprocess.run([str(Path(__file__).with_name("download-ci-asset.sh")), url, str(temporary), "300"], check=True)
         if sha256(temporary) != digest:
             raise RuntimeError("Fixture model checksum mismatch: " + name)
         temporary.replace(destination)
@@ -157,12 +170,27 @@ def pipe_line(process, timeout):
 
 with tempfile.TemporaryDirectory(prefix="mouthpiece-runtime-smoke-") as temporary:
     work = Path(temporary)
+    whisper_model = asset(
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin",
+        "ggml-tiny.bin", WHISPER_SHA)
+    archive = asset(
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+        "parakeet-model.tar.bz2", PARAKEET_SHA)
+    if arch == "arm64":
+        qwen = binaries / "qwen" / "mlx-qwen3-asr"
+        hub = cache / "qwen"
+        environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": str(work), "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}
+        subprocess.run([str(qwen), "download", "Qwen/Qwen3-ASR-0.6B", QWEN_REVISION, str(hub)], env=environment, check=True, timeout=1800)
+        qwen_model = hub / "models--Qwen--Qwen3-ASR-0.6B" / "snapshots" / QWEN_REVISION
+        if not qwen_model.is_dir():
+            raise RuntimeError("Missing verified Qwen model snapshot")
+    if args.prefetch:
+        print("Prepared verified smoke models for", arch)
+        sys.exit(0)
+
     subprocess.run(["/usr/bin/say", "-o", str(work / "speech.aiff"), sentence], check=True, timeout=30)
     subprocess.run(["/usr/bin/afconvert", str(work / "speech.aiff"), str(work / "speech.wav"), "-f", "WAVE", "-d", "LEI16@16000", "-c", "1"], check=True, timeout=30)
     audio = (work / "speech.wav").read_bytes()
-    whisper_model = asset(
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin",
-        "ggml-tiny.bin", "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21")
     key, port = uuid.uuid4().hex, free_port()
     with child([str(binaries / "whisper" / f"whisper-server-darwin-{arch}"), "--model", str(whisper_model), "--host", "127.0.0.1", "--port", str(port)], work, {"MOUTHPIECE_LOCAL_API_KEY": key}) as process:
         base = f"http://127.0.0.1:{port}"
@@ -171,9 +199,6 @@ with tempfile.TemporaryDirectory(prefix="mouthpiece-runtime-smoke-") as temporar
         assert request(base + "/health", key, headers={"Origin": "https://example.invalid"})[0] == 401
         print("Whisper authenticated speech:", transcript(base + "/inference", key, audio), flush=True)
 
-    archive = asset(
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
-        "parakeet-model.tar.bz2", "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9")
     with tarfile.open(archive) as bundle:
         bundle.extractall(work / "parakeet", filter="data")
     model = next((work / "parakeet").glob("*/tokens.txt")).parent
@@ -192,14 +217,8 @@ with tempfile.TemporaryDirectory(prefix="mouthpiece-runtime-smoke-") as temporar
         print("Parakeet private IPC speech:", text, flush=True)
 
     if arch == "arm64":
-        qwen = binaries / "qwen" / "mlx-qwen3-asr"
-        revision = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
-        hub = cache / "qwen"
-        environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": str(work), "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}
-        subprocess.run([str(qwen), "download", "Qwen/Qwen3-ASR-0.6B", revision, str(hub)], env=environment, check=True, timeout=1800)
-        model = hub / "models--Qwen--Qwen3-ASR-0.6B" / "snapshots" / revision
         key, port = uuid.uuid4().hex, free_port()
-        with child([str(qwen), "serve", "--host", "127.0.0.1", "--port", str(port), "--model", str(model)], work,
+        with child([str(qwen), "serve", "--host", "127.0.0.1", "--port", str(port), "--model", str(qwen_model)], work,
                    {"MLX_ASR_API_KEY": key, "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}) as process:
             base = f"http://127.0.0.1:{port}"
             ready(process, base + "/v1/models", key)
