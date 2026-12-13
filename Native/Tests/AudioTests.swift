@@ -78,6 +78,20 @@ final class AudioTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedConverterCannotLeakAudioIntoTheRecoveredAttempt() async throws {
+        let capture = AudioCaptureService(firstFrameTimeout: .seconds(1))
+        capture.testPermissionGranted = true
+        let sink = ConverterFrameSink()
+        capture.testStartEngineSession = { attempt, box in
+            if attempt == 0 { box.recordConversionFailure(.converterCreationFailed) }
+            box.process(try self.makeSineBuffer(sampleRate: 48_000, frames: 4_800))
+        }
+        try await capture.start(selectedDeviceUID: nil, onFrame: { data, _ in sink.append(data) })
+        await capture.stop()
+        XCTAssertEqual(sink.frames.map(\.count), Array(repeating: 640, count: 5))
+    }
+
+    @MainActor
     func testStoppedStartupCannotStopItsReplacementSession() async throws {
         let capture = AudioCaptureService(firstFrameTimeout: .seconds(1))
         capture.testPermissionGranted = true
@@ -135,14 +149,18 @@ final class AudioTests: XCTestCase {
 
     @MainActor
     func testAudioCueSynthesisIsDeterministicSoCachedCuesMatchFreshRenders() {
-        // AudioCueService now renders each preset once into a static cache;
-        // that is only sound if a second render yields identical bytes,
-        // including the seeded-noise presets like "typewriter".
+        let service = AudioCueService()
+        XCTAssertTrue(service.cachedCues.isEmpty)
+        _ = service.cues(for: "coin-collect")
+        XCTAssertEqual(Set(service.cachedCues.keys), ["coin-collect"])
+        let fallback = service.cues(for: "unknown")
+        XCTAssertEqual(fallback.start, service.cues(for: "classic").start)
+        XCTAssertEqual(Set(service.cachedCues.keys), ["coin-collect", "classic"])
         for preset in AudioCueService.presets {
             let start = AudioCueSynthesizer.wav(preset.startCue)
             let stop = AudioCueSynthesizer.wav(preset.stopCue)
-            XCTAssertEqual(start, AudioCueSynthesizer.wav(preset.startCue), preset.id)
-            XCTAssertEqual(stop, AudioCueSynthesizer.wav(preset.stopCue), preset.id)
+            XCTAssertEqual(start, service.cues(for: preset.id).start, preset.id)
+            XCTAssertEqual(stop, service.cues(for: preset.id).stop, preset.id)
             XCTAssertGreaterThan(start.count, 44, preset.id)
             XCTAssertGreaterThan(stop.count, 44, preset.id)
         }
@@ -417,13 +435,59 @@ final class AudioTests: XCTestCase {
         for frame in frames.dropLast() {
             XCTAssertEqual(frame.count, 640, "Full frames must stay 20 ms of 16 kHz PCM16")
         }
-        // 100 ms at 48 kHz plus 100 ms at 24 kHz both resample to 16 kHz:
-        // ~6400 output bytes. Requiring > 5000 proves audio recorded after
-        // the format switch was converted too (one segment alone tops out at
-        // 3200 bytes); the tolerance absorbs resampler priming latency.
-        let totalBytes = frames.reduce(0) { $0 + $1.count }
-        XCTAssertGreaterThan(totalBytes, 5_000)
-        XCTAssertLessThanOrEqual(totalBytes, 7_040)
+        XCTAssertEqual(frames.map(\.count), Array(repeating: 640, count: 10))
+        XCTAssertNil(box.captureDiagnostics["conversionError"])
+    }
+
+    func testResamplingPreservesTailAndFramingAcrossTapSizes() async throws {
+        for rate in [16_000, 44_100, 48_000, 96_000] {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1))
+            // A non-integral number of 20 ms output frames with a final 5 ms tone.
+            let count = rate / 2 + rate / 100
+            let samples: [Float] = (0..<count).map { index in
+                let position = index - count + rate / 200
+                return position < 0 ? 0 : sinf(Float(position) * 2 * .pi * 1_000 / Float(rate)) * 0.35
+            }
+            var reference: Data?
+            for size in [count, rate / 10, 3_017] {
+                let sink = ConverterFrameSink()
+                let box = try AudioConverterBox(onFrame: { data, _ in sink.append(data) })
+                box.prewarm(for: format)
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(size)))
+                let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+                for offset in stride(from: 0, to: count, by: size) {
+                    let length = min(size, count - offset)
+                    buffer.frameLength = AVAudioFrameCount(length)
+                    samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress! + offset, count: length) }
+                    box.process(buffer)
+                    // Allow pool reuse between taps.
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                await box.finish()
+                await box.finish()
+                XCTAssertEqual(box.captureDiagnostics["droppedFrames"], "0")
+                XCTAssertNil(box.captureDiagnostics["conversionError"])
+                XCTAssertEqual(sink.frames.map(\.count), Array(repeating: 640, count: 25) + [320])
+                let pcm = Data(sink.frames.joined())
+                let onset = pcm.withUnsafeBytes { $0.bindMemory(to: Int16.self).firstIndex { abs(Int($0)) > 1_500 } }
+                XCTAssertEqual(try XCTUnwrap(onset), 8_080, accuracy: 16)
+                if let reference { XCTAssertEqual(pcm, reference, "rate=\(rate), size=\(size)") }
+                reference = pcm
+            }
+        }
+    }
+
+    @MainActor
+    func testFailedAttemptDoesNotFlushShortPCMIntoRetry() async throws {
+        let capture = AudioCaptureService(firstFrameTimeout: .milliseconds(50))
+        capture.testPermissionGranted = true
+        let sink = ConverterFrameSink()
+        capture.testStartEngineSession = { attempt, box in
+            box.process(try self.makeSineBuffer(sampleRate: 48_000, frames: attempt == 0 ? 240 : 4_800))
+        }
+        try await capture.start(selectedDeviceUID: nil, onFrame: { data, _ in sink.append(data) })
+        await capture.stop()
+        XCTAssertEqual(sink.frames.map(\.count), Array(repeating: 640, count: 5))
     }
 
     // P2-20: `startEngineSession` now prewarms the converter's buffer pool

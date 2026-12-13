@@ -218,13 +218,13 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    func refreshHistory() {
+    nonisolated func refreshHistory() {
         // P2-21: `[weak self]` prevents the fire-and-forget Task from
         // strongly retaining the environment past `shutdown()`. If the
         // environment has been released by the time the closure runs,
         // both `self?.reloadHistory()` and the error branch turn into
         // no-ops via optional-chaining.
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             do {
                 try await self?.reloadHistory()
             } catch {
@@ -710,10 +710,12 @@ final class AppEnvironment: ObservableObject {
     }
 
     func startDictation(translation: Bool = false) {
+        #if DEBUG
+        DictationTrace.mark("Start requested")
+        #endif
         dismissOperationError()
         guard let coordinator else { return }
         activeActivation = translation ? .translation : .main
-        if settings.audioCuesEnabled { audioCues.playStart(preset: settings.soundPreset) }
         var sessionSettings = settings
         sessionSettings.translationEnabled = translation
         let revision = privacyRevision
@@ -721,17 +723,13 @@ final class AppEnvironment: ObservableObject {
     }
 
     func stopDictation() {
+        #if DEBUG
+        DictationTrace.mark("Stop requested")
+        #endif
         guard let coordinator else { return }
         if settings.audioCuesEnabled { audioCues.playStop(preset: settings.soundPreset) }
-        // P2-21: `[weak self]` prevents a stalled `coordinator.stop()`
-        // from keeping the environment alive past `shutdown()`. The
-        // local `coordinator` is captured strongly so its own actor
-        // still drives the stop; the history refresh no-ops via
-        // `self?` if the environment has been released.
-        Task { [weak self] in
-            await coordinator.stop()
-            self?.refreshHistory()
-        }
+        // History refreshes once per committed record, including automatic stops.
+        Task { await coordinator.stop() }
     }
 
     func cancelDictation() {
@@ -821,6 +819,11 @@ final class AppEnvironment: ObservableObject {
                 logger: logger,
                 insertion: insertion,
                 capsule: capsule,
+                onHistoryChanged: { [weak self] in self?.refreshHistory() },
+                onStartAccepted: { [weak self] settings in
+                    guard let self, !self.isShuttingDown else { return }
+                    if settings.audioCuesEnabled { self.audioCues.playStart(preset: settings.soundPreset) }
+                },
                 onFailure: { [weak self] error in self?.report(error) },
                 onTranscriptionSaved: { [weak self] record, target, before in
                     guard let self, !self.isShuttingDown else { return }
@@ -832,11 +835,7 @@ final class AppEnvironment: ObservableObject {
                 // level/partial stream off AppEnvironment's publisher; the
                 // coarse follow-up below stays here because it only fires on
                 // real phase/session transitions.
-                let phaseChanged = self?.session.phase != snapshot.phase
                 self?.session.apply(snapshot)
-                if phaseChanged, snapshot.phase == .completed || snapshot.phase == .failed {
-                    self?.refreshHistory()
-                }
                 self?.learning.isDictating = snapshot.phase.isActive
                 self?.escapeHotkey.setSwallowArmed(snapshot.phase.isActive)
             }
@@ -944,6 +943,9 @@ final class AppEnvironment: ObservableObject {
     }
 
     private func handleHotkeyPress() {
+        #if DEBUG
+        DictationTrace.mark("Hotkey pressed")
+        #endif
         hotkeyPressedAt = .now
         // 主键按下期间才允许翻译后缀组合被吞掉，见 updateTranslationHotkey。
         translationHotkey.setSwallowArmed(true)
@@ -1024,7 +1026,6 @@ final class AppEnvironment: ObservableObject {
         }
         dismissOperationError()
         activeActivation = .translation
-        if settings.audioCuesEnabled { audioCues.playStart(preset: settings.soundPreset) }
         var sessionSettings = settings
         sessionSettings.translationEnabled = true
         let revision = privacyRevision
@@ -1034,7 +1035,7 @@ final class AppEnvironment: ObservableObject {
             // main hotkey used to skip the cancel and leave the activation
             // owner pointing at a session that never switched.
             let started = await coordinator.restartForTranslation(settings: sessionSettings, privacyRevision: revision)
-            guard let self, !started else { return }
+            guard let self, !started, !self.session.snapshot.isTranslation else { return }
             // The translation session did not take effect (start failed);
             // hand the activation back so push-to-talk release still stops
             // whatever is running.

@@ -126,7 +126,7 @@ class AudioCaptureService {
                 guard captureID == id else { throw CancellationError() }
                 removeConfigurationObserver()
                 resetEngine()
-                await converter.finish()
+                await converter.finish(discardPending: true)
                 guard captureID == id else { throw CancellationError() }
                 converterBox = nil
                 report("Audio capture attempt failed", converter.captureDiagnostics.merging(
@@ -483,7 +483,13 @@ class AudioCaptureService {
 // production code.
 final class AudioConverterBox: @unchecked Sendable {
     private static let frameBytes = AudioCaptureService.outputSampleRate * 2 / 50
+    // Accessed only on the conversion queue, including synchronous input callbacks.
     private var converter: AVAudioConverter?
+    private var nextInput: AVAudioPCMBuffer?
+    private var borrowedInput: AVAudioPCMBuffer?
+    private var outputBuffer: AVAudioPCMBuffer?
+    private var remainingFrames: Double = 0
+    private var finished = false
     private let outputFormat: AVAudioFormat
     private let onFrame: @Sendable (Data, Double) -> Void
     private let onLevel: (@Sendable (Float) -> Void)?
@@ -517,6 +523,7 @@ final class AudioConverterBox: @unchecked Sendable {
     private var _allocationsUnderLock = 0
     private var drainScheduled = false
     private var accepting = true
+    private var discarding = false
     private var pendingPCM = Data()
     private var smoothedLevel: Float = 0
 
@@ -557,6 +564,10 @@ final class AudioConverterBox: @unchecked Sendable {
                 "pcmBuffers": String(emittedBuffers), "pcmBytes": String(emittedBytes),
                 "droppedFrames": String(droppedFrames),
             ]
+            #if DEBUG
+            if let firstInputMicroseconds { values["firstInputUs"] = String(firstInputMicroseconds) }
+            if let firstPCMMicroseconds { values["firstPCMUs"] = String(firstPCMMicroseconds) }
+            #endif
             if let firstConversionError { values["conversionError"] = firstConversionError.localizedDescription }
             return values
         }
@@ -567,11 +578,17 @@ final class AudioConverterBox: @unchecked Sendable {
         // ponytail: startup-only 10 ms checks; use a continuation if these bounded wakeups become measurable.
         while true {
             try Task.checkCancellation()
-            let (frames, accepting, error) = withLock { (emittedBuffers, self.accepting, firstConversionError) }
+            let expired = ContinuousClock.now >= deadline
+            let (frames, accepting, error) = withLock {
+                // Freeze the attempt before scheduling a retry. A conversion
+                // finishing just after this check must not feed the next one.
+                if expired, emittedBuffers == 0, self.accepting { discarding = true }
+                return (emittedBuffers, self.accepting, firstConversionError)
+            }
             guard accepting else { throw CancellationError() }
             if frames > 0 { return }
             if let error { throw error }
-            guard ContinuousClock.now < deadline else { throw AudioCaptureError.noAudioFrames }
+            guard !expired else { throw AudioCaptureError.noAudioFrames }
             try await Task.sleep(for: .milliseconds(10))
         }
     }
@@ -583,6 +600,9 @@ final class AudioConverterBox: @unchecked Sendable {
     // at 0 while the onboarding mic test (a real consumer) bumps it per frame.
     // Read under `lock`, mirroring `allocationsUnderLock`.
     private var _levelComputations = 0
+    private let attemptStart = DispatchTime.now().uptimeNanoseconds
+    private var firstInputMicroseconds: UInt64?
+    private var firstPCMMicroseconds: UInt64?
     var levelComputations: Int { withLock { _levelComputations } }
     #endif
 
@@ -619,9 +639,12 @@ final class AudioConverterBox: @unchecked Sendable {
             os_unfair_lock_unlock(lock)
             return
         }
+        #if DEBUG
+        if inputBuffers == 0 { firstInputMicroseconds = (DispatchTime.now().uptimeNanoseconds - attemptStart) / 1_000 }
+        #endif
         inputBuffers += 1
         inputFrames += Int(input.frameLength)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
+        guard input.frameLength > 0, format.sampleRate > 0, format.channelCount > 0 else {
             droppedFrames += 1
             os_unfair_lock_unlock(lock)
             return
@@ -669,21 +692,35 @@ final class AudioConverterBox: @unchecked Sendable {
         }
     }
 
-    func finish() async {
-        withLock { accepting = false }
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                self?.drain()
-                self?.emitRemainder()
-                self?.reportDiagnostics()
-                continuation.resume()
+    func finish(discardPending: Bool = false) async {
+        withLock {
+            accepting = false
+            if discardPending {
+                discarding = true
+                queuedBuffers.removeAll()
+            }
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                defer { continuation.resume() }
+                guard !finished else { return }
+                finished = true
+                if discardPending {
+                    releaseConverter()
+                    pendingPCM.removeAll()
+                } else {
+                    drain()
+                    endStream()
+                    emitRemainder()
+                }
+                reportDiagnostics()
             }
         }
     }
 
     private func reportDiagnostics() {
         onCaptureEvent?("Audio capture diagnostics", captureDiagnostics)
-        let dropped = withLock { droppedFrames }
+        let dropped = withLock { discarding ? 0 : droppedFrames }
         guard dropped > 0 else { return }
         onDiagnostics?(dropped)
     }
@@ -707,42 +744,95 @@ final class AudioConverterBox: @unchecked Sendable {
             }
             let input = queuedBuffers.removeFirst()
             os_unfair_lock_unlock(lock)
-            convert(input)
-            withLock { returnToPoolLocked(input) }
+            if let converter, converter.inputFormat != input.format { endStream() }
+            if converter == nil { converter = AVAudioConverter(from: input.format, to: outputFormat) }
+            nextInput = input
+            guard converter != nil else {
+                failConversion(.converterCreationFailed)
+                continue
+            }
+            let frames = Double(input.frameLength) * outputFormat.sampleRate / input.format.sampleRate
+            remainingFrames += frames
+            let capacity = AVAudioFrameCount(ceil(frames)) + 32
+            if (outputBuffer?.frameCapacity ?? 0) < capacity {
+                outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity)
+            }
+            convert(ending: false)
         }
     }
 
-    private func convert(_ input: AVAudioPCMBuffer) {
-        if converter == nil || converter?.inputFormat != input.format {
-            converter = AVAudioConverter(from: input.format, to: outputFormat)
+    private func endStream() {
+        guard converter != nil else { return }
+        convert(ending: true)
+        releaseConverter()
+    }
+
+    private func releaseConverter() {
+        converter = nil
+        remainingFrames = 0
+        withLock {
+            if let nextInput { returnToPoolLocked(nextInput) }
+            if let borrowedInput { returnToPoolLocked(borrowedInput) }
         }
-        guard let converter else {
-            recordConversionFailure(.converterCreationFailed)
+        nextInput = nil
+        borrowedInput = nil
+    }
+
+    private func failConversion(_ error: AudioCaptureError) {
+        releaseConverter()
+        recordConversionFailure(error)
+    }
+
+    private func convert(ending: Bool) {
+        guard let converter, let output = outputBuffer else {
+            failConversion(.converterFailed("Unable to allocate the output audio buffer."))
             return
         }
-        let ratio = outputFormat.sampleRate / input.format.sampleRate
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 32
-        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
-            recordConversionFailure(.converterFailed("Unable to allocate the output audio buffer."))
-            return
-        }
-        let source = ConverterInputSource(buffer: input)
-        var conversionError: NSError?
-        let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
-            guard let input = source.take() else {
-                inputStatus.pointee = .noDataNow
-                return nil
+        while true {
+            output.frameLength = 0
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { [self] _, inputStatus in
+                guard let input = nextInput else {
+                    inputStatus.pointee = ending ? .endOfStream : .noDataNow
+                    return nil
+                }
+                // .noDataNow does not release the last supplied samples. They
+                // stay read-only until replaced here or the converter retires.
+                if let borrowedInput { withLock { returnToPoolLocked(borrowedInput) } }
+                borrowedInput = input
+                nextInput = nil
+                inputStatus.pointee = .haveData
+                return input
             }
-            inputStatus.pointee = .haveData
-            return input
+            guard status != .error else {
+                failConversion(.converterFailed(error?.localizedDescription ?? "Unknown converter error"))
+                return
+            }
+            // Bound draining by the supplied sample duration, allowing a
+            // fractional frame at the resampling boundary.
+            remainingFrames -= Double(output.frameLength)
+            guard remainingFrames >= -1 else {
+                failConversion(.converterFailed("Unexpected excess audio output."))
+                return
+            }
+            if output.frameLength > 0 {
+                guard let pointer = output.audioBufferList.pointee.mBuffers.mData else {
+                    failConversion(.converterFailed("Missing audio output."))
+                    return
+                }
+                appendOutput(pointer, frames: output.frameLength)
+            }
+            if ending, status == .endOfStream, remainingFrames <= 1 { return }
+            if !ending, nextInput == nil, status == .inputRanDry || status == .haveData { return }
+            guard status == .haveData, output.frameLength > 0 else {
+                failConversion(.converterFailed("Audio conversion stopped before consuming its input."))
+                return
+            }
         }
-        guard status != .error else {
-            recordConversionFailure(.converterFailed(conversionError?.localizedDescription ?? "Unknown converter error"))
-            return
-        }
-        guard output.frameLength > 0,
-              let pointer = output.audioBufferList.pointee.mBuffers.mData else { return }
-        pendingPCM.append(Data(bytes: pointer, count: Int(output.frameLength) * MemoryLayout<Int16>.size))
+    }
+
+    private func appendOutput(_ pointer: UnsafeRawPointer, frames: AVAudioFrameCount) {
+        pendingPCM.append(Data(bytes: pointer, count: Int(frames) * MemoryLayout<Int16>.size))
         while pendingPCM.count >= Self.frameBytes {
             emit(Data(pendingPCM.prefix(Self.frameBytes)))
             pendingPCM.removeFirst(Self.frameBytes)
@@ -756,10 +846,16 @@ final class AudioConverterBox: @unchecked Sendable {
     }
 
     private func emit(_ data: Data) {
-        withLock {
+        let shouldEmit = withLock {
+            guard !discarding else { return false }
+            #if DEBUG
+            if emittedBuffers == 0 { firstPCMMicroseconds = (DispatchTime.now().uptimeNanoseconds - attemptStart) / 1_000 }
+            #endif
             emittedBuffers += 1
             emittedBytes += data.count
+            return true
         }
+        guard shouldEmit else { return }
         var sum = 0.0
         var count = 0
         data.withUnsafeBytes { bytes in
@@ -790,6 +886,7 @@ final class AudioConverterBox: @unchecked Sendable {
         let first = withLock {
             guard firstConversionError == nil else { return false }
             firstConversionError = error
+            if emittedBuffers == 0 { discarding = true }
             return true
         }
         if first { onCaptureEvent?("Audio conversion failed", ["error": error.localizedDescription]) }
@@ -809,22 +906,6 @@ final class AudioConverterBox: @unchecked Sendable {
             destination[index].mDataByteSize = UInt32(byteCount)
         }
         return true
-    }
-}
-
-private final class ConverterInputSource: @unchecked Sendable {
-    private let lock = NSLock()
-    private var buffer: AVAudioPCMBuffer?
-
-    init(buffer: AVAudioPCMBuffer) {
-        self.buffer = buffer
-    }
-
-    func take() -> AVAudioPCMBuffer? {
-        lock.lock()
-        defer { lock.unlock() }
-        defer { buffer = nil }
-        return buffer
     }
 }
 

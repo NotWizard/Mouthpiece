@@ -1,4 +1,21 @@
 import Foundation
+#if DEBUG
+import os
+
+// Signposts use monotonic timestamps and a process-local session hash. No
+// payloads, device details, targets or transcript fragments enter the trace.
+enum DictationTrace {
+    private static let events = OSSignposter(subsystem: "com.mouthpiece.app", category: "Dictation")
+
+    static func mark(_ name: StaticString, _ sessionID: UUID? = nil) {
+        if let sessionID {
+            events.emitEvent(name, id: OSSignpostID(UInt64(bitPattern: Int64(sessionID.hashValue))))
+        } else {
+            events.emitEvent(name)
+        }
+    }
+}
+#endif
 
 // Preparing-step diagnostics extracted from the DictationCoordinator actor
 // body so its file_length stays under the SwiftLint threshold, mirroring the

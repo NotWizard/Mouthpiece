@@ -374,6 +374,34 @@ final class LearningStorageRegressionTests: XCTestCase {
         XCTAssertEqual(stored, corrections)
     }
 
+    func testHistoryDatesMatchLegacyParserAcrossSearchAndPagination() async throws {
+        let (history, url) = try database()
+        let values: [String?] = [
+            "2024-02-29 23:59:59", "2024-02-29 23:59:59", "1970-01-01 00:00:00", "1969-12-31 23:59:59",
+            "2023-02-29 12:00:00", "2023-04-31 12:00:00", "2026-01-01 24:00:00", "2026-01-01 00:00:00.100",
+            "2026-03-08 02:30:00", "2026-11-01 01:30:00", "2026-01-01 00:00:00+08:00", "invalid", "", nil,
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        for (i, value) in values.enumerated() {
+            let literal = value.map { "'\($0)'" } ?? "NULL"
+            try sql("INSERT INTO transcriptions (text, timestamp) VALUES ('fixture \(i)', \(literal))", at: url)
+        }
+        let records = try await history.recent()
+        XCTAssertEqual(records.count, values.count)
+        for row in records {
+            let value = values[Int(row.id) - 1] ?? ""
+            XCTAssertEqual(row.timestamp, formatter.date(from: value) ?? .distantPast, value)
+        }
+        XCTAssertEqual(records.filter { $0.id <= 2 }.map(\.id), [2, 1])
+        for offset in stride(from: 0, to: values.count, by: 3) {
+            let page = try await history.search(query: "fixture", limit: 3, offset: offset)
+            XCTAssertEqual(page, Array(records.dropFirst(offset).prefix(3)))
+        }
+    }
+
     func testVersionFourHistorySurvivesRollbackAndKeepsBatchLearning() async throws {
         let (repository, url) = try database()
         let record = try await repository.save(text: "打开 Mouth peace", rawText: nil)

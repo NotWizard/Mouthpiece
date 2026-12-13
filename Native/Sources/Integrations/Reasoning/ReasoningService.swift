@@ -327,7 +327,13 @@ actor ReasoningService {
     private func streamedText(for request: URLRequest, isAuthorized: @Sendable () -> Bool) async throws -> String {
         try Task.checkCancellation()
         guard isAuthorized() else { throw CancellationError() }
+        #if DEBUG
+        DictationTrace.mark("SSE request")
+        #endif
         let (bytes, response) = try await session.bytes(for: request)
+        #if DEBUG
+        DictationTrace.mark("SSE headers")
+        #endif
         guard let http = response as? HTTPURLResponse else { throw ReasoningServiceError.emptyResponse }
         guard (200..<300).contains(http.statusCode) else {
             throw ReasoningServiceError.providerStatus(http.statusCode)
@@ -365,6 +371,9 @@ actor ReasoningService {
                 if let index = choice["index"] as? Int, index != 0 { continue }
                 if let delta = choice["delta"] as? [String: Any],
                    let piece = delta["content"] as? String {
+                    #if DEBUG
+                    if content.isEmpty, !piece.isEmpty { DictationTrace.mark("SSE first content") }
+                    #endif
                     content += piece
                 }
                 guard let finish = choice["finish_reason"] as? String else { continue }

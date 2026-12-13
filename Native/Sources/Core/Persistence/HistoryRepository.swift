@@ -189,9 +189,19 @@ actor HistoryRepository {
         return deleted
     }
 
+    // Only bypass the legacy formatter for canonical UTC seconds. Round
+    // trip through epoch seconds so SQLite-normalized invalid dates, hour
+    // 24, offsets and fractions all keep the original parser's semantics.
+    private static let recordColumns = """
+        id, text, raw_text, timestamp, completion,
+        CASE WHEN timestamp >= '1970-01-01 00:00:00'
+                  AND timestamp = datetime(strftime('%s', timestamp), 'unixepoch') COLLATE BINARY
+             THEN CAST(strftime('%s', timestamp) AS INTEGER) END
+        """
+
     func recent(limit: Int = 50, offset: Int = 0) throws -> [TranscriptionRecord] {
         let statement = try prepare(
-            "SELECT id, text, raw_text, timestamp, completion FROM transcriptions ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
+            "SELECT \(Self.recordColumns) FROM transcriptions ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
         )
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int(statement, 1, Int32(max(1, min(limit, 1_000))))
@@ -205,7 +215,7 @@ actor HistoryRepository {
         guard !clean.isEmpty else { return try recent(limit: limit, offset: offset) }
         let pattern = "%\(Self.escapeLikePattern(clean))%"
         let statement = try prepare("""
-            SELECT id, text, raw_text, timestamp, completion FROM transcriptions
+            SELECT \(Self.recordColumns) FROM transcriptions
             WHERE text LIKE ?1 ESCAPE '\\' OR raw_text LIKE ?1 ESCAPE '\\'
             ORDER BY timestamp DESC, id DESC LIMIT ?2 OFFSET ?3
             """)
@@ -367,7 +377,7 @@ actor HistoryRepository {
 
     private func record(id: Int64) throws -> TranscriptionRecord {
         let statement = try prepare(
-            "SELECT id, text, raw_text, timestamp, completion FROM transcriptions WHERE id = ?"
+            "SELECT \(Self.recordColumns) FROM transcriptions WHERE id = ?"
         )
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, id)
@@ -397,12 +407,17 @@ actor HistoryRepository {
         let id = sqlite3_column_int64(statement, 0)
         let text = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
         let rawText = sqlite3_column_text(statement, 2).map { String(cString: $0) }
-        let timestampText = sqlite3_column_text(statement, 3).map { String(cString: $0) } ?? ""
+        let timestamp: Date
+        if sqlite3_column_type(statement, 5) == SQLITE_INTEGER {
+            timestamp = Date(timeIntervalSince1970: Double(sqlite3_column_int64(statement, 5)))
+        } else {
+            timestamp = SQLiteDateParser.date(from: sqlite3_column_text(statement, 3).map { String(cString: $0) } ?? "")
+        }
         return TranscriptionRecord(
             id: id,
             text: text,
             rawText: rawText,
-            timestamp: SQLiteDateParser.date(from: timestampText),
+            timestamp: timestamp,
             completion: sqlite3_column_text(statement, 4).map { String(cString: $0) } ?? "complete"
         )
     }

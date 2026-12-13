@@ -932,6 +932,58 @@ final class DictationAndProviderTests: XCTestCase {
         XCTAssertEqual(TranscriptJoiner.join("hello", "world", language: "en"), "hello world")
     }
 
+    func testBailianTerminalBeforeAndAfterRegistrationResolvesOnce() async throws {
+        let text = #"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"begin_time":0,"end_time":500,"sentence_end":true,"text":"你好"}}}}"#
+        let done = #"{"header":{"event":"task-finished"}}"#
+        let error = #"{"header":{"event":"task-failed","error_code":"InvalidAudio"}}"#
+        let provider = BailianRealtimeProvider()
+        await provider.receiveForTesting(text)
+        await provider.receiveForTesting(done)
+        await provider.receiveForTesting(error)
+        let early = try await provider.waitForTerminal(timeout: .zero)
+        XCTAssertEqual(early, "你好")
+        await provider.cancel()
+        let waiting = Task { try await provider.waitForTerminal(timeout: .seconds(2)) }
+        try await waitForBailianSubscription(provider)
+        await provider.receiveForTesting(error)
+        await provider.receiveForTesting(done)
+        do {
+            _ = try await waiting.value
+            XCTFail("A later success must not overwrite an earlier failure")
+        } catch BailianRealtimeError.protocolError {}
+    }
+
+    func testBailianTerminalCancellationTimeoutAndReplacementStayIsolated() async throws {
+        let provider = BailianRealtimeProvider()
+        for closeSocket in [false, true] {
+            let waiting = Task { try await provider.waitForTerminal(timeout: .seconds(2)) }
+            try await waitForBailianSubscription(provider)
+            if closeSocket { await provider.cancel() } else { waiting.cancel() }
+            do {
+                _ = try await waiting.value
+                XCTFail("Cancellation must unblock the pending finish")
+            } catch is CancellationError {}
+        }
+        do {
+            _ = try await provider.waitForTerminal(timeout: .milliseconds(5))
+            XCTFail("Timeout must trigger full audio recovery")
+        } catch BailianRealtimeError.timedOut {}
+        await provider.cancel()
+        let replacement = Task { try await provider.waitForTerminal(timeout: .seconds(2)) }
+        try await waitForBailianSubscription(provider)
+        await provider.receiveForTesting(#"{"header":{"event":"task-finished"}}"#)
+        let result = try await replacement.value
+        XCTAssertEqual(result, "")
+    }
+
+    private func waitForBailianSubscription(_ provider: BailianRealtimeProvider) async throws {
+        for _ in 0..<200 {
+            if await provider.isWaitingForTerminal { return }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTFail("Terminal waiter was not registered")
+    }
+
     func testBailianFunASRFixturesDecodePartialFinalAndError() throws {
         let fixtures = [
             #"{"header":{"event":"result-generated"},"payload":{"output":{"sentence":{"begin_time":0,"end_time":420,"text":"你好","sentence_end":false,"words":[{"begin_time":0,"end_time":210,"text":"你"},{"begin_time":210,"end_time":420,"text":"好"}]}}}}"#,

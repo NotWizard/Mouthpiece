@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.6] - 2026-12-13
+
+### Fixed
+
+- 修复麦克风重采样时输入缓冲过早复用和尾音截断。正常停止或切换录音格式时排空转换器，保留原有分帧和采集异常提示。
+- 转写完成或已回退到剪贴板时可立即开始下一句。没有新输入时仍按原时长显示提示，失败和取消仍需等待清理完成。
+- Prevent early reuse of microphone input buffers and drain resampled audio on normal stop and format changes, preserving frame boundaries and capture error reporting.
+- Accept a new dictation during the success or clipboard notice. Notices retain their original duration when uninterrupted. Failure and cancellation still finish cleanup before another start.
+
+### Changed
+
+- 等待实时识别连接时，胶囊可显示实际收到的麦克风电平，仍保留准备状态和静音行为。开始音在受理后播放，按所选预设首次合成并缓存音效。
+- 每次成功写入历史只刷新一次。标准 UTC 日期使用经往返校验的快速读取，旧格式保留原解析规则。
+- 百炼实时识别收到终态后立即结束等待，保留原有超时与完整音频恢复。调试构建增加启动、收音、识别、文字处理和投递阶段计时，不记录听写内容。
+- Show live microphone levels while realtime recognition connects, retaining the preparing state and silence behavior. Play the start cue on acceptance and synthesize each preset only on first use.
+- Refresh history once per committed record. Read canonical UTC dates through a round-trip checked fast path while preserving legacy parsing.
+- Wake Bailian finalization on terminal events while retaining the timeout and complete-audio recovery. Debug builds trace startup, capture, recognition, text processing and delivery timings without dictation content.
+
 ## [2.2.5] - 2026-12-12
 
 ### Fixed
@@ -65,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 更新审计与执行台账，区分历史问题现场、当前三平台源码验收及尚未完成的正式产物/实机条件；记录2.2.6仅重试未完成的容量受限任务，不改变已验证代码或发布标签。
 - Reconcile audit and execution records with current three-platform validation, retaining separate signed-artifact and real-device requirements. Record the incomplete-job-only capacity retry for 2.2.6 without changing validated code or its release tag.
 
-## [2.2.6] - 2026-12-04 — 已撤回 / Withdrawn
+## 2026-12-04 已撤回的旧版 2.2.6 / Previous withdrawn 2.2.6 release (`5a0b2927`)
 
 ### Added
 

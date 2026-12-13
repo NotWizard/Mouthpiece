@@ -1,4 +1,5 @@
 import ApplicationServices
+import os
 import XCTest
 @testable import Mouthpiece
 
@@ -17,11 +18,18 @@ final class DictationCoordinatorTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertTrue(harness.audio.isHoldingStart)
-        harness.audio.emitFrame(byteCount: 32_000, rms: 0.03)
-        for _ in 0..<200 {
-            if await harness.coordinator.snapshot().audioLevel > 0 { break }
+        let model = harness.capsule.model
+        let idle = model.waveform.levels
+        harness.audio.emitFrame(byteCount: 0, rms: 1)
+        harness.audio.emitFrame(byteCount: 640, rms: 0)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(model.waveform.levels, idle)
+        harness.audio.emitFrame(byteCount: 31_360, rms: 0.03)
+        for _ in 0..<200 where model.waveform.levels == idle {
             try await Task.sleep(for: .milliseconds(5))
         }
+        XCTAssertNotEqual(model.waveform.levels, idle)
+        XCTAssertEqual(model.snapshot.phase, .preparing)
         harness.audio.resumeStart()
         await startup.value
         for _ in 0..<200 {
@@ -329,6 +337,7 @@ final class DictationCoordinatorTests: XCTestCase {
         let finishCalls = await provider.finishCallCount
         XCTAssertEqual(finishCalls, 0, "A degraded provider must not be asked to finish")
         let records = try await harness.history.recent(limit: 5)
+        XCTAssertEqual(harness.recorder.historyChanges.withLock { $0 }, 1)
         XCTAssertEqual(records.first?.text, "hello world")
         XCTAssertEqual(records.first?.completion, "partial")
     }
@@ -367,6 +376,53 @@ final class DictationCoordinatorTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(reachedIdle, "Session must reset to idle after the error display")
+    }
+
+    func testCompletionNoticeHandsOffImmediatelyAndOldCallbacksStayRetired() async throws {
+        for copy in [false, true] {
+            let provider = ScriptedRealtimeProvider(connect: .succeed, finishText: "first output")
+            let harness = try await makeHarness(provider: provider)
+            let coordinator = harness.coordinator
+            var settings = makeSettings()
+            settings.automaticallyPasteTranscription = copy
+            settings.correctionLearningEnabled = true
+            harness.insertion.insertOverride = { _, _, _ in throw TextInsertionError.targetUnavailable }
+            await coordinator.start(settings: settings)
+            let firstID = await coordinator.snapshot().sessionID
+            let oldPermit = await coordinator.privacyPermitForTesting()
+            let restarted = expectation(description: "New session during success notice")
+            let next = makeSettings()
+            harness.recorder.onSnapshot = { snapshot in
+                guard snapshot.phase == .completed else { return }
+                Task {
+                    await coordinator.start(settings: next)
+                    await coordinator.start(settings: next)
+                    restarted.fulfill()
+                }
+            }
+            harness.audio.emitFrame()
+            let stop = Task { await coordinator.stop() }
+            await fulfillment(of: [restarted], timeout: 5)
+            let second = await coordinator.snapshot()
+            XCTAssertEqual(second.phase, .recording)
+            XCTAssertNotEqual(second.sessionID, firstID)
+            XCTAssertEqual(harness.audio.startCallCount, 2)
+            XCTAssertEqual(harness.recorder.historyChanges.withLock { $0 }, 1)
+            XCTAssertEqual(harness.recorder.acceptedStarts, 2)
+            XCTAssertEqual(harness.recorder.savedRecords.count, 1)
+            XCTAssertFalse(oldPermit?.isValid ?? true)
+            oldPermit?.revoke()
+            await provider.emit(.final("stale result"), connection: 0)
+            await stop.value
+            let current = await coordinator.snapshot()
+            XCTAssertEqual(current, second)
+            XCTAssertEqual(harness.capsule.model.snapshot.sessionID, second.sessionID)
+            XCTAssertNil(harness.capsule.model.transientStatus)
+            if copy { XCTAssertEqual(harness.pasteboard.string(forType: .string), "first output") }
+            let records = try await harness.history.recent()
+            XCTAssertEqual(records.map(\.text), ["first output"])
+            await coordinator.cancel()
+        }
     }
 
     // Teardown owns the slot until idle; after that, old callbacks cannot
@@ -1473,6 +1529,7 @@ final class DictationCoordinatorTests: XCTestCase {
         await harness.coordinator.stop()
         XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed })
         let rows = try await harness.history.recent()
+        XCTAssertEqual(harness.recorder.historyChanges.withLock { $0 }, 0)
         XCTAssertTrue(rows.isEmpty)
         XCTAssertTrue(harness.recorder.savedRecords.isEmpty)
     }
@@ -1662,6 +1719,7 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(current.phase, .recording)
         XCTAssertEqual(current.sessionID, nextID)
         XCTAssertNil(probe.insertedText)
+        XCTAssertEqual(harness.recorder.historyChanges.withLock { $0 }, 1)
         XCTAssertTrue(harness.recorder.savedRecords.isEmpty, "Cancelled insertion cannot begin correction capture")
         await harness.coordinator.cancel()
     }
@@ -2006,6 +2064,8 @@ final class DictationCoordinatorTests: XCTestCase {
             localRuntime: localRuntime,
             reasoningService: ReasoningService(keychain: keychain, session: reasoningSession),
             realtimeProviderOverride: provider,
+            onHistoryChanged: { recorder.historyChanges.withLock { $0 += 1 } },
+            onStartAccepted: { _ in recorder.acceptedStarts += 1 },
             onFailure: { recorder.recordFailure($0) },
             onTranscriptionSaved: { record, target, _ in recorder.recordSaved(record, target: target) },
             onSnapshot: { recorder.append($0) }
@@ -2066,6 +2126,8 @@ final class DictationCoordinatorTests: XCTestCase {
 
 @MainActor
 private final class SnapshotRecorder {
+    nonisolated let historyChanges = OSAllocatedUnfairLock(initialState: 0)
+    var acceptedStarts = 0
     var onSnapshot: ((DictationSnapshot) -> Void)?
     private(set) var snapshots: [DictationSnapshot] = []
     private(set) var savedRecords: [TranscriptionRecord] = []

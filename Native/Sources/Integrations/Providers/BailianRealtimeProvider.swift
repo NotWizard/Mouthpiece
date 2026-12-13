@@ -58,8 +58,9 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
     private var generation = 0
     private var taskID = ""
     private var taskStarted = false
-    private var taskFinished = false
-    private var taskFailedMessage: String?
+    private var finishing = false
+    private var terminal: Result<String, BailianRealtimeError>?
+    private var finishSignal: AsyncStream<Void>.Continuation?
     private var pendingAudio = Data()
     // Audit P2-3: raw `pendingAudio` also serves the running chunking path
     // (see the >= networkChunkBytes flush below), so instead of swapping
@@ -88,15 +89,14 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         resetTranscript()
         eventHandler = onEvent
 
-        await closeSocket()
+        closeSocket()
         try await createTask(configuration)
-        self.configuration = configuration
-        startReceiveLoop()
     }
 
     func send(pcm16: Data) async throws {
         try requestAuthorization?.check()
         guard !pcm16.isEmpty else { return }
+        guard !finishing else { throw CancellationError() }
         guard taskStarted, let socket, socket.state == .running else {
             pendingAudio.append(pcm16)
             // Audit P2-3: Bailian's `createTask` waits up to 30 s for
@@ -118,6 +118,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         guard pendingAudio.count >= networkChunkBytes else { return }
         // Detach whole chunks before awaiting so a reentrant call sees a
         // consistent buffer.
+        let expectedGeneration = generation
         let outgoing = Self.detachSendableChunks(from: &pendingAudio, chunkBytes: networkChunkBytes)
         var offset = 0
         while offset < outgoing.count {
@@ -125,9 +126,13 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
             do {
                 try await socket.send(.data(chunk), authorization: requestAuthorization)
             } catch {
+                guard isCurrent(socket: socket, generation: expectedGeneration) else { throw CancellationError() }
                 pendingAudio = outgoing.subdata(in: offset..<outgoing.count) + pendingAudio
                 throw error
             }
+            // Only a failed send can restore this chunk. The next send
+            // checks cancellation before writing its own unsent suffix.
+            guard isCurrent(socket: socket, generation: expectedGeneration) else { throw CancellationError() }
             offset += networkChunkBytes
         }
     }
@@ -147,50 +152,71 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         // endpoint (or local Whisper when the audio is too long for it)
         // through the same recovery ladder.
         if pendingAudioLeadingDropped {
-            await closeSocket()
+            closeSocket()
             throw RealtimePendingAudioError.leadingAudioDropped
         }
         guard let socket, taskStarted, socket.state == .running else {
             throw BailianRealtimeError.connectionLost("Bailian realtime task is not active")
         }
+        guard !finishing else { throw CancellationError() }
+        finishing = true
         let expectedGeneration = generation
+        defer { if isCurrent(socket: socket, generation: expectedGeneration) { closeSocket() } }
         if !pendingAudio.isEmpty {
             try await socket.send(.data(pendingAudio), authorization: requestAuthorization)
+            try ensureCurrent(socket: socket, generation: expectedGeneration)
             pendingAudio.removeAll(keepingCapacity: true)
         }
         try await sendJSON(finishTask(), over: socket)
         try ensureCurrent(socket: socket, generation: expectedGeneration)
-
-        // Audit P2-4: use the shared 5 s finalize budget, but an unfinished
-        // `task-finished` still THROWS `BailianRealtimeError.timedOut` (the
-        // pre-audit behaviour). The throw is what routes finalize into
-        // `DictationCoordinator.stop`'s P1-2/NEW-7 recovery ladder — dropping
-        // through to best-partial here would silently swallow the tail that
-        // the HTTP batch fallback could still recover. The shared
-        // `logFinalizeTimeout` warning still fires so support logs see the
-        // fall-through event.
-        let finishedInTime = try await RealtimeSocketSession.waitForCondition(
-            timeout: .seconds(RealtimeSocketSession.defaultFinalizeTimeoutSeconds),
-            isSatisfied: { taskFinished },
-            terminalError: { taskFailedMessage },
-            onTick: { try ensureCurrent(socket: socket, generation: expectedGeneration) }
-        )
-        if let taskFailedMessage {
-            await closeSocket()
-            throw BailianRealtimeError.protocolError(taskFailedMessage)
-        }
-        guard finishedInTime else {
+        do {
+            return try await waitForTerminal(timeout: .seconds(RealtimeSocketSession.defaultFinalizeTimeoutSeconds))
+        } catch BailianRealtimeError.timedOut {
             RealtimeSocketSession.logFinalizeTimeout(provider: "Bailian")
-            await closeSocket()
             throw BailianRealtimeError.timedOut
         }
-        let text = resolvedText
-        await closeSocket()
-        return text
     }
 
+    // A reply can arrive during the finish-task send. Inspect and subscribe
+    // on the same actor, with one cancellable deadline only while waiting.
+    func waitForTerminal(timeout: Duration) async throws -> String {
+        try Task.checkCancellation()
+        if let terminal { return try terminal.get() }
+        guard finishSignal == nil else { throw CancellationError() }
+        let expectedGeneration = generation
+        let (signal, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        finishSignal = continuation
+        let deadline = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard !Task.isCancelled, generation == expectedGeneration else { return }
+            resolveTerminal(.failure(.timedOut))
+        }
+        defer {
+            deadline.cancel()
+            if generation == expectedGeneration { finishSignal = nil }
+        }
+        var iterator = signal.makeAsyncIterator()
+        _ = await iterator.next()
+        try Task.checkCancellation()
+        guard generation == expectedGeneration, let terminal else { throw CancellationError() }
+        return try terminal.get()
+    }
+
+    private func resolveTerminal(_ result: Result<String, BailianRealtimeError>) {
+        guard terminal == nil else { return }
+        terminal = result
+        finishSignal?.finish()
+    }
+
+    #if DEBUG
+    var isWaitingForTerminal: Bool { finishSignal != nil }
+    func receiveForTesting(_ message: String) {
+        if let payload = BailianMessageParser.payload(from: .string(message)) { handle(payload) }
+    }
+    #endif
+
     func cancel() async {
-        await closeSocket()
+        closeSocket()
         resetTranscript()
     }
 
@@ -209,8 +235,6 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         let expectedGeneration = generation
         taskID = Self.makeTaskID()
         taskStarted = false
-        taskFinished = false
-        taskFailedMessage = nil
         try requestAuthorization?.check()
         socket.resume()
 
@@ -247,6 +271,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
                 switch BailianMessageParser.event(in: payload) {
                 case "task-started":
                     taskStarted = true
+                    startReceiveLoop()
                     return
                 case "task-failed":
                     throw BailianRealtimeError.protocolError(BailianMessageParser.errorMessage(payload))
@@ -256,7 +281,7 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
             }
             throw BailianRealtimeError.timedOut
         } catch {
-            if isCurrent(socket: socket, generation: expectedGeneration) { await closeSocket() }
+            if isCurrent(socket: socket, generation: expectedGeneration) { closeSocket() }
             throw error
         }
     }
@@ -280,17 +305,18 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
                 }
                 guard let payload = BailianMessageParser.payload(from: message) else { continue }
                 handle(payload)
+                if terminal != nil { return }
             }
         } catch {
-            guard !Task.isCancelled, expectedGeneration == generation,
-                  !RealtimeSocketSession.isBenignReceiveError(afterTerminalState: taskFinished) else { return }
-            eventHandler?(.error(
-                BailianRealtimeError.connectionLost(error.localizedDescription).localizedDescription
-            ))
+            guard !Task.isCancelled, expectedGeneration == generation, terminal == nil else { return }
+            let failure = BailianRealtimeError.connectionLost(error.localizedDescription)
+            resolveTerminal(.failure(failure))
+            eventHandler?(.error(failure.localizedDescription))
         }
     }
 
     private func handle(_ payload: [String: Any]) {
+        guard terminal == nil else { return }
         switch BailianMessageParser.event(in: payload) {
         case "result-generated":
             guard let sentence = BailianMessageParser.sentence(in: payload) else { return }
@@ -309,11 +335,13 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
                 eventHandler?(.partial(stable: committedText, active: activeText))
             }
         case "task-finished":
-            taskFinished = true
-            eventHandler?(.sessionFinished(resolvedText))
+            let text = resolvedText
+            resolveTerminal(.success(text))
+            eventHandler?(.sessionFinished(text))
         case "task-failed":
-            taskFailedMessage = BailianMessageParser.errorMessage(payload)
-            eventHandler?(.error(BailianMessageParser.errorMessage(payload)))
+            let message = BailianMessageParser.errorMessage(payload)
+            resolveTerminal(.failure(.protocolError(message)))
+            eventHandler?(.error(message))
         default:
             break
         }
@@ -391,14 +419,17 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         try await socket.send(.string(text), authorization: requestAuthorization)
     }
 
-    private func closeSocket() async {
+    private func closeSocket() {
+        finishSignal?.finish()
+        finishSignal = nil
+        terminal = nil
+        finishing = false
         receiveTask?.cancel()
         receiveTask = nil
         generation += 1
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         taskStarted = false
-        taskFinished = false
         pendingAudio.removeAll(keepingCapacity: false)
         pendingAudioLeadingDropped = false
     }
@@ -419,8 +450,6 @@ actor BailianRealtimeProvider: RealtimeTranscriptionProvider {
         committedText = ""
         activeText = ""
         completedSentenceBegins.removeAll()
-        taskFinished = false
-        taskFailedMessage = nil
     }
 
     private var resolvedText: String {

@@ -104,7 +104,8 @@ final class CapsuleViewModel: ObservableObject {
     }
 
     func updateAudioLevel(_ level: Float, sessionID: UUID) {
-        guard snapshot.sessionID == sessionID, snapshot.phase == .recording else { return }
+        guard snapshot.sessionID == sessionID, level.isFinite,
+              snapshot.phase == .preparing || snapshot.phase == .recording else { return }
         waveform.update(level)
     }
 
