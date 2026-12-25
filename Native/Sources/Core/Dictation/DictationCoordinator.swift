@@ -370,6 +370,7 @@ actor DictationCoordinator {
         }
         guard await checkPrivacy(sessionID: sessionID),
               isCurrent(sessionID, phase: .recording) || isCurrent(sessionID, phase: .preparing) else { return }
+        var manualPasteText: String?
         do {
             maximumDurationTask?.cancel()
             maximumDurationTask = nil
@@ -518,11 +519,10 @@ actor DictationCoordinator {
                 _ = try await persistIfAllowed(text: normalizedRawText, rawText: normalizedRawText, completion: "partial")
                 throw AudioCaptureError.inputDeviceChanged
             }
-            let processingTarget = await insertion.captureTarget()
+            // Only complete recognitions may become clipboard fallbacks.
+            manualPasteText = normalizedRawText
+            try await insertion.validateOutputContext(for: target, settings: activeSettings)
             guard isCurrent(sessionID, phase: .finalizing) else { return }
-            if processingTarget?.isSecureInput == true {
-                throw TextInsertionError.secureInputActive
-            }
             let willProcess = ReasoningService.shouldCallModel(settings: activeSettings, target: target)
             if willProcess {
                 try machine.transition(to: .processing, sessionID: sessionID)
@@ -545,7 +545,8 @@ actor DictationCoordinator {
                 // Bound cloud cleanup at 8s; a slow provider falls back to the
                 // raw transcript instead of stalling finalize for the full
                 // request timeout.
-                finalText = try await task.value
+                let result = try await task.value
+                finalText = result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? normalizedRawText : result
                 if machine.snapshot.sessionID == sessionID { reasoningTask = nil }
                 guard isCurrent(sessionID, phase: .finalizing) || isCurrent(sessionID, phase: .processing) else { return }
             } catch {
@@ -567,11 +568,9 @@ actor DictationCoordinator {
                 error: reasoningError, sessionID: sessionID
             )
             guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID else { return }
-            let currentTarget = await insertion.captureTarget()
-            guard machine.snapshot.sessionID == sessionID, cancellingSessionID != sessionID else { return }
-            if currentTarget?.isSecureInput == true {
-                throw TextInsertionError.secureInputActive
-            }
+            manualPasteText = finalText
+            try await insertion.validateOutputContext(for: target, settings: activeSettings)
+            guard await checkPrivacy(sessionID: sessionID) else { return }
 
             // insert() only guards the auto-paste branch; without this the
             // transcript still lands in the clipboard while a password manager
@@ -642,20 +641,51 @@ actor DictationCoordinator {
                 )
             }
             guard isCurrent(sessionID, phase: completionPhase) else { return }
-            stopWatchdogTask?.cancel()
-            stopWatchdogTask = nil
-            let duration: Duration = copyReason == nil ? .milliseconds(550) : .seconds(1.6)
-            try machine.transition(to: .completed, sessionID: sessionID)
-            await publish(copyNotice: copyReason == nil ? nil : duration + .milliseconds(300))
-            #if DEBUG
-            DictationTrace.mark("Completion submitted", sessionID)
-            #endif
-            await logger.write(.info, "Dictation session completed", sessionID: sessionID)
-            try? await Task.sleep(for: duration)
-            await resetIfCurrent(sessionID)
+            try await completeDelivery(sessionID: sessionID, notice: copyReason == nil ? nil : "capsule.copiedToClipboard")
+        } catch TextInsertionError.secureInputActive {
+            await handleSecureKeyboardInput(manualPasteText, sessionID: sessionID)
         } catch {
             await fail(error, sessionID: sessionID)
         }
+    }
+
+    private func handleSecureKeyboardInput(_ text: String?, sessionID: UUID) async {
+        guard await checkPrivacy(sessionID: sessionID) else { return }
+        guard let text, !sensitivity.blocksInsertion,
+              activeSettings.automaticallyPasteTranscription || activeSettings.keepTranscriptionInClipboard else {
+            await fail(TextInsertionError.secureInputActive, sessionID: sessionID)
+            return
+        }
+        stopWatchdogTask?.cancel()
+        stopWatchdogTask = nil
+        insertionTask = nil
+        let permit = privacyPermit
+        do {
+            try await insertion.copyForManualPaste(text, from: target, isAuthorized: { permit?.isValid == true })
+            guard await checkPrivacy(sessionID: sessionID) else { return }
+            let delivered = machine.snapshot.insertionOutcome != nil
+            await logger.write(.info, "Secure keyboard input: kept transcript on clipboard",
+                               metadata: ["phase": machine.snapshot.phase.rawValue], sessionID: sessionID)
+            guard await checkPrivacy(sessionID: sessionID) else { return }
+            try await completeDelivery(sessionID: sessionID, notice: delivered ? nil : "capsule.secureInputBlocked")
+        } catch {
+            guard await checkPrivacy(sessionID: sessionID) else { return }
+            await fail(error, sessionID: sessionID)
+        }
+    }
+
+    private func completeDelivery(sessionID: UUID, notice: String?) async throws {
+        stopWatchdogTask?.cancel()
+        stopWatchdogTask = nil
+        let duration: Duration = notice == nil ? .milliseconds(550) : .seconds(1.6)
+        try machine.transition(to: .completed, sessionID: sessionID)
+        await publish(copyNotice: notice)
+        #if DEBUG
+        DictationTrace.mark("Completion submitted", sessionID)
+        #endif
+        await logger.write(.info, "Dictation session completed", sessionID: sessionID)
+        try? await Task.sleep(for: duration)
+        await resetIfCurrent(sessionID)
     }
 
     private func deliver(_ text: String, to target: TextInsertionTarget?, sessionID: UUID) async throws -> CorrectionTextSnapshot? {
@@ -694,7 +724,7 @@ actor DictationCoordinator {
         case .accessibilityPermissionDenied: "accessibility permission denied"
         case .insertionFailed: "insertion failed"
         case .clipboardUnavailable: "clipboard unavailable"
-        case .secureInputActive, .blockedSensitiveApplication, nil: nil
+        case .secureInputActive, .protectedField, .blockedSensitiveApplication, nil: nil
         }
     }
 
@@ -1423,13 +1453,13 @@ actor DictationCoordinator {
         await stop()
     }
 
-    private func publish(show: Bool = false, copyNotice: Duration? = nil) async {
+    private func publish(show: Bool = false, copyNotice: String? = nil) async {
         let snapshot = machine.snapshot
         // Keep both UI consumers in the same main-actor turn. A hotkey
         // reacting to completion may already be starting the next session.
         await MainActor.run {
             if let copyNotice {
-                capsule.flashStatus(localizedKey: "capsule.copiedToClipboard", duration: copyNotice, sessionID: snapshot.sessionID)
+                capsule.flashStatus(localizedKey: copyNotice, duration: .seconds(1.9), sessionID: snapshot.sessionID)
             }
             onSnapshot(snapshot)
             if show { capsule.show(snapshot) } else { capsule.update(snapshot) }

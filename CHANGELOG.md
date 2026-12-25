@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.7] - 2026-12-25
+
 ### Changed
 
 - CI 和发版统一使用 XcodeGen 2.49.1。需要 CMake 的任务固定使用 4.4.3。优先复用匹配的预装版本，缺失时校验官方预编译包的 SHA-256 后在临时目录使用。
@@ -15,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pin XcodeGen 2.49.1 and CMake 4.4.3 in CI and release jobs that need them. Reuse matching installations or verify official binary archives by SHA-256 before extracting to runner-local storage.
 - Share Whisper and Parakeet smoke fixtures by digest across architectures. Cache the pinned Qwen snapshot only on Apple Silicon. Warm both caches in the default branch's upstream check.
 - Bound tool installation, dependency preparation, signed packaging and artifact verification separately. Preserve the local build command, signing and minimum-system checks, and add offline pipeline regression tests.
+
+### Fixed
+
+- 区分 macOS 全局安全输入与密码框。短暂的安全输入解除后可继续自动写入。若仍被拦截且能确认输入框未受保护，则保留优化稿或完整识别原文到剪贴板，写入成功后提示按 ⌘V 粘贴。密码框和受保护的应用仍禁止复制。
+- Distinguish system-wide Secure Input from password fields. Resume automatic delivery when the flag clears. If it persists and the fields are verified as ordinary, keep the polished text or complete raw transcript on the clipboard and show the ⌘V hint only after a successful copy. Password fields and protected apps remain blocked.
 
 ## [2.2.6] - 2026-12-13
 

@@ -280,7 +280,7 @@
 "capsule.polishing" = "正在润色…";
 "capsule.polishingFallback" = "整理失败，已使用原始转写";
 "capsule.copiedToClipboard" = "未自动粘贴，已复制到剪贴板";
-"capsule.secureInputBlocked" = "安全输入已阻止粘贴，文本已复制到剪贴板";
+"capsule.secureInputBlocked" = "安全输入阻止了自动粘贴，已复制，可按 ⌘V";
 "capsule.inserting" = "正在插入文本…";
 "capsule.success" = "准备就绪";
 "capsule.failed" = "听写失败";
@@ -391,7 +391,7 @@
 "error.protectedApplication" = "受保护会话策略禁止向 %@ 插入文字。";
 "error.accessibilityPermission" = "请在隐私设置中允许辅助功能权限，以便插入文字。";
 "error.targetBusy" = "%@ 未响应，请检查输入框后重试。";
-"error.secureInput" = "安全输入已启用，本次会话禁止插入和云端处理。";
+"error.secureInput" = "输入受保护，未插入或复制。请切换到普通输入框。";
 "error.insertionFailed" = "文字无法插入，请检查目标输入框和辅助功能权限。";
 "error.clipboardUnavailable" = "无法安全临时替换当前剪贴板，请先处理剪贴板内容后重试。";
 "error.privacyContextChanged" = "输入目标或隐私状态已变化，听写已停止。请聚焦目标输入框后重新开始。";

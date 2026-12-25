@@ -280,7 +280,7 @@
 "capsule.polishing" = "正在潤色…";
 "capsule.polishingFallback" = "整理失敗，已使用原始轉寫";
 "capsule.copiedToClipboard" = "未自動貼上，已複製到剪貼簿";
-"capsule.secureInputBlocked" = "安全輸入已阻止貼上，文字已複製到剪貼簿";
+"capsule.secureInputBlocked" = "安全輸入阻止了自動貼上，已複製，可按 ⌘V";
 "capsule.inserting" = "正在插入文字…";
 "capsule.success" = "準備就緒";
 "capsule.failed" = "聽寫失敗";
@@ -391,7 +391,7 @@
 "error.protectedApplication" = "受保護工作階段策略禁止向 %@ 插入文字。";
 "error.accessibilityPermission" = "請在隱私設定中允許輔助使用權限，以便插入文字。";
 "error.targetBusy" = "%@ 未回應，請檢查輸入欄位後重試。";
-"error.secureInput" = "安全輸入已啟用，本次工作階段禁止插入和雲端處理。";
+"error.secureInput" = "輸入受保護，未插入或複製。請切換到一般輸入框。";
 "error.insertionFailed" = "文字無法插入，請檢查目標輸入欄位和輔助使用權限。";
 "error.clipboardUnavailable" = "無法安全暫時替換目前的剪貼簿，請先處理剪貼簿內容後重試。";
 "error.privacyContextChanged" = "輸入目標或隱私狀態已變更，聽寫已停止。請聚焦目標輸入欄位後重新開始。";

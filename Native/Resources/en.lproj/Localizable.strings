@@ -280,7 +280,7 @@
 "capsule.polishing" = "Refining…";
 "capsule.polishingFallback" = "Refining failed, using the raw transcript";
 "capsule.copiedToClipboard" = "Copied to clipboard — paste with ⌘V";
-"capsule.secureInputBlocked" = "Secure Input blocked pasting, text copied to the clipboard";
+"capsule.secureInputBlocked" = "Secure Input blocked auto-paste. Copied for ⌘V.";
 "capsule.inserting" = "Inserting text…";
 "capsule.success" = "Ready";
 "capsule.failed" = "Dictation failed";
@@ -391,7 +391,7 @@
 "error.protectedApplication" = "Text insertion is disabled for %@ by the protected-session policy.";
 "error.accessibilityPermission" = "Allow Accessibility access in Privacy settings to insert text.";
 "error.targetBusy" = "%@ is not responding. Check the input field before trying again.";
-"error.secureInput" = "Secure Input is active. Insertion and cloud processing are blocked for this session.";
+"error.secureInput" = "Protected input. Nothing was inserted or copied. Switch to a regular text field.";
 "error.insertionFailed" = "Text could not be inserted. Check the target field and Accessibility permission.";
 "error.clipboardUnavailable" = "The current clipboard cannot be temporarily replaced safely. Clear or copy it elsewhere before trying again.";
 "error.privacyContextChanged" = "The input target or privacy state changed, so dictation stopped. Focus the intended input field and start again.";

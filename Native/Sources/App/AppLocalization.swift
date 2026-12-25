@@ -56,7 +56,7 @@ enum AppLocalization {
             case .blockedSensitiveApplication(let name): return detail("error.protectedApplication", name)
             case .accessibilityPermissionDenied: return message("error.accessibilityPermission")
             case .targetBusy(let name): return detail("error.targetBusy", name)
-            case .secureInputActive: return message("error.secureInput")
+            case .protectedField, .secureInputActive: return message("error.secureInput")
             case .insertionFailed: return message("error.insertionFailed")
             case .clipboardUnavailable: return message("error.clipboardUnavailable")
             }

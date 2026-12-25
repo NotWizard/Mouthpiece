@@ -1573,10 +1573,138 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertFalse(harness.recorder.snapshots.contains { $0.phase == .failed })
     }
 
+    func testSecureKeyboardAtInsertionKeepsBestTextForManualPaste() async throws {
+        ReasoningStubURLProtocol.reset()
+        addTeardownBlock { ReasoningStubURLProtocol.reset() }
+        for polished in [true, false] {
+            ReasoningStubURLProtocol.handler = { _ in
+                polished ? (200, Self.sseChatBody("polished")) : (503, "")
+            }
+            let harness = try await makeHarness(
+                provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "raw"),
+                capturedTarget: privacyTarget(pid: 400), reasoningSession: makeStubbedReasoningSession()
+            )
+            let state = PrivacyTargetFixture(nil)
+            harness.insertion.secureInputActive = { state.secureInput }
+            harness.insertion.insertOverride = { _, _, _ in
+                state.secureInput = true
+                throw TextInsertionError.secureInputActive
+            }
+            var settings = makeSettings()
+            settings.useReasoningModel = true
+            settings.reasoningProvider = "openai"
+            settings.automaticallyPasteTranscription = true
+            settings.keepTranscriptionInClipboard = polished
+            await harness.coordinator.start(settings: settings)
+            harness.audio.emitFrame()
+            await harness.coordinator.stop()
+            let expected = polished ? "polished" : "raw"
+            let records = try await harness.history.recent()
+            XCTAssertEqual(records.map(\.text), [expected])
+            XCTAssertEqual(harness.pasteboard.string(forType: .string), expected)
+            XCTAssertTrue(harness.pasteboard.types?.contains(NSPasteboard.concealedTranscriptType) == true)
+            XCTAssertFalse(harness.pasteboard.types?.contains(NSPasteboard.transientTranscriptType) == true)
+            XCTAssertTrue(harness.recorder.failures.isEmpty)
+            XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .completed && $0.insertionOutcome == nil })
+        }
+    }
+
+    func testSecureKeyboardBeforeProcessingCopiesRawWithoutCloudOrPaste() async throws {
+        ReasoningStubURLProtocol.reset()
+        addTeardownBlock { ReasoningStubURLProtocol.reset() }
+        ReasoningStubURLProtocol.handler = { _ in (200, Self.sseChatBody("unexpected")) }
+        let harness = try await makeHarness(
+            provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "raw"),
+            capturedTarget: privacyTarget(pid: 400), reasoningSession: makeStubbedReasoningSession()
+        )
+        harness.insertion.secureInputActive = { true }
+        harness.insertion.insertOverride = { _, _, _ in XCTFail("No automatic insertion during Secure Input") }
+        var settings = makeSettings()
+        settings.useReasoningModel = true
+        settings.reasoningProvider = "openai"
+        settings.automaticallyPasteTranscription = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        XCTAssertTrue(ReasoningStubURLProtocol.requests.isEmpty)
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "raw")
+        XCTAssertTrue(harness.recorder.failures.isEmpty)
+        let records = try await harness.history.recent()
+        XCTAssertTrue(records.isEmpty)
+    }
+
+    func testSecureKeyboardAfterProcessingKeepsPolishedTextAndShowsManualPasteNotice() async throws {
+        ReasoningStubURLProtocol.reset()
+        addTeardownBlock { ReasoningStubURLProtocol.reset() }
+        ReasoningStubURLProtocol.handler = { _ in (200, Self.sseChatBody("polished")) }
+        let harness = try await makeHarness(
+            provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "raw"),
+            capturedTarget: privacyTarget(pid: 400), reasoningSession: makeStubbedReasoningSession()
+        )
+        harness.insertion.secureInputActive = { !ReasoningStubURLProtocol.requests.isEmpty }
+        harness.insertion.insertOverride = { _, _, _ in XCTFail("Secure Input must prevent automatic insertion") }
+        var settings = makeSettings()
+        settings.useReasoningModel = true
+        settings.reasoningProvider = "openai"
+        settings.automaticallyPasteTranscription = true
+        let completed = expectation(description: "Ready to paste")
+        harness.recorder.onSnapshot = { if $0.phase == .completed { completed.fulfill() } }
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame()
+        let stop = Task { await harness.coordinator.stop() }
+        await fulfillment(of: [completed], timeout: 5)
+        XCTAssertEqual(harness.capsule.model.transientStatus, AppLocalization.string("capsule.secureInputBlocked", language: settings.uiLanguage))
+        let editor = NSTextView()
+        XCTAssertTrue(editor.readSelection(from: harness.pasteboard, type: .string))
+        XCTAssertEqual(editor.string, "polished")
+        await stop.value
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "polished")
+        XCTAssertTrue(harness.recorder.savedTargets.isEmpty)
+    }
+
+    func testSecureKeyboardClearingDuringRecheckStillInsertsOnce() async throws {
+        let harness = try await makeHarness(provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "raw"),
+                                            capturedTarget: privacyTarget(pid: 400))
+        let state = PrivacyTargetFixture(nil)
+        harness.insertion.secureInputActive = { state.reads += 1; return state.reads == 1 }
+        var writes: [String] = []
+        harness.insertion.insertOverride = { text, _, _ in writes.append(text) }
+        var settings = makeSettings()
+        settings.automaticallyPasteTranscription = true
+        settings.keepTranscriptionInClipboard = true
+        await harness.coordinator.start(settings: settings)
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        XCTAssertEqual(writes, ["raw"])
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "raw")
+        XCTAssertTrue(harness.recorder.failures.isEmpty)
+    }
+
+    func testSecureKeyboardKeepsProtectedStartPrivateEvenAfterFocusChanges() async throws {
+        let password = TextInsertionTarget(processIdentifier: 400, bundleIdentifier: nil,
+                                           applicationName: "Fixture", fieldProtection: .protected)
+        let harness = try await makeHarness(provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "private"),
+                                            capturedTarget: password)
+        harness.pasteboard.setString("original", forType: .string)
+        let original = harness.pasteboard.changeCount
+        var settings = makeSettings()
+        settings.automaticallyPasteTranscription = true
+        settings.keepTranscriptionInClipboard = true
+        await harness.coordinator.start(settings: settings)
+        let ordinary = privacyTarget(pid: 400)
+        harness.insertion.capturedTargetOverride = { ordinary }
+        harness.audio.emitFrame()
+        await harness.coordinator.stop()
+        XCTAssertEqual(harness.pasteboard.changeCount, original)
+        XCTAssertTrue(harness.recorder.snapshots.contains { $0.phase == .failed })
+        let records = try await harness.history.recent()
+        XCTAssertTrue(records.isEmpty)
+    }
+
     func testRecoverableInsertionErrorsCopyWithoutFailureAndSensitiveErrorsNeverCopy() async throws {
         let cases: [(TextInsertionError, Bool)] = [
             (.targetUnavailable, true), (.accessibilityPermissionDenied, true), (.insertionFailed(.failure), true),
-            (.clipboardUnavailable, true), (.secureInputActive, false), (.blockedSensitiveApplication("Fixture"), false),
+            (.clipboardUnavailable, true), (.protectedField, false), (.blockedSensitiveApplication("Fixture"), false),
         ]
         for (error, canCopy) in cases {
             let harness = try await makeHarness(provider: ScriptedRealtimeProvider(connect: .succeed, finishText: "recognized"),

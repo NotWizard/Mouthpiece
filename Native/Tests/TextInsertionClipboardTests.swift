@@ -254,6 +254,45 @@ final class TextInsertionClipboardTests: XCTestCase {
         XCTAssertEqual(board.string(forType: .string), "original")
     }
 
+    func testSecureKeyboardManualCopyRechecksFieldAndAuthorization() async throws {
+        let board = makeBoard()
+        let service = TextInsertionService(transcriptPasteboard: board)
+        service.secureInputActive = { true }
+        let target = TextInsertionTarget(processIdentifier: 400, bundleIdentifier: nil, applicationName: "Fixture")
+        let count = board.changeCount
+        let blocked: [TextInsertionTarget?] = [
+            nil,
+            .init(processIdentifier: 400, bundleIdentifier: nil, applicationName: "Fixture", fieldProtection: .protected),
+            .init(processIdentifier: 400, bundleIdentifier: nil, applicationName: "Fixture", fieldProtection: .unknown),
+            .init(processIdentifier: 401, bundleIdentifier: nil, applicationName: "1Password"),
+        ]
+        for current in blocked {
+            service.capturedTargetOverride = { current }
+            do {
+                try await service.copyForManualPaste("private", from: target, isAuthorized: { true })
+                XCTFail("Protected or unverified focus must not expose text")
+            } catch TextInsertionError.protectedField {}
+            XCTAssertEqual(board.changeCount, count)
+        }
+        service.capturedTargetOverride = { target }
+        let checks = ClipboardReadCounter()
+        do {
+            try await service.copyForManualPaste("cancelled", from: target, isAuthorized: { checks.increment() == 1 })
+            XCTFail("Revoked session must not copy")
+        } catch is CancellationError {}
+        XCTAssertEqual(board.changeCount, count)
+        service.capturedTargetOverride = {
+            board.clearContents()
+            board.setString("new copy", forType: .string)
+            return target
+        }
+        do {
+            try await service.copyForManualPaste("late", from: target, isAuthorized: { true })
+            XCTFail("A new copy must win the race with the focus check")
+        } catch TextInsertionError.clipboardUnavailable {}
+        XCTAssertEqual(board.string(forType: .string), "new copy")
+    }
+
     private func makeBoard() -> NSPasteboard {
         let board = NSPasteboard.withUniqueName()
         board.clearContents()
