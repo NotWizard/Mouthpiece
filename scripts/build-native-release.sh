@@ -167,7 +167,18 @@ diskutil renameVolume "$MOUNT" "$VOLNAME_FINAL" >/dev/null
 # Detach by device node: the rename above moved the volume to
 # /Volumes/$VOLNAME_FINAL, so "$MOUNT" no longer resolves. Clearing DEV_NODE
 # keeps the exit trap from trying to detach an image that is already gone.
-hdiutil detach "$DEV_NODE" || hdiutil detach "$DEV_NODE" -force
+# Finder can briefly hold the renamed volume open. Give it time to
+# release the disk before falling back to a forced detach.
+for delay in 1 2 4; do
+  if hdiutil detach "$DEV_NODE"; then
+    DEV_NODE=
+    break
+  fi
+  sleep "$delay"
+done
+if [[ -n "$DEV_NODE" ]]; then
+  hdiutil detach "$DEV_NODE" -force
+fi
 DEV_NODE=
 
 rm -f "$DMG"

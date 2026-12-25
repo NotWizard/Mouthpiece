@@ -65,6 +65,11 @@ test -x "$(cat "$GITHUB_PATH")/xcodegen"
 python3 scripts/smoke-native-runtimes.py --cache-keys > keys
 grep -Eq '^shared=smoke-shared-v2-[0-9a-f]{64}-[0-9a-f]{64}$' keys
 grep -Eq '^qwen=smoke-qwen-0.6b-v2-[0-9a-f]{40}$' keys
+parakeet_sha=$(sed -n 's/^shared=.*-//p' keys)
+grep -Fq "\"$parakeet_sha\"" "$ROOT/Native/Sources/Integrations/LocalModels/LocalModelCatalog.swift" || {
+  echo "Parakeet smoke model checksum must match the app catalog" >&2
+  exit 1
+}
 mkdir models
 cp xcodegen.zip models/ggml-tiny.bin
 cp xcodegen.zip models/parakeet-model.tar.bz2

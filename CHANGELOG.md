@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 区分 macOS 全局安全输入与密码框。短暂的安全输入解除后可继续自动写入。若仍被拦截且能确认输入框未受保护，则保留优化稿或完整识别原文到剪贴板，写入成功后提示按 ⌘V 粘贴。密码框和受保护的应用仍禁止复制。
+- 同步应用和发布测试中的 Parakeet 校验值，兼容新版模型独立存放的编码器权重，保留旧模型支持。打包时若磁盘镜像被短暂占用，先等待并重试卸载。
 - Distinguish system-wide Secure Input from password fields. Resume automatic delivery when the flag clears. If it persists and the fields are verified as ordinary, keep the polished text or complete raw transcript on the clipboard and show the ⌘V hint only after a successful copy. Password fields and protected apps remain blocked.
+- Update the Parakeet checksum in the app and release tests, and load external encoder weights while retaining support for older models. Retry unmounting a busy installer image before forcing it to detach.
 
 ## [2.2.6] - 2026-12-13
 

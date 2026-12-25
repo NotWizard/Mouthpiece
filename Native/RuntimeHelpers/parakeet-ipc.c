@@ -1,9 +1,12 @@
 // Private inherited pipes only. Audio and transcripts never enter a TCP socket.
 #include "sherpa-onnx/c-api/c-api.h"
+#include <libgen.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--version") == 0) {
@@ -11,13 +14,20 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc != 6 && !(argc == 7 && strcmp(argv[6], "--validate") == 0)) return 2;
+  // Sherpa loads the encoder from memory. ONNX Runtime resolves external
+  // weights relative to this helper's working directory in that case.
+  char paths[4][PATH_MAX], model_dir[PATH_MAX];
+  for (int i = 0; i < 4; ++i) {
+    if (!realpath(argv[i + 1], paths[i])) return 3;
+  }
+  if (!dirname_r(paths[1], model_dir) || chdir(model_dir) != 0) return 3;
   SherpaOnnxOfflineRecognizerConfig config = {0};
   config.feat_config.sample_rate = 16000;
   config.feat_config.feature_dim = 80;
-  config.model_config.tokens = argv[1];
-  config.model_config.transducer.encoder = argv[2];
-  config.model_config.transducer.decoder = argv[3];
-  config.model_config.transducer.joiner = argv[4];
+  config.model_config.tokens = paths[0];
+  config.model_config.transducer.encoder = paths[1];
+  config.model_config.transducer.decoder = paths[2];
+  config.model_config.transducer.joiner = paths[3];
   config.model_config.num_threads = atoi(argv[5]);
   config.model_config.provider = "cpu";
   config.decoding_method = "greedy_search";

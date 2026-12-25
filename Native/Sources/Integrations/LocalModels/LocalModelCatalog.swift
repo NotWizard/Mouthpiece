@@ -12,7 +12,7 @@ struct LocalModelDescriptor: Identifiable, Equatable, Sendable {
     var localFileName: String { downloadURL?.lastPathComponent ?? id }
 
     var expectedSHA256: String? {
-        if provider == .parakeet { return "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9" }
+        if provider == .parakeet { return "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d" }
         guard provider == .whisper else { return nil }
         return [
             "tiny": "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",

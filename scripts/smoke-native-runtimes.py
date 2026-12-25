@@ -26,7 +26,7 @@ import uuid
 import wave
 
 WHISPER_SHA = "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"
-PARAKEET_SHA = "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9"
+PARAKEET_SHA = "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d"
 QWEN_REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
 
 # Cache keys and verification must use exactly the same pins.
